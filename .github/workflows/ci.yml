@@ -20,16 +20,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: packages/iwa-wasm/go.mod
           cache-dependency-path: packages/iwa-wasm/go.sum
@@ -41,7 +41,7 @@ jobs:
         run: npm run gen:dev-keys
 
       - name: Cache patched Tailscale source
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: packages/iwa-wasm/.tailscale-src
           key: tailscale-${{ hashFiles('patches/tailscale/**') }}
@@ -77,16 +77,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: packages/iwa-wasm/go.mod
           cache-dependency-path: packages/iwa-wasm/go.sum
@@ -98,7 +98,7 @@ jobs:
         run: npm run gen:dev-keys
 
       - name: Cache patched Tailscale source
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: packages/iwa-wasm/.tailscale-src
           key: tailscale-${{ hashFiles('patches/tailscale/**') }}

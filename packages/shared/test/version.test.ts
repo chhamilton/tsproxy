@@ -26,4 +26,20 @@ describe("VERSION consistency", () => {
       expect(parsed.version, `${rel} version must match VERSION`).toBe(version);
     }
   });
+
+  it("keeps package-lock.json workspace versions synced with VERSION", () => {
+    const version = fs.readFileSync(path.join(rootDir, "VERSION"), "utf-8").trim();
+    const lock = JSON.parse(fs.readFileSync(path.join(rootDir, "package-lock.json"), "utf-8")) as {
+      version?: string;
+      packages?: Record<string, { version?: string }>;
+    };
+
+    expect(lock.version, "package-lock.json version must match VERSION").toBe(version);
+    for (const key of ["", "packages/shared", "packages/iwa", "packages/extension"]) {
+      expect(
+        lock.packages?.[key]?.version,
+        `package-lock.json packages["${key}"].version must match VERSION`
+      ).toBe(version);
+    }
+  });
 });

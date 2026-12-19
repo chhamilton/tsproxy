@@ -32,4 +32,26 @@ for (const rel of jsonTargets) {
   }
 }
 
+const lockPath = path.join(rootDir, "package-lock.json");
+if (fs.existsSync(lockPath)) {
+  const lock = JSON.parse(fs.readFileSync(lockPath, "utf-8"));
+  let lockChanged = false;
+  if (lock.version !== version) {
+    lock.version = version;
+    lockChanged = true;
+  }
+  const lockWorkspaceKeys = ["", "packages/shared", "packages/iwa", "packages/extension"];
+  for (const key of lockWorkspaceKeys) {
+    const entry = lock.packages?.[key];
+    if (entry && entry.version !== version) {
+      entry.version = version;
+      lockChanged = true;
+    }
+  }
+  if (lockChanged) {
+    fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n", "utf-8");
+    changedCount += 1;
+  }
+}
+
 console.log(`Synced VERSION=${version} (${changedCount} file(s) updated)`);
