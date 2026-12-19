@@ -1,23 +1,17 @@
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+import { loadBuildConfig, readAppVersion } from "../../scripts/lib/build-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "../..");
 const envMode = process.env.TSPROXY_ENV === "prod" ? "prod" : "dev";
-const configPath = path.join(rootDir, "config", `${envMode}.json`);
 
-if (!fs.existsSync(configPath)) {
-  throw new Error(`Missing config file ${configPath}. Run 'npm run gen:dev-keys' first.`);
-}
-
-const buildConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-const versionPath = path.join(rootDir, "VERSION");
-const appVersion = fs.readFileSync(versionPath, "utf-8").trim();
-if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(appVersion)) {
-  throw new Error(`Invalid VERSION "${appVersion}" in ${versionPath}`);
-}
+const buildConfig = loadBuildConfig(rootDir, envMode, {
+  requireExtensionId: true,
+  requireUpdateManifestUrl: envMode === "prod",
+});
+const appVersion = readAppVersion(rootDir);
 
 export default defineConfig({
   base: "/",
@@ -32,6 +26,7 @@ export default defineConfig({
       iwaOrigin: buildConfig.iwaOrigin,
       extensionId: buildConfig.extensionId,
       appVersion,
+      updateManifestUrl: buildConfig.updateManifestUrl,
     }),
   },
   worker: {

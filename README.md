@@ -26,23 +26,40 @@ WASM Tailscale/Headscale Isolated Web App (IWA) engine + MV3 Chrome Extension pr
 - **Private keys live exclusively under `secrets/`** (mode `0700`, `.gitignored`, never committed):
   - `secrets/dev-iwa-ed25519.pem`: Dev IWA signing key.
   - `secrets/dev-ext-rsa.pem`: Dev extension key whose public SPKI is injected into `dist-dev/manifest.json` so unpacked installs use a deterministic `extensionId` across profiles.
-- **Public IDs live in `config/dev.json`** (and `config/prod.json` for release builds; see `config/prod.example.json`).
+  - `secrets/prod-iwa-ed25519.pem`: Permanent production IWA Ed25519 signing key (back up securely offline; never uploaded to GitHub).
+- **Public IDs live in `config/dev.json` (gitignored) and `config/prod.json` (tracked for reproducible CI release builds; see `config/prod.example.json`).**
 
 ## Local Commands
 
 ```bash
 npm install
-npm run gen:dev-keys      # Idempotent: creates secrets/ keys (0600) + config/dev.json
+npm run gen:dev-keys      # Idempotent: creates dev secrets/ keys (0600) + config/dev.json
+npm run gen:prod-keys     # Idempotent: creates secrets/prod-iwa-ed25519.pem (0600) + config/prod.json
 npm run gen:icons         # Generates PNG icons
-npm run sync:version      # Syncs VERSION across workspaces
+npm run sync:version      # Syncs VERSION across workspaces & package-lock.json
 npm run prepare:tailscale # Fetches pinned tailscale/tailscale commit & applies patches/tailscale/
 npm run build:wasm        # Runs prepare:tailscale + compiles packages/iwa-wasm/cmd/tsproxy-wasm -> tsproxy.wasm.gz
 npm test                  # Runs Vitest unit tests (shared + iwa + extension)
 npm run typecheck         # Runs tsc --noEmit across all workspaces
 npm run build:dev         # Builds packages/iwa/dist/tsproxy-dev.swbn + packages/extension/dist-dev/
-npm run build:cws         # Builds packages/extension/dist-cws/ (key stripped) + tsproxy-cws.zip
+npm run build:cws         # Builds packages/extension/dist-cws/ (key stripped, prod IWA ID) + tsproxy-cws.zip
+npm run build:prod:unsigned # Builds unsigned packages/iwa/dist/tsproxy-<VERSION>.wbn + tsproxy-cws.zip
+npm run build:prod        # Builds signed packages/iwa/dist/tsproxy-<VERSION>.swbn + tsproxy-cws.zip
+npm run release:bump -- X.Y.Z --push  # Syncs VERSION, tests, commits, creates & pushes vX.Y.Z tag
+npm run release:sign -- vX.Y.Z        # Downloads CI draft .wbn, signs locally, publishes release
 npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TEST 1–9)
 ```
+
+## Production Release Flow (Local Signing + GitHub Pages Mirror)
+
+1. **One-time bootstrap:**
+   - Run `npm run gen:prod-keys` to generate `secrets/prod-iwa-ed25519.pem` (back it up offline!) and write the public `iwaBundleId` / `updateManifestUrl` to `config/prod.json`.
+   - Run `npm run build:cws` and upload `packages/extension/tsproxy-cws.zip` as a Chrome Web Store draft item to lock in its permanent 32-character Extension ID.
+   - Run `npm run gen:prod-keys -- --extension-id <cws-extension-id>`, then commit and push `config/prod.json`.
+2. **Cut a release:**
+   - Run `npm run release:bump -- <X.Y.Z> --push`. Pushing `v<X.Y.Z>` triggers `.github/workflows/release.yml`, which validates tests + Docker E2E and creates an **unsigned Draft GitHub Release** containing `tsproxy-<X.Y.Z>.wbn` and `tsproxy-cws-<X.Y.Z>.zip`.
+   - Run `npm run release:sign -- v<X.Y.Z>` locally. It downloads the draft assets, validates origins/version/manifest URL, signs with `secrets/prod-iwa-ed25519.pem`, verifies signatures, uploads `tsproxy-<X.Y.Z>.swbn` + `SHA256SUMS.txt`, removes the unsigned `.wbn`, and publishes the release.
+   - Publishing automatically triggers `.github/workflows/pages.yml`, which updates `https://chhamilton.github.io/tsproxy/update_manifest.json` and mirrors the latest `.swbn` on GitHub Pages. Upload `tsproxy-cws-<X.Y.Z>.zip` from the release to the Chrome Web Store Developer Dashboard.
 
 ## Chromebook Validation Steps (Milestones 1–3)
 

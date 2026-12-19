@@ -1,30 +1,19 @@
 import preact from "@preact/preset-vite";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+import { loadBuildConfig, readAppVersion } from "../../scripts/lib/build-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "../..");
 
 export default defineConfig(({ mode }) => {
   const envMode = mode === "prod" ? "prod" : "dev";
-  const prodConfigPath = path.join(rootDir, "config", "prod.json");
-  const devConfigPath = path.join(rootDir, "config", "dev.json");
-  const configPath =
-    envMode === "prod" && fs.existsSync(prodConfigPath) ? prodConfigPath : devConfigPath;
-  if (!fs.existsSync(configPath)) {
-    throw new Error(`Missing config file ${configPath}. Run 'npm run gen:dev-keys' first.`);
-  }
-  if (envMode === "prod" && configPath !== prodConfigPath) {
-    console.warn("Note: config/prod.json not present; using config/dev.json IDs for CWS build.");
-  }
-  const buildConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-  const versionPath = path.join(rootDir, "VERSION");
-  const appVersion = fs.readFileSync(versionPath, "utf-8").trim();
-  if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(appVersion)) {
-    throw new Error(`Invalid VERSION "${appVersion}" in ${versionPath}`);
-  }
+  const buildConfig = loadBuildConfig(rootDir, envMode, {
+    requireExtensionId: envMode === "dev",
+    requireUpdateManifestUrl: envMode === "prod",
+  });
+  const appVersion = readAppVersion(rootDir);
 
   return {
     base: "./",
@@ -40,6 +29,7 @@ export default defineConfig(({ mode }) => {
         iwaOrigin: buildConfig.iwaOrigin,
         extensionId: buildConfig.extensionId,
         appVersion,
+        updateManifestUrl: buildConfig.updateManifestUrl,
       }),
     },
     build: {

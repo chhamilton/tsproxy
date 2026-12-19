@@ -1,0 +1,33 @@
+export interface SwbnReleaseEntry {
+  tagName: string;
+  version: string;
+  publishedAt: string | null;
+  htmlUrl: string;
+  swbnName: string;
+  swbnDownloadUrl: string;
+  sumsDownloadUrl: string | null;
+}
+export interface UpdateManifest {
+  versions: Array<{ version: string; src: string; channels?: string[] }>;
+}
+export function compareChromeVersions(a: string, b: string): number;
+export function extractSwbnReleases(releases: unknown[]): SwbnReleaseEntry[];
+export function buildUpdateManifest(
+  swbnReleases: SwbnReleaseEntry[],
+  baseUrl: string
+): UpdateManifest;
+export function buildPagesSite(opts: {
+  rootDir?: string;
+  outDir: string;
+  repo: string;
+  baseUrl?: string;
+  releases: unknown[];
+  skipDownload?: boolean;
+  downloadAsset?: (url: string, destPath: string) => Promise<void>;
+}): Promise<{
+  outDir: string;
+  manifestUrl: string;
+  manifest: UpdateManifest;
+  latestRelease: SwbnReleaseEntry | null;
+  swbnReleases: SwbnReleaseEntry[];
+}>;

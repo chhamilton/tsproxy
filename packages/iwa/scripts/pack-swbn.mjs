@@ -1,39 +1,31 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as wbn from "wbn";
 import * as wbnSign from "wbn-sign";
+import { loadBuildConfig, readAppVersion } from "../../../scripts/lib/build-config.mjs";
+import { readPrivateKeyFromPem, validateUnsignedBundle } from "./sign-wbn.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const iwaDir = path.resolve(__dirname, "..");
 const rootDir = path.resolve(iwaDir, "../..");
 const envMode = process.env.TSPROXY_ENV === "prod" ? "prod" : "dev";
+const unsignedOnly =
+  process.argv.includes("--unsigned") || process.env.IWA_UNSIGNED === "1";
 
-const defaultKeyPath = path.join(
-  rootDir,
-  "secrets",
-  envMode === "prod" ? "prod-iwa-ed25519.pem" : "dev-iwa-ed25519.pem"
-);
-const keyPath = process.env.IWA_SIGNING_KEY_PATH || defaultKeyPath;
-if (!fs.existsSync(keyPath)) {
-  throw new Error(`Missing IWA signing key at ${keyPath}. Run 'npm run gen:dev-keys' first.`);
-}
+const buildConfig = loadBuildConfig(rootDir, envMode, {
+  requireExtensionId: true,
+  requireUpdateManifestUrl: envMode === "prod",
+});
+const appVersion = readAppVersion(rootDir);
 
-const versionPath = path.join(rootDir, "VERSION");
-const appVersion = fs.readFileSync(versionPath, "utf-8").trim();
-if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(appVersion)) {
-  throw new Error(`Invalid VERSION "${appVersion}" in ${versionPath}`);
-}
+const bundleIdStr = buildConfig.iwaBundleId;
+const baseOriginWithSlash = `${buildConfig.iwaOrigin}/`; // isolated-app://<id>/
 
 const distWebDir = path.join(iwaDir, "dist-web");
 const distOutDir = path.join(iwaDir, "dist");
 fs.mkdirSync(distOutDir, { recursive: true });
-
-const privateKeyPem = fs.readFileSync(keyPath, "utf-8");
-const privateKey = wbnSign.parsePemKey(privateKeyPem, process.env.IWA_SIGNING_KEY_PASSPHRASE);
-const webBundleId = new wbnSign.WebBundleId(privateKey);
-const bundleIdStr = webBundleId.serialize();
-const baseOriginWithSlash = webBundleId.serializeWithIsolatedWebAppOrigin(); // isolated-app://<id>/
 
 const IWA_CSP = [
   "base-uri 'none'",
@@ -96,6 +88,11 @@ for (const fullPath of files) {
   if (relPosix === ".well-known/manifest.webmanifest") {
     const manifest = JSON.parse(body.toString("utf-8"));
     manifest.version = appVersion;
+    if (envMode === "prod" && buildConfig.updateManifestUrl) {
+      manifest.update_manifest_url = buildConfig.updateManifestUrl;
+    } else {
+      delete manifest.update_manifest_url;
+    }
     body = Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf-8");
   }
 
@@ -114,31 +111,52 @@ for (const fullPath of files) {
 }
 
 const unsignedBundle = builder.createBundle();
-const parsedUnsigned = new wbn.Bundle(unsignedBundle);
+const expectedUpdateManifestUrl =
+  envMode === "prod" ? buildConfig.updateManifestUrl : "";
+const validated = validateUnsignedBundle(unsignedBundle, baseOriginWithSlash, {
+  expectedVersion: appVersion,
+  expectedUpdateManifestUrl,
+});
 
-if (!parsedUnsigned.urls.includes(baseOriginWithSlash)) {
-  throw new Error(`Bundle missing root exchange ${baseOriginWithSlash}`);
-}
-if (!parsedUnsigned.urls.includes(`${baseOriginWithSlash}.well-known/manifest.webmanifest`)) {
-  throw new Error("Bundle missing /.well-known/manifest.webmanifest");
-}
-if (!parsedUnsigned.urls.includes(`${baseOriginWithSlash}workers/clock-worker.js`)) {
-  throw new Error("Bundle missing /workers/clock-worker.js");
-}
-if (!parsedUnsigned.urls.includes(`${baseOriginWithSlash}workers/engine-worker.js`)) {
-  throw new Error("Bundle missing /workers/engine-worker.js");
-}
-if (!parsedUnsigned.urls.includes(`${baseOriginWithSlash}wasm/tsproxy.wasm.gz`)) {
-  throw new Error("Bundle missing /wasm/tsproxy.wasm.gz");
-}
-if (parsedUnsigned.urls.includes(`${baseOriginWithSlash}wasm/tsproxy.wasm`)) {
-  throw new Error("Bundle unexpectedly contains uncompressed /wasm/tsproxy.wasm");
-}
-for (const u of parsedUnsigned.urls) {
-  const afterScheme = u.slice("isolated-app://".length);
-  if (afterScheme.includes("//")) {
-    throw new Error(`Bundle exchange URL contains invalid double-slash: ${u}`);
+if (unsignedOnly) {
+  const outName = envMode === "prod" ? `tsproxy-${appVersion}.wbn` : "tsproxy-dev.wbn";
+  const outFile = path.join(distOutDir, outName);
+  fs.writeFileSync(outFile, unsignedBundle);
+  const wbnMB = (unsignedBundle.byteLength / (1024 * 1024)).toFixed(2);
+  const sha256 = crypto.createHash("sha256").update(unsignedBundle).digest("hex");
+  console.log(`Built & validated unsigned Web Bundle: ${outFile} (${wbnMB} MB)`);
+  console.log(`  Version:       ${appVersion}`);
+  console.log(`  Web Bundle ID: ${bundleIdStr}`);
+  if (expectedUpdateManifestUrl) {
+    console.log(`  Update URL:    ${expectedUpdateManifestUrl}`);
   }
+  console.log(`  SHA-256:       ${sha256}`);
+  console.log(`  Exchanges (${validated.urls.length}):`);
+  for (const u of validated.urls) {
+    console.log(`    - ${u}`);
+  }
+  process.exit(0);
+}
+
+const defaultKeyPath = path.join(
+  rootDir,
+  "secrets",
+  envMode === "prod" ? "prod-iwa-ed25519.pem" : "dev-iwa-ed25519.pem"
+);
+const keyPath = process.env.IWA_SIGNING_KEY_PATH || defaultKeyPath;
+if (!fs.existsSync(keyPath)) {
+  const hint = envMode === "prod" ? "npm run gen:prod-keys" : "npm run gen:dev-keys";
+  throw new Error(`Missing IWA signing key at ${keyPath}. Run '${hint}' first.`);
+}
+
+const { privateKey, bundleIdStr: keyBundleId } = await readPrivateKeyFromPem(
+  keyPath,
+  process.env.IWA_SIGNING_KEY_PASSPHRASE
+);
+if (keyBundleId !== bundleIdStr) {
+  throw new Error(
+    `Signing key Web Bundle ID (${keyBundleId}) does not match config/${envMode}.json (${bundleIdStr}).`
+  );
 }
 
 const signedWebBundle = await wbnSign.SignedWebBundle.fromWebBundle(unsignedBundle, [
@@ -146,7 +164,8 @@ const signedWebBundle = await wbnSign.SignedWebBundle.fromWebBundle(unsignedBund
 ]);
 const signedBytes = signedWebBundle.getSignedWebBundleBytes();
 
-const outFile = path.join(distOutDir, envMode === "prod" ? "tsproxy.swbn" : "tsproxy-dev.swbn");
+const outName = envMode === "prod" ? `tsproxy-${appVersion}.swbn` : "tsproxy-dev.swbn";
+const outFile = path.join(distOutDir, outName);
 fs.writeFileSync(outFile, signedBytes);
 
 // Re-verify signed bundle integrity block and signatures
@@ -161,9 +180,12 @@ if (sigResults.length === 0 || !sigResults.every((r) => r.status === "success" &
 
 const swbnMB = (signedBytes.byteLength / (1024 * 1024)).toFixed(2);
 console.log(`Built & verified Signed Web Bundle: ${outFile} (${swbnMB} MB)`);
-console.log(`  Version: ${appVersion}`);
+console.log(`  Version:       ${appVersion}`);
 console.log(`  Web Bundle ID: ${bundleIdStr}`);
-console.log(`  Exchanges (${parsedUnsigned.urls.length}):`);
-for (const u of parsedUnsigned.urls) {
+if (expectedUpdateManifestUrl) {
+  console.log(`  Update URL:    ${expectedUpdateManifestUrl}`);
+}
+console.log(`  Exchanges (${validated.urls.length}):`);
+for (const u of validated.urls) {
   console.log(`    - ${u}`);
 }

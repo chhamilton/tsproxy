@@ -45,6 +45,8 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
   };
 
   const { preflight } = snapshot;
+  const updateManifestUrl =
+    typeof __TSPROXY_CONFIG__ !== "undefined" ? __TSPROXY_CONFIG__.updateManifestUrl : "";
 
   return (
     <>
@@ -113,9 +115,39 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
           </li>
 
           <li>
-            Under <strong>Isolated Web Apps</strong>, install the signed{" "}
-            <span class="mono">.swbn</span> bundle (e.g., <span class="mono">tsproxy-dev.swbn</span> or
-            release bundle / Update Manifest URL).
+            {updateManifestUrl ? (
+              <>
+                <div>
+                  Under <strong>Isolated Web Apps</strong>, choose{" "}
+                  <strong>Install IWA from Update Manifest</strong> and enter:
+                </div>
+                <div class="row" style={{ marginTop: "4px" }}>
+                  <code
+                    class="input mono"
+                    style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  >
+                    {updateManifestUrl}
+                  </code>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => copyText(updateManifestUrl, "Update Manifest URL")}
+                  >
+                    Copy Manifest URL
+                  </button>
+                </div>
+                <div class="muted" style={{ fontSize: "11px", marginTop: "4px" }}>
+                  Signed <span class="mono">.swbn</span> bundles are also attached to GitHub
+                  Releases for offline install.
+                </div>
+              </>
+            ) : (
+              <>
+                Under <strong>Isolated Web Apps</strong>, install the signed{" "}
+                <span class="mono">.swbn</span> bundle (e.g., <span class="mono">tsproxy-dev.swbn</span>{" "}
+                or release bundle / Update Manifest URL).
+              </>
+            )}
           </li>
 
           <li>

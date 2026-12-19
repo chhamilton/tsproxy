@@ -3,6 +3,7 @@ declare const __TSPROXY_CONFIG__: {
   iwaOrigin: string;
   extensionId: string;
   appVersion: string;
+  updateManifestUrl?: string;
 };
 
 interface TCPSocketOpenInfo {

@@ -1,25 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadBuildConfig, readAppVersion } from "../../../scripts/lib/build-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const extDir = path.resolve(__dirname, "..");
 const rootDir = path.resolve(extDir, "../..");
 
 const mode = process.argv[2] === "prod" ? "prod" : "dev";
-const prodConfigPath = path.join(rootDir, "config", "prod.json");
-const devConfigPath = path.join(rootDir, "config", "dev.json");
-const configPath =
-  mode === "prod" && fs.existsSync(prodConfigPath) ? prodConfigPath : devConfigPath;
-if (!fs.existsSync(configPath)) {
-  throw new Error(`Missing ${configPath}`);
-}
-const cfg = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-const versionPath = path.join(rootDir, "VERSION");
-const appVersion = fs.readFileSync(versionPath, "utf-8").trim();
-if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(appVersion)) {
-  throw new Error(`Invalid VERSION "${appVersion}" in ${versionPath}`);
-}
+const cfg = loadBuildConfig(rootDir, mode, {
+  requireExtensionId: mode === "dev",
+  requireUpdateManifestUrl: mode === "prod",
+});
+const appVersion = readAppVersion(rootDir);
 const outDir = path.join(extDir, mode === "prod" ? "dist-cws" : "dist-dev");
 
 const manifest = {

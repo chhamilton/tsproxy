@@ -1,7 +1,7 @@
 # Secrets & private signing keys — NEVER commit
+# (config/prod.json contains only public IDs and is tracked for reproducible CI release builds)
 secrets/
 config/dev.json
-config/prod.json
 *.pem
 *.key
 *.p12
@@ -11,6 +11,7 @@ config/prod.json
 
 # Build outputs & dependencies
 node_modules/
+_site/
 dist/
 dist-web/
 dist-dev/

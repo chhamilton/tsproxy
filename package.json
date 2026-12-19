@@ -10,6 +10,7 @@
   ],
   "scripts": {
     "gen:dev-keys": "node scripts/gen-dev-keys.mjs",
+    "gen:prod-keys": "node scripts/gen-prod-keys.mjs",
     "gen:icons": "node scripts/gen-icons.mjs",
     "sync:version": "node scripts/sync-version.mjs",
     "prepare:tailscale": "node scripts/prepare-tailscale.mjs",
@@ -18,7 +19,11 @@
     "test:e2e": "node e2e/run-e2e.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build:dev": "npm run sync:version && npm run build -w @tsproxy/shared && npm run build:dev -w @tsproxy/iwa && npm run build:dev -w @tsproxy/extension",
-    "build:cws": "npm run sync:version && npm run build -w @tsproxy/shared && npm run build:cws -w @tsproxy/extension && node scripts/package-cws.mjs"
+    "build:prod:unsigned": "npm run sync:version && npm run build -w @tsproxy/shared && npm run build:prod:unsigned -w @tsproxy/iwa && npm run build:cws",
+    "build:prod": "npm run sync:version && npm run build -w @tsproxy/shared && npm run build:prod -w @tsproxy/iwa && npm run build:cws",
+    "build:cws": "npm run sync:version && npm run build -w @tsproxy/shared && npm run build:cws -w @tsproxy/extension && node scripts/package-cws.mjs",
+    "release:bump": "node scripts/release-bump.mjs",
+    "release:sign": "node scripts/release-sign.mjs"
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.6",
