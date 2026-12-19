@@ -1,0 +1,10 @@
+{
+  "repo": "https://github.com/tailscale/tailscale.git",
+  "ref": "6f3a7a0da92249fbf42880a18bb4649567fda9cb",
+  "version": "1.107.0",
+  "patches": [
+    "0001-wgengine-wgengine-magicsock-rename-TestOnlyPacketLis.patch",
+    "0002-wgengine-magicsock-net-netcheck-enable-UDP-transport.patch",
+    "0003-derp-derphttp-wgengine-magicsock-keep-WebSocket-DERP.patch"
+  ]
+}

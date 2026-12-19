@@ -1,0 +1,636 @@
+import "../wasm/wasm_exec.js";
+import {
+  AdminPortInbound,
+  AdminRpcRequest,
+  ClockStats,
+  EngineStatus,
+  PeerInfo,
+  ProxyMode,
+  TailscalePrefs,
+  UdpBridgeDiagnostics,
+  resolveControlUrl,
+} from "@tsproxy/shared";
+import { CorpRelayV4Server } from "../net/corp-relay-v4.js";
+import { ModeAwareDialer } from "../net/mode-dialer.js";
+import { DirectTcpDialer, Socks5Server } from "../net/socks5.js";
+import { DirectSocketsUdpBridge } from "../net/udp-bridge.js";
+import { WasmTailscaleDialer } from "../net/wasm-dialer.js";
+import { ReadonlyWsServer } from "../net/ws-server.js";
+import { IwaStateStore } from "../storage/state.js";
+
+type WorkerInbound =
+  | { type: "init"; clockSab: SharedArrayBuffer | null; extensionId: string }
+  | { type: "rpc"; req: AdminRpcRequest }
+  | { type: "shutdown" };
+
+interface WasmSnapshotPayload {
+  backendState: EngineStatus["backendState"];
+  controlUrl: string;
+  tailscaleVersion?: string;
+  tailnetName?: string;
+  magicDnsSuffix: string;
+  searchDomains: string[];
+  splitDnsDomains?: string[];
+  derpHosts: string[];
+  selfNode: PeerInfo | null;
+  peers: PeerInfo[];
+  acceptedSubnets: string[];
+  activeExitNode: { id: string; label: string } | null;
+  browseToUrl: string | null;
+  healthWarnings?: string[];
+  errorMessage: string | null;
+}
+
+const store = new IwaStateStore();
+let clockSab: SharedArrayBuffer | null = null;
+let socksServer: Socks5Server | null = null;
+let wsServer: ReadonlyWsServer | null = null;
+let sshRelayServer: CorpRelayV4Server | null = null;
+let udpBridge: DirectSocketsUdpBridge | null = null;
+let wasmEngine: WasmTailscaleEngineHandle | null = null;
+let latestWasmSnapshot: WasmSnapshotPayload | null = null;
+let syncedProxyMode: ProxyMode = "default";
+let syncedFailClosed = false;
+
+let wsBindError: string | null = null;
+let socksBindError: string | null = null;
+let wasmError: string | null = null;
+let udpProbeError: string | null = null;
+let wasmRuntimeLoadPromise: Promise<void> | null = null;
+let onlineListenerAttached = false;
+let engineGen = 0;
+let wasmReadyPromise: Promise<void> | null = null;
+let inviteExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function combinedErrorMessage(): string | null {
+  const parts = [
+    wsBindError,
+    socksBindError,
+    wasmError,
+    latestWasmSnapshot?.errorMessage,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" | ") : null;
+}
+
+function postInbound(msg: AdminPortInbound): void {
+  self.postMessage(msg);
+}
+
+function readClockStats(): ClockStats | undefined {
+  if (!clockSab) return undefined;
+  const i32 = new Int32Array(clockSab, 0, 4);
+  const f64 = new Float64Array(clockSab, 16, 2);
+  return {
+    ticks: Atomics.load(i32, 1),
+    maxDriftMs: Atomics.load(i32, 2),
+    lastTickAt: f64[0] || Date.now(),
+  };
+}
+
+function buildUdpDiag(): UdpBridgeDiagnostics {
+  if (udpBridge) {
+    return { ...udpBridge.getDiagnostics(), enabled: true };
+  }
+  const directUdpPref = store.getState().prefs.directUdp ?? true;
+  return {
+    available: typeof UDPSocket === "function",
+    enabled: false,
+    activeSockets: 0,
+    txPackets: 0,
+    rxPackets: 0,
+    txDropped: 0,
+    rxDropped: 0,
+    txErrors: 0,
+    rebinds: 0,
+    lastError: directUdpPref ? udpProbeError : null,
+  };
+}
+
+function buildStatus(): EngineStatus {
+  const st = store.getState();
+  const snap = latestWasmSnapshot;
+
+  let backendState: EngineStatus["backendState"] = snap?.backendState ?? "Starting";
+  if (wasmError && !snap) {
+    backendState = "Error";
+  }
+  if (socksBindError && backendState !== "Error") {
+    backendState = "Error";
+  }
+
+  return {
+    instanceId: st.instanceId,
+    label: st.label,
+    appVersion: __TSPROXY_CONFIG__.appVersion,
+    tailscaleVersion: snap?.tailscaleVersion || undefined,
+    engineMode: "tailscale",
+    backendState,
+    controlUrl: snap?.controlUrl || resolveControlUrl(st.prefs.controlUrl),
+    tailnetName: snap?.tailnetName || undefined,
+    magicDnsSuffix: snap?.magicDnsSuffix ?? "",
+    searchDomains: snap?.searchDomains ?? [],
+    splitDnsDomains: snap?.splitDnsDomains ?? [],
+    derpHosts: snap?.derpHosts ?? [],
+    socksPort: socksServer?.getPort() ?? null,
+    controlPort: wsServer?.getPort() ?? null,
+    selfNode: snap?.selfNode ?? null,
+    peers: snap?.peers ?? [],
+    acceptedSubnets: snap?.acceptedSubnets ?? [],
+    activeExitNode: snap?.activeExitNode ?? null,
+    prefs: { ...st.prefs },
+    browseToUrl: snap?.browseToUrl ?? null,
+    healthWarnings: snap?.healthWarnings,
+    errorMessage: combinedErrorMessage(),
+    clockStats: readClockStats(),
+    wsDiag: wsServer?.getDiagnostics(),
+    socksDiag: socksServer
+      ? {
+          totalConnections: socksServer.getStats().totalConnections,
+          activeConnections: socksServer.getStats().activeConnections,
+          lastError: socksServer.getStats().lastError,
+          lastErrorAt: socksServer.getStats().lastErrorAt,
+        }
+      : undefined,
+    udpDiag: buildUdpDiag(),
+    sshRelayConfig: { ...st.sshRelay },
+    sshRelayDiag: sshRelayServer?.getDiagnostics(),
+    effectiveProxyMode: syncedProxyMode,
+    sharedClients: store.listSharedClients(),
+    pendingInvite: store.getPendingInviteStatus(),
+  };
+}
+
+function broadcastAll(): void {
+  const snapshot = buildStatus();
+  postInbound({ type: "STATUS_UPDATE", status: snapshot });
+  void wsServer?.broadcastStatus(snapshot);
+}
+
+async function fetchDecompressedWasmResponse(): Promise<Response> {
+  const resp = await fetch("/wasm/tsproxy.wasm.gz");
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch /wasm/tsproxy.wasm.gz: HTTP ${resp.status}`);
+  }
+  if (!resp.body) {
+    throw new Error("Response body missing for /wasm/tsproxy.wasm.gz");
+  }
+  const decompressed = resp.body.pipeThrough(new DecompressionStream("gzip"));
+  return new Response(decompressed, {
+    status: 200,
+    headers: { "Content-Type": "application/wasm" },
+  });
+}
+
+async function instantiateGoWasm(
+  importObject: WebAssembly.Imports
+): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
+  try {
+    // Do not call resp.clone() on a DecompressionStream response; that tees
+    // and retains the entire ~27 MB uncompressed stream in JS heap.
+    const streamedResp = await fetchDecompressedWasmResponse();
+    return await WebAssembly.instantiateStreaming(streamedResp, importObject);
+  } catch {
+    const fallbackResp = await fetchDecompressedWasmResponse();
+    const bytes = await fallbackResp.arrayBuffer();
+    return await WebAssembly.instantiate(bytes, importObject);
+  }
+}
+
+function ensureWasmRuntimeLoaded(): Promise<void> {
+  if (!wasmRuntimeLoadPromise) {
+    wasmRuntimeLoadPromise = (async () => {
+      const go = new Go();
+      const { instance } = await instantiateGoWasm(go.importObject);
+
+      const loadedPromise = new Promise<void>((resolve) => {
+        if (globalThis.__tsproxyWasmReady && globalThis.__tsproxyCreateEngine) {
+          resolve();
+          return;
+        }
+        globalThis.__tsproxyOnWasmLoaded = () => {
+          resolve();
+        };
+      });
+
+      void go.run(instance).catch((err) => {
+        wasmError = `WASM runtime exited: ${(err as Error).message || String(err)}`;
+        broadcastAll();
+      });
+
+      await loadedPromise;
+      if (!globalThis.__tsproxyCreateEngine) {
+        throw new Error("WASM runtime started without registering __tsproxyCreateEngine");
+      }
+
+      if (!onlineListenerAttached && typeof self.addEventListener === "function") {
+        onlineListenerAttached = true;
+        self.addEventListener("online", () => {
+          wasmEngine?.refreshNetwork?.();
+        });
+      }
+    })();
+  }
+  return wasmRuntimeLoadPromise;
+}
+
+async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
+  const gen = ++engineGen;
+  const prevEngine = wasmEngine;
+  wasmEngine = null;
+  if (prevEngine) {
+    await prevEngine.shutdown().catch(() => {});
+  }
+  if (udpBridge) {
+    udpBridge.closeAll();
+    udpBridge = null;
+  }
+  if (gen !== engineGen) {
+    return;
+  }
+
+  try {
+    await ensureWasmRuntimeLoaded();
+    if (gen !== engineGen) {
+      return;
+    }
+
+    let activeUdpBridge: DirectSocketsUdpBridge | undefined;
+    udpProbeError = null;
+    if (prefs.directUdp !== false) {
+      const candidateUdp = new DirectSocketsUdpBridge({
+        onDiagnosticChange: () => {
+          if (gen === engineGen) {
+            broadcastAll();
+          }
+        },
+      });
+      if (await candidateUdp.probeAvailability()) {
+        udpBridge = candidateUdp;
+        activeUdpBridge = candidateUdp;
+      } else {
+        udpBridge = null;
+        udpProbeError = candidateUdp.getDiagnostics().lastError;
+        console.warn(
+          "Direct Sockets UDPSocket unavailable; falling back to DERP-only mode:",
+          udpProbeError
+        );
+      }
+    }
+    if (gen !== engineGen) {
+      activeUdpBridge?.closeAll();
+      if (udpBridge === activeUdpBridge) {
+        udpBridge = null;
+      }
+      return;
+    }
+
+    const handle = await globalThis.__tsproxyCreateEngine!({
+      stateStorage: {
+        getState: (key: string) => store.getTailscaleState(key),
+        setState: (key: string, valHex: string) => store.setTailscaleState(key, valHex),
+      },
+      prefsJson: JSON.stringify({
+        ...prefs,
+        controlUrl: resolveControlUrl(prefs.controlUrl),
+      }),
+      callbacks: {
+        onSnapshot: (rawJson: string) => {
+          if (gen !== engineGen) {
+            return;
+          }
+          try {
+            latestWasmSnapshot = JSON.parse(rawJson) as WasmSnapshotPayload;
+            wasmError = null;
+            broadcastAll();
+          } catch (err) {
+            wasmError = `Invalid WASM snapshot: ${(err as Error).message}`;
+            broadcastAll();
+          }
+        },
+        onPanic: (errMsg: string) => {
+          if (gen !== engineGen) {
+            return;
+          }
+          wasmError = `Tailscale WASM panic: ${errMsg}`;
+          broadcastAll();
+        },
+      },
+      udpBridge: activeUdpBridge,
+    });
+
+    if (gen !== engineGen) {
+      await handle.shutdown?.().catch(() => {});
+      return;
+    }
+    if (handle.error) {
+      throw new Error(handle.error);
+    }
+    wasmEngine = handle;
+    wasmError = null;
+    broadcastAll();
+  } catch (err) {
+    if (gen !== engineGen) {
+      return;
+    }
+    wasmError = `WASM engine init failed: ${(err as Error).message || String(err)}`;
+    broadcastAll();
+  }
+}
+
+async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promise<void> {
+  clockSab = msg.clockSab;
+  const st = await store.init();
+  syncedProxyMode = st.lastProxyMode;
+  syncedFailClosed = false;
+
+  wsServer = new ReadonlyWsServer(
+    msg.extensionId,
+    () => store.getState().instanceId,
+    () => buildStatus(),
+    {
+      authenticateClient: (params) => store.authenticateClient(params),
+      authenticatePair: (params) => store.authenticatePair(params),
+      onClientConnected: (clientId) => {
+        store.setClientConnected(clientId, true);
+        broadcastAll();
+      },
+      onClientDisconnected: (clientId) => {
+        store.setClientConnected(clientId, false);
+        broadcastAll();
+      },
+      onDiagnosticChange: () => {
+        broadcastAll();
+      },
+    }
+  );
+
+  try {
+    const boundPort = await wsServer.start(st.controlPort);
+    await store.setControlPort(boundPort);
+    wsBindError = null;
+  } catch (err) {
+    wsBindError = `Control WS bind failed: ${(err as Error).message}`;
+  }
+
+  const tailscaleDialer = new WasmTailscaleDialer(() => wasmEngine);
+  const directDialer = new DirectTcpDialer();
+  socksServer = new Socks5Server(tailscaleDialer, undefined, () => broadcastAll());
+  try {
+    await socksServer.start();
+    socksBindError = null;
+  } catch (err) {
+    socksBindError = `SOCKS5 bind failed: ${(err as Error).message}`;
+  }
+
+  const modeDialer = new ModeAwareDialer({
+    tailscaleDialer,
+    directDialer,
+    getRouteContext: () => {
+      const cur = buildStatus();
+      return {
+        proxyMode: syncedProxyMode,
+        failClosed: syncedFailClosed,
+        engine: cur,
+      };
+    },
+    onRouteSelected: (host, port, decision) => {
+      sshRelayServer?.recordRoute(`${decision.action} -> ${host}:${port} (${decision.reason})`);
+    },
+  });
+  sshRelayServer = new CorpRelayV4Server(modeDialer, {
+    onDiagnosticChange: () => {
+      broadcastAll();
+    },
+  });
+  sshRelayServer.setEnabledState(st.sshRelay.enabled);
+  if (st.sshRelay.enabled) {
+    try {
+      const controlPort = wsServer?.getPort() ?? st.controlPort;
+      const boundPort = await sshRelayServer.start(st.sshRelay.port, {
+        allowFallback: true,
+        excludePorts: controlPort ? [controlPort] : [],
+      });
+      if (boundPort !== st.sshRelay.port) {
+        await store.updateSshRelayConfig({ port: boundPort });
+      }
+    } catch {
+      // Diagnostic error already recorded on sshRelayServer
+    }
+  }
+
+  // Announce immediately so the extension launch handshake completes well within its timeout
+  // while Go/WASM loads and initializes asynchronously.
+  postInbound({ type: "ANNOUNCE", status: buildStatus() });
+
+  wasmReadyPromise = startWasmEngineInstance(st.prefs);
+
+  setInterval(() => {
+    broadcastAll();
+  }, 5000);
+}
+
+async function requireEngine(): Promise<WasmTailscaleEngineHandle> {
+  if (!wasmEngine && wasmReadyPromise) {
+    await wasmReadyPromise;
+  }
+  if (!wasmEngine) {
+    throw new Error(wasmError ?? "Tailscale WASM engine is unavailable");
+  }
+  return wasmEngine;
+}
+
+async function handleRpc(req: AdminRpcRequest): Promise<void> {
+  try {
+    let result: unknown = undefined;
+    switch (req.method) {
+      case "engine.up": {
+        const eng = await requireEngine();
+        await eng.up();
+        result = buildStatus();
+        break;
+      }
+      case "engine.down": {
+        const eng = await requireEngine();
+        await eng.down();
+        result = buildStatus();
+        break;
+      }
+      case "engine.login": {
+        const eng = await requireEngine();
+        await eng.login(req.params?.authKey ?? "");
+        result = { ok: true };
+        break;
+      }
+      case "engine.logout": {
+        const eng = await requireEngine();
+        await eng.logout();
+        result = { ok: true };
+        break;
+      }
+      case "engine.setPrefs": {
+        const prevDirectUdp = store.getState().prefs.directUdp ?? true;
+        const updated = await store.updatePrefs(req.params);
+        const nextDirectUdp = updated.directUdp ?? true;
+        if (prevDirectUdp !== nextDirectUdp) {
+          wasmReadyPromise = startWasmEngineInstance(updated);
+          await wasmReadyPromise;
+        } else {
+          const eng = await requireEngine();
+          await eng.setPrefs(
+            JSON.stringify({
+              ...updated,
+              controlUrl: resolveControlUrl(updated.controlUrl),
+            })
+          );
+        }
+        broadcastAll();
+        result = updated;
+        break;
+      }
+      case "engine.setLabel": {
+        const label = await store.setLabel(req.params.label);
+        broadcastAll();
+        result = { label };
+        break;
+      }
+      case "engine.ping": {
+        const eng = await requireEngine();
+        const raw = await eng.ping(req.params.peerId);
+        result = JSON.parse(raw) as unknown;
+        break;
+      }
+      case "engine.revokeClient": {
+        const removed = await store.revokeClient(req.params.clientId);
+        await wsServer?.disconnectClient(req.params.clientId, "Revoked by host profile");
+        broadcastAll();
+        result = { removed };
+        break;
+      }
+      case "engine.revokeAllClients": {
+        if (inviteExpiryTimer !== null) {
+          clearTimeout(inviteExpiryTimer);
+          inviteExpiryTimer = null;
+        }
+        await store.revokeAllClients();
+        await wsServer?.disconnectAll("All clients revoked by host profile");
+        broadcastAll();
+        result = { pendingInvite: null };
+        break;
+      }
+      case "engine.createInvite": {
+        const invite = await store.createInvite();
+        if (inviteExpiryTimer !== null) {
+          clearTimeout(inviteExpiryTimer);
+          inviteExpiryTimer = null;
+        }
+        const delayMs = Math.max(50, invite.expiresAt - Date.now() + 50);
+        inviteExpiryTimer = setTimeout(() => {
+          inviteExpiryTimer = null;
+          broadcastAll();
+        }, delayMs);
+        broadcastAll();
+        result = { invite };
+        break;
+      }
+      case "engine.getStatus": {
+        result = buildStatus();
+        break;
+      }
+      case "engine.minimize": {
+        result = { handledByExtension: true };
+        break;
+      }
+      case "sshRelay.setConfig": {
+        const cur = store.getState().sshRelay;
+        const nextEnabled =
+          req.params.enabled !== undefined ? Boolean(req.params.enabled) : cur.enabled;
+        const explicitPort = req.params.port;
+        if (nextEnabled) {
+          const requestedPort = explicitPort ?? cur.port;
+          const allowFallback = explicitPort === undefined;
+          const controlPort = wsServer?.getPort() ?? store.getState().controlPort;
+          const excludePorts = controlPort ? [controlPort] : [];
+          let boundPort = requestedPort;
+          if (sshRelayServer) {
+            try {
+              boundPort = await sshRelayServer.start(requestedPort, {
+                allowFallback,
+                excludePorts,
+              });
+            } catch (err) {
+              if (allowFallback) {
+                await store.updateSshRelayConfig({ enabled: true });
+              }
+              broadcastAll();
+              throw err;
+            }
+          }
+          const updated = await store.updateSshRelayConfig({
+            enabled: true,
+            port: boundPort,
+          });
+          broadcastAll();
+          result = { config: updated, diag: sshRelayServer?.getDiagnostics() };
+        } else {
+          const updated = await store.updateSshRelayConfig({
+            enabled: false,
+            ...(explicitPort !== undefined ? { port: explicitPort } : {}),
+          });
+          if (sshRelayServer) {
+            sshRelayServer.setEnabledState(false);
+            await sshRelayServer.stop();
+          }
+          broadcastAll();
+          result = { config: updated, diag: sshRelayServer?.getDiagnostics() };
+        }
+        break;
+      }
+      case "proxy.syncMode": {
+        syncedProxyMode = req.params.mode;
+        syncedFailClosed = Boolean(req.params.failClosed);
+        await store.setLastProxyMode(req.params.mode);
+        broadcastAll();
+        result = { ok: true };
+        break;
+      }
+      case "control.ping": {
+        result = { ts: Date.now(), clockStats: readClockStats() };
+        break;
+      }
+    }
+    postInbound({ type: "RPC_RESPONSE", reqId: req.reqId, ok: true, result });
+  } catch (err) {
+    postInbound({
+      type: "RPC_RESPONSE",
+      reqId: req.reqId,
+      ok: false,
+      error: (err as Error).message || String(err),
+    });
+  }
+}
+
+async function handleShutdown(): Promise<void> {
+  if (inviteExpiryTimer !== null) {
+    clearTimeout(inviteExpiryTimer);
+    inviteExpiryTimer = null;
+  }
+  udpBridge?.closeAll();
+  await Promise.allSettled([
+    socksServer?.stop(),
+    sshRelayServer?.stop(),
+    wsServer?.stop(),
+    wasmEngine?.shutdown(),
+  ]);
+  await store.flushTailscaleState();
+}
+
+self.onmessage = (ev: MessageEvent<WorkerInbound>) => {
+  const msg = ev.data;
+  if (msg.type === "init") {
+    void handleInit(msg);
+  } else if (msg.type === "rpc") {
+    void handleRpc(msg.req);
+  } else if (msg.type === "shutdown") {
+    void handleShutdown();
+  }
+};

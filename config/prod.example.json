@@ -1,0 +1,6 @@
+{
+  "iwaBundleId": "REPLACE_WITH_PROD_IWA_WEB_BUNDLE_ID",
+  "iwaOrigin": "isolated-app://REPLACE_WITH_PROD_IWA_WEB_BUNDLE_ID",
+  "extensionId": "REPLACE_WITH_CWS_EXTENSION_ID",
+  "extensionPublicKey": ""
+}

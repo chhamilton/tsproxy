@@ -1,0 +1,300 @@
+From c62959f7af1a5e25012f79cff9b9947138454030 Mon Sep 17 00:00:00 2001
+From: Chris Hamilton <chhamilton@gmail.com>
+Date: Sat, 19 Dec 2026 03:43:09 +0000
+Subject: [PATCH 1/3] wgengine, wgengine/magicsock: rename
+ TestOnlyPacketListener to PacketListener
+
+Promote TestOnlyPacketListener on wgengine.Config and magicsock.Options to PacketListener so non-test embedders (such as js/wasm hosts supplying custom UDP sockets) can provide their own nettype.PacketListener.
+
+Follows the direction requested in #23114.
+
+Signed-off-by: Chris Hamilton <chhamilton@gmail.com>
+---
+ tstest/memnettest/memnettest_test.go |  4 +-
+ wgengine/magicsock/magicsock.go      | 70 ++++++++++++++++------------
+ wgengine/magicsock/magicsock_test.go | 46 +++++++++---------
+ wgengine/magicsock/reuseport_test.go |  2 +-
+ wgengine/userspace.go                | 19 ++++----
+ 5 files changed, 74 insertions(+), 67 deletions(-)
+
+diff --git a/tstest/memnettest/memnettest_test.go b/tstest/memnettest/memnettest_test.go
+index e422065..b1d0cb3 100644
+--- a/tstest/memnettest/memnettest_test.go
++++ b/tstest/memnettest/memnettest_test.go
+@@ -344,8 +344,8 @@ func newMemnetNode(t *testing.T, nw *memnet.Network, derpMap *tailcfg.DERPMap, n
+ 		Metrics:       sys.UserMetricsRegistry(),
+ 		EventBus:      sys.Bus.Get(),
+ 
+-		TestOnlyPacketListener: &blockingPacketListener{nw: nw, block: &n.blockUDP, stunPort: stunPort},
+-		TestOnlyDERPDialer:     nw.Dial,
++		PacketListener:     &blockingPacketListener{nw: nw, block: &n.blockUDP, stunPort: stunPort},
++		TestOnlyDERPDialer: nw.Dial,
+ 	})
+ 	if err != nil {
+ 		t.Fatal(err)
+diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
+index 152fb5f..f82b305 100644
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -160,20 +160,20 @@ type Conn struct {
+ 	// This block mirrors the contents and field order of the Options
+ 	// struct. Initialized once at construction, then constant.
+ 
+-	eventBus               *eventbus.Bus
+-	eventClient            *eventbus.Client
+-	logf                   logger.Logf
+-	epFunc                 func([]tailcfg.Endpoint)
+-	derpActiveFunc         func()
+-	idleFunc               func() time.Duration // nil means unknown
+-	testOnlyPacketListener nettype.PacketListener
+-	testOnlyDERPDialer     netx.DialFunc                                           // or nil
+-	onDERPRecv             func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
+-	netMon                 *netmon.Monitor                                         // must be non-nil
+-	health                 *health.Tracker                                         // or nil
+-	extraRootCAs           *x509.CertPool                                          // additional trusted root CAs; or nil
+-	controlKnobs           *controlknobs.Knobs                                     // or nil
+-	derpAppName            string                                                  // or empty, see Options.DERPAppName
++	eventBus           *eventbus.Bus
++	eventClient        *eventbus.Client
++	logf               logger.Logf
++	epFunc             func([]tailcfg.Endpoint)
++	derpActiveFunc     func()
++	idleFunc           func() time.Duration                                    // nil means unknown
++	packetListener     nettype.PacketListener                                  // or nil
++	testOnlyDERPDialer netx.DialFunc                                           // or nil
++	onDERPRecv         func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
++	netMon             *netmon.Monitor                                         // must be non-nil
++	health             *health.Tracker                                         // or nil
++	extraRootCAs       *x509.CertPool                                          // additional trusted root CAs; or nil
++	controlKnobs       *controlknobs.Knobs                                     // or nil
++	derpAppName        string                                                  // or empty, see Options.DERPAppName
+ 
+ 	// ================================================================
+ 	// No locking required to access these fields, either because
+@@ -221,7 +221,7 @@ type Conn struct {
+ 	bind *connBind
+ 
+ 	// cloudInfo is used to query cloud metadata services.
+-	// It's nil if disabled; see Options.TestOnlyPacketListener.
++	// It's nil if disabled; see Options.PacketListener.
+ 	cloudInfo *cloudinfo.CloudInfo
+ 
+ 	// ============================================================
+@@ -477,8 +477,8 @@ type Options struct {
+ 	// UDPSockets is how many UDP sockets to open per address family.
+ 	// Sockets will share one local port.
+ 	//
+-	// Ignored when UDP transport is disabled. Zero or less means one.
+-	// Currently only Linux opens more than one.
++	// Ignored when UDP transport is disabled or PacketListener is set.
++	// Zero or less means one. Currently only Linux opens more than one.
+ 	UDPSockets int
+ 
+ 	// EndpointsFunc optionally provides a func to be called when
+@@ -493,17 +493,25 @@ type Options struct {
+ 	// it's been since a TUN packet was sent or received.
+ 	IdleFunc func() time.Duration
+ 
+-	// TestOnlyPacketListener optionally specifies how to create PacketConns.
+-	// Only used by tests.
++	// PacketListener optionally creates the Conn's UDP sockets. It's for
++	// callers that supply their own sockets, such as an embedder passing
++	// pre-bound sockets or a test running on an in-memory network.
+ 	//
+-	// If set, the portmapper and cloud metadata lookups are disabled,
+-	// as the router and cloud instance they would talk to are on the
+-	// real network, not the one the PacketConns are on.
+-	TestOnlyPacketListener nettype.PacketListener
++	// ListenPacket is called with network "udp4" or "udp6" and an address
++	// of the form ":port", and again on each rebind. The returned
++	// net.PacketConn must implement [nettype.PacketConn], as
++	// [*net.UDPConn] does. The Conn closes the PacketConns it's given.
++	//
++	// If set, the Conn opens one socket per address family regardless of
++	// UDPSockets and leaves socket buffer sizes to the listener. The
++	// portmapper and cloud metadata lookups are disabled, as the router
++	// and cloud instance they would talk to might not be on the network
++	// the PacketConns are on.
++	PacketListener nettype.PacketListener
+ 
+ 	// TestOnlyDERPDialer optionally specifies how to dial the TCP
+ 	// connections to DERP servers. Only used by tests, such as to run
+-	// DERP over an in-memory network with [TestOnlyPacketListener].
++	// DERP over an in-memory network with [Options.PacketListener].
+ 	// See [derphttp.Client.SetURLDialer].
+ 	TestOnlyDERPDialer netx.DialFunc
+ 
+@@ -675,7 +683,7 @@ func NewConn(opts Options) (*Conn, error) {
+ 	}
+ 	c.eventBus = opts.EventBus
+ 	c.port.Store(uint32(opts.Port))
+-	if canShareUDPPort && hasUDPTransport && opts.TestOnlyPacketListener == nil && !debugAlwaysDERP() {
++	if canShareUDPPort && hasUDPTransport && opts.PacketListener == nil && !debugAlwaysDERP() {
+ 		c.udpSockets = max(opts.UDPSockets, 1)
+ 	}
+ 	c.controlKnobs = opts.ControlKnobs
+@@ -691,9 +699,9 @@ func NewConn(opts Options) (*Conn, error) {
+ 	c.epFunc = opts.endpointsFunc()
+ 	c.derpActiveFunc = opts.derpActiveFunc()
+ 	c.idleFunc = opts.IdleFunc
+-	c.testOnlyPacketListener = opts.TestOnlyPacketListener
++	c.packetListener = opts.PacketListener
+ 	c.testOnlyDERPDialer = opts.TestOnlyDERPDialer
+-	if opts.TestOnlyPacketListener != nil {
++	if opts.PacketListener != nil {
+ 		c.cloudInfo = nil
+ 	}
+ 	c.onDERPRecv = opts.OnDERPRecv
+@@ -717,7 +725,7 @@ func NewConn(opts Options) (*Conn, error) {
+ 
+ 	// Don't log the same log messages possibly every few seconds in our
+ 	// portmapper.
+-	if buildfeatures.HasPortMapper && !opts.DisablePortMapper && opts.TestOnlyPacketListener == nil {
++	if buildfeatures.HasPortMapper && !opts.DisablePortMapper && opts.PacketListener == nil {
+ 		portmapperLogf := logger.WithPrefix(c.logf, "portmapper: ")
+ 		portmapperLogf = netmon.LinkChangeLogLimiter(c.connCtx, portmapperLogf, opts.NetMon)
+ 		var disableUPnP func() bool
+@@ -1404,7 +1412,7 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
+ 	// add them.
+ 	if c.cloudInfo == nil {
+ 		// Omitted from the build, or disabled by
+-		// Options.TestOnlyPacketListener.
++		// Options.PacketListener.
+ 	} else if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
+ 		for _, ap := range localEndpointAddrPorts(addrs, c.pconn4.Port(), c.pconn6.Port()) {
+ 			addAddr(ap, tailcfg.EndpointLocal)
+@@ -4005,9 +4013,9 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
+ 	} else {
+ 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
+ 	}
+-	if c.testOnlyPacketListener != nil {
++	if c.packetListener != nil {
+ 		addr := net.JoinHostPort("", fmt.Sprint(port))
+-		pconn, err := nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
++		pconn, err := nettype.MakePacketListenerWithNetIP(c.packetListener).ListenPacket(ctx, network, addr)
+ 		if err != nil {
+ 			return nil, 0, err
+ 		}
+diff --git a/wgengine/magicsock/magicsock_test.go b/wgengine/magicsock/magicsock_test.go
+index ddf1ed4..10cd9fc 100644
+--- a/wgengine/magicsock/magicsock_test.go
++++ b/wgengine/magicsock/magicsock_test.go
+@@ -200,13 +200,13 @@ func newMagicStackWithKey(t testing.TB, logf logger.Logf, ln nettype.PacketListe
+ 	var reg usermetric.Registry
+ 	epCh := make(chan []tailcfg.Endpoint, 100) // arbitrary
+ 	conn, err := NewConn(Options{
+-		NetMon:                 netMon,
+-		EventBus:               bus,
+-		Metrics:                &reg,
+-		Logf:                   logf,
+-		HealthTracker:          ht,
+-		DisablePortMapper:      true,
+-		TestOnlyPacketListener: ln,
++		NetMon:            netMon,
++		EventBus:          bus,
++		Metrics:           &reg,
++		Logf:              logf,
++		HealthTracker:     ht,
++		DisablePortMapper: true,
++		PacketListener:    ln,
+ 		EndpointsFunc: func(eps []tailcfg.Endpoint) {
+ 			epCh <- eps
+ 		},
+@@ -673,14 +673,14 @@ func TestDERPActiveFuncCalledAfterConnect(t *testing.T) {
+ 	var conn *Conn
+ 
+ 	conn, err = NewConn(Options{
+-		Logf:                   t.Logf,
+-		NetMon:                 netMon,
+-		EventBus:               bus,
+-		HealthTracker:          health.NewTracker(bus),
+-		Metrics:                new(usermetric.Registry),
+-		DisablePortMapper:      true,
+-		TestOnlyPacketListener: localhostListener{},
+-		EndpointsFunc:          func([]tailcfg.Endpoint) {},
++		Logf:              t.Logf,
++		NetMon:            netMon,
++		EventBus:          bus,
++		HealthTracker:     health.NewTracker(bus),
++		Metrics:           new(usermetric.Registry),
++		DisablePortMapper: true,
++		PacketListener:    localhostListener{},
++		EndpointsFunc:     func([]tailcfg.Endpoint) {},
+ 		DERPActiveFunc: func() {
+ 			// derpStarted should already be closed when DERPActiveFunc is called.
+ 			select {
+@@ -1593,14 +1593,14 @@ func newTestConn(t testing.TB) *Conn {
+ 	t.Cleanup(func() { netMon.Close() })
+ 
+ 	conn, err := NewConn(Options{
+-		NetMon:                 netMon,
+-		EventBus:               bus,
+-		HealthTracker:          health.NewTracker(bus),
+-		Metrics:                new(usermetric.Registry),
+-		DisablePortMapper:      true,
+-		Logf:                   t.Logf,
+-		Port:                   0,
+-		TestOnlyPacketListener: localhostListener{},
++		NetMon:            netMon,
++		EventBus:          bus,
++		HealthTracker:     health.NewTracker(bus),
++		Metrics:           new(usermetric.Registry),
++		DisablePortMapper: true,
++		Logf:              t.Logf,
++		Port:              0,
++		PacketListener:    localhostListener{},
+ 		EndpointsFunc: func(eps []tailcfg.Endpoint) {
+ 			t.Logf("endpoints: %q", eps)
+ 		},
+diff --git a/wgengine/magicsock/reuseport_test.go b/wgengine/magicsock/reuseport_test.go
+index e0b9e90..d40a715 100644
+--- a/wgengine/magicsock/reuseport_test.go
++++ b/wgengine/magicsock/reuseport_test.go
+@@ -62,7 +62,7 @@ func TestUDPSocketsOne(t *testing.T) {
+ 			}
+ 			c, _ := newTestConnAndRegistry(t, func(o *Options) {
+ 				o.UDPSockets = tt.sockets
+-				o.TestOnlyPacketListener = tt.listener
++				o.PacketListener = tt.listener
+ 			})
+ 
+ 			if got := c.pconn4.group.bound; got != 1 {
+diff --git a/wgengine/userspace.go b/wgengine/userspace.go
+index c3099ba..a60065d 100644
+--- a/wgengine/userspace.go
++++ b/wgengine/userspace.go
+@@ -271,16 +271,14 @@ type Config struct {
+ 	// the callee needs to retain it.
+ 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) (handled bool)
+ 
+-	// TestOnlyPacketListener, if non-nil, creates magicsock's UDP sockets
+-	// instead of the OS. It's for tests that run the engine on an
+-	// in-memory network, such as [tailscale.com/net/memnet.Network], in a
+-	// [testing/synctest] bubble. See
+-	// [magicsock.Options.TestOnlyPacketListener].
+-	TestOnlyPacketListener nettype.PacketListener
++	// PacketListener, if non-nil, creates magicsock's UDP sockets instead of
++	// the OS. See [magicsock.Options.PacketListener].
++	PacketListener nettype.PacketListener
+ 
+ 	// TestOnlyDERPDialer, if non-nil, dials magicsock's TCP connections to
+-	// DERP servers instead of the OS. It's the TCP counterpart to
+-	// TestOnlyPacketListener. See [magicsock.Options.TestOnlyDERPDialer].
++	// DERP servers instead of the OS. It's for tests that run DERP over an
++	// in-memory network alongside PacketListener. See
++	// [magicsock.Options.TestOnlyDERPDialer].
+ 	TestOnlyDERPDialer netx.DialFunc
+ }
+ 
+@@ -459,8 +457,9 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error)
+ 		ForceDiscoKey:  conf.ForceDiscoKey,
+ 		OnDERPRecv:     conf.OnDERPRecv,
+ 
+-		TestOnlyPacketListener: conf.TestOnlyPacketListener,
+-		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
++		PacketListener: conf.PacketListener,
++
++		TestOnlyDERPDialer: conf.TestOnlyDERPDialer,
+ 	}
+ 	var err error
+ 	e.magicConn, err = magicsock.NewConn(magicsockOpts)

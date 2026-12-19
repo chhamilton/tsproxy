@@ -1,0 +1,486 @@
+import { useEffect, useRef, useState } from "preact/hooks";
+import { ProxyMode } from "@tsproxy/shared";
+import { ExtensionStateSnapshot, LocalIwaLaunchState, ThemePreference } from "../shared-types.js";
+import { InstallGuide } from "./components/InstallGuide.js";
+import { SettingsTab } from "./components/SettingsTab.js";
+import { SharingTab } from "./components/SharingTab.js";
+import { StatusTab } from "./components/StatusTab.js";
+import { sendCommand } from "./rpc.js";
+
+type TabId = "status" | "sharing" | "settings";
+
+const THEME_ORDER: ThemePreference[] = ["system", "light", "dark"];
+const THEME_META: Record<ThemePreference, { glyph: string; label: string }> = {
+  system: { glyph: "◐", label: "System" },
+  light: { glyph: "☀", label: "Light" },
+  dark: { glyph: "☾", label: "Dark" },
+};
+
+const MODES: { id: ProxyMode; label: string }[] = [
+  { id: "default", label: "Default" },
+  { id: "direct", label: "Direct" },
+  { id: "tailnet", label: "Tailnet" },
+  { id: "combined", label: "Combined" },
+  { id: "exit_node", label: "Exit Node" },
+];
+
+export function App() {
+  const [snapshot, setSnapshot] = useState<ExtensionStateSnapshot | null>(null);
+  const [tab, setTab] = useState<TabId>("status");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showConflicts, setShowConflicts] = useState(false);
+  const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const prevLaunchState = useRef<LocalIwaLaunchState>("idle");
+
+  useEffect(() => {
+    const port = chrome.runtime.connect({ name: "popup" });
+    port.onMessage.addListener((raw: unknown) => {
+      const msg = raw as { type?: string; state?: ExtensionStateSnapshot };
+      if (msg?.type === "STATE_SNAPSHOT" && msg.state) {
+        setSnapshot(msg.state);
+      }
+    });
+    void sendCommand<ExtensionStateSnapshot>({ type: "popup.getState" })
+      .then((s) => setSnapshot(s))
+      .catch((err) => setErrorMsg((err as Error).message));
+
+    return () => {
+      try {
+        port.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+  }, []);
+
+  const localConnected = Boolean(snapshot?.engines.find((e) => e.role === "admin")?.connected);
+  useEffect(() => {
+    const curState = snapshot?.localIwaLaunchState ?? "idle";
+    if (curState === "not_installed" && prevLaunchState.current !== "not_installed") {
+      setShowInstallGuide(true);
+    }
+    prevLaunchState.current = curState;
+    if (localConnected) {
+      setShowInstallGuide(false);
+    }
+  }, [snapshot?.localIwaLaunchState, localConnected]);
+
+  useEffect(() => {
+    if (!snapshot?.theme) return;
+    document.documentElement.dataset.theme = snapshot.theme;
+    try {
+      localStorage.setItem("tsproxy-theme", snapshot.theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [snapshot?.theme]);
+
+  const flashNotice = (msg: string) => {
+    setNotice(msg);
+    setErrorMsg(null);
+    setTimeout(() => setNotice((cur) => (cur === msg ? null : cur)), 3000);
+  };
+
+  if (!snapshot) {
+    return (
+      <div class="app" style={{ padding: "16px" }}>
+        <div class="muted">Loading TsProxy…</div>
+      </div>
+    );
+  }
+
+  const activeEngine =
+    snapshot.engines.find((e) => e.id === snapshot.activeEngineId) ?? snapshot.engines[0];
+  const localAdminEngine = snapshot.engines.find((e) => e.role === "admin");
+  const exitNodeReady = Boolean(activeEngine?.status?.activeExitNode);
+  const anyRunning = snapshot.engines.some(
+    (e) => e.connected && e.status?.backendState === "Running" && e.status?.socksPort
+  );
+
+  const handleModeClick = async (mode: ProxyMode) => {
+    setErrorMsg(null);
+    try {
+      const next = await sendCommand<ExtensionStateSnapshot>({ type: "proxy.setMode", mode });
+      setSnapshot(next);
+      if (next.lastError) setErrorMsg(next.lastError);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleEngineChange = async (engineId: string) => {
+    setErrorMsg(null);
+    try {
+      const next = await sendCommand<ExtensionStateSnapshot>({
+        type: "engine.selectActive",
+        engineId,
+      });
+      setSnapshot(next);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleRecover = async (action: "relaunch" | "default" | "direct") => {
+    setErrorMsg(null);
+    try {
+      await sendCommand({ type: "failClosed.recover", action });
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleCloseInstallGuide = () => {
+    setShowInstallGuide(false);
+    if (snapshot.localIwaLaunchState === "not_installed") {
+      void sendCommand({ type: "engine.clearLaunchState" });
+    }
+  };
+
+  const selectTab = (nextTab: TabId) => {
+    handleCloseInstallGuide();
+    setTab(nextTab);
+  };
+
+  const openOrCopyChromeUrl = async (url: string, label: string) => {
+    try {
+      await chrome.tabs.create({ url });
+    } catch {
+      try {
+        await navigator.clipboard.writeText(url);
+        flashNotice(`Copied ${label} (${url})`);
+      } catch (err) {
+        setErrorMsg((err as Error).message);
+      }
+    }
+  };
+
+  const handleRecheckPreflight = async () => {
+    setErrorMsg(null);
+    try {
+      const next = await sendCommand<ExtensionStateSnapshot>({ type: "preflight.recheck" });
+      setSnapshot(next);
+      flashNotice("Rechecked proxy permissions and environment.");
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleCycleTheme = async () => {
+    const curIdx = THEME_ORDER.indexOf(snapshot.theme);
+    const nextTheme = THEME_ORDER[(curIdx + 1) % THEME_ORDER.length]!;
+    document.documentElement.dataset.theme = nextTheme;
+    try {
+      localStorage.setItem("tsproxy-theme", nextTheme);
+    } catch {
+      // Ignore
+    }
+    try {
+      const next = await sendCommand<ExtensionStateSnapshot>({ type: "ui.setTheme", theme: nextTheme });
+      setSnapshot(next);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const displayedError = errorMsg ?? snapshot.lastError;
+  const preflight = snapshot.preflight;
+  const themeMeta = THEME_META[snapshot.theme] ?? THEME_META.system;
+
+  return (
+    <div class="app">
+      {snapshot.failClosedAlert?.active && (
+        <div class="banner banner-danger">
+          <div class="banner-title">
+            <span>FAIL-CLOSED: Targeted Traffic Blocked</span>
+          </div>
+          <div>{snapshot.failClosedAlert.reason}</div>
+          <div class="banner-actions">
+            {snapshot.localIwaKnownInstalled && (
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                onClick={() => void handleRecover("relaunch")}
+              >
+                Relaunch Engine
+              </button>
+            )}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void handleRecover("default")}
+            >
+              Switch to Default
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void handleRecover("direct")}
+            >
+              Switch to Direct
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!preflight.canControlProxy && preflight.proxyStatus === "error" && (
+        <div class="banner banner-danger">
+          <div class="banner-title">
+            {preflight.proxyLevelOfControl === "not_controllable"
+              ? "Proxy Locked by Enterprise Policy"
+              : "Proxy Permission Unavailable"}
+          </div>
+          <div>{preflight.proxyMessage}</div>
+          <div class="banner-actions">
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void openOrCopyChromeUrl("chrome://policy", "chrome://policy")}
+            >
+              Open Policy
+            </button>
+            <button type="button" class="btn btn-sm" onClick={() => void handleRecheckPreflight()}>
+              Re-check
+            </button>
+          </div>
+        </div>
+      )}
+
+      {preflight.proxyLevelOfControl === "controlled_by_other_extensions" && (
+        <div class="banner banner-warn">
+          <div class="banner-title">Proxy Overridden by Another Extension</div>
+          <div>{preflight.proxyMessage}</div>
+          <div class="banner-actions">
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void openOrCopyChromeUrl("chrome://extensions", "chrome://extensions")}
+            >
+              Open Extensions
+            </button>
+            <button type="button" class="btn btn-sm" onClick={() => void handleRecheckPreflight()}>
+              Re-check
+            </button>
+          </div>
+        </div>
+      )}
+
+      {preflight.canControlProxy && preflight.proxyStatus === "warn" && (
+        <div class="banner banner-warn">
+          <div class="banner-title">Environment Warning</div>
+          <div>{preflight.proxyMessage}</div>
+          <div class="banner-actions">
+            <button type="button" class="btn btn-sm" onClick={() => void handleRecheckPreflight()}>
+              Re-check
+            </button>
+          </div>
+        </div>
+      )}
+
+      {displayedError && (
+        <div class="banner banner-danger">
+          <div class="banner-title">
+            <span>Error</span>
+            <button type="button" class="btn btn-sm" onClick={() => setErrorMsg(null)}>
+              ×
+            </button>
+          </div>
+          <div>{displayedError}</div>
+        </div>
+      )}
+
+      {notice && (
+        <div class="banner banner-notice">
+          <div>{notice}</div>
+        </div>
+      )}
+
+      <header class="header">
+        <div class="header-top">
+          <select
+            class="engine-select"
+            value={activeEngine?.id ?? ""}
+            onChange={(e) => void handleEngineChange((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {snapshot.engines.map((eng) => {
+              const dot = eng.authError ? "✕" : eng.connected ? "●" : "○";
+              const roleTag = eng.role === "admin" ? "Admin" : "Shared";
+              return (
+                <option key={eng.id} value={eng.id}>
+                  {dot} {eng.label} ({roleTag})
+                </option>
+              );
+            })}
+          </select>
+
+          <button
+            type="button"
+            class="btn icon-btn"
+            aria-label={`Theme: ${themeMeta.label}`}
+            title={`Theme: ${themeMeta.label} (click to cycle)`}
+            onClick={() => void handleCycleTheme()}
+          >
+            {themeMeta.glyph}
+          </button>
+
+          {localAdminEngine?.connected ? (
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void sendCommand({ type: "engine.minimizeLocal" })}
+              title="Minimize IWA window"
+            >
+              Minimize IWA
+            </button>
+          ) : snapshot.localIwaLaunchState === "launching" ? (
+            <button type="button" class="btn btn-sm btn-primary" disabled>
+              Launching…
+            </button>
+          ) : snapshot.localIwaKnownInstalled ? (
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              onClick={() => void sendCommand({ type: "engine.launchLocal" })}
+            >
+              Launch IWA
+            </button>
+          ) : (
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              onClick={() => setShowInstallGuide(true)}
+            >
+              Install IWA
+            </button>
+          )}
+        </div>
+
+        <div class="mode-bar">
+          {MODES.map((m) => {
+            const isProxyBlocked = m.id !== "default" && !preflight.canControlProxy;
+            const isExitBlocked = m.id === "exit_node" && !exitNodeReady;
+            const isCombinedBlocked = m.id === "combined" && !anyRunning;
+            const disabled = isProxyBlocked || isExitBlocked || isCombinedBlocked;
+            const title = isProxyBlocked
+              ? preflight.proxyMessage
+              : isExitBlocked
+                ? "Select an Exit Node on the active engine first"
+                : isCombinedBlocked
+                  ? "Requires at least one running engine"
+                  : m.label;
+
+            return (
+              <button
+                key={m.id}
+                type="button"
+                class={
+                  snapshot.proxyMode === m.id
+                    ? `mode-btn mode-${m.id} active`
+                    : `mode-btn mode-${m.id}`
+                }
+                disabled={disabled}
+                title={title}
+                onClick={() => void handleModeClick(m.id)}
+              >
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {snapshot.proxyMode === "combined" && snapshot.combinedConflicts.length > 0 && (
+          <div class="conflict-box">
+            <div class="row">
+              <span>
+                <strong>{snapshot.combinedConflicts.length} route conflict(s)</strong> excluded from
+                Combined routing
+              </span>
+              <button
+                type="button"
+                class="btn btn-sm"
+                onClick={() => setShowConflicts((v) => !v)}
+              >
+                {showConflicts ? "Hide" : "Details"}
+              </button>
+            </div>
+            {showConflicts && (
+              <div style={{ marginTop: "6px", display: "flex", flexDirection: "column", gap: "4px" }}>
+                {snapshot.combinedConflicts.map((c, idx) => (
+                  <div key={`${c.kind}-${c.value}-${idx}`} class="mono">
+                    [{c.kind}] {c.value} ({c.engines.map((e) => e.label).join(" vs ")})
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </header>
+
+      <nav class="tabs">
+        <button
+          type="button"
+          class={!showInstallGuide && tab === "status" ? "tab-btn active" : "tab-btn"}
+          onClick={() => selectTab("status")}
+        >
+          Status
+        </button>
+        <button
+          type="button"
+          class={!showInstallGuide && tab === "sharing" ? "tab-btn active" : "tab-btn"}
+          onClick={() => selectTab("sharing")}
+        >
+          Clients &amp; Keys
+        </button>
+        <button
+          type="button"
+          class={!showInstallGuide && tab === "settings" ? "tab-btn active" : "tab-btn"}
+          onClick={() => selectTab("settings")}
+        >
+          Settings
+        </button>
+      </nav>
+
+      <main class="content">
+        {showInstallGuide ? (
+          <InstallGuide
+            snapshot={snapshot}
+            onClose={handleCloseInstallGuide}
+            onNotice={flashNotice}
+            onError={setErrorMsg}
+          />
+        ) : (
+          <>
+            {tab === "status" && (
+              <StatusTab
+                engine={activeEngine}
+                localIwaKnownInstalled={snapshot.localIwaKnownInstalled}
+                localIwaLaunchState={snapshot.localIwaLaunchState}
+                onOpenInstallGuide={() => setShowInstallGuide(true)}
+                onNotice={flashNotice}
+                onError={setErrorMsg}
+              />
+            )}
+            {tab === "sharing" && (
+              <SharingTab
+                snapshot={snapshot}
+                localAdminEngine={localAdminEngine}
+                onNotice={flashNotice}
+                onError={setErrorMsg}
+              />
+            )}
+            {tab === "settings" && (
+              <SettingsTab
+                snapshot={snapshot}
+                localAdminEngine={localAdminEngine}
+                onOpenInstallGuide={() => setShowInstallGuide(true)}
+                onNotice={flashNotice}
+                onError={setErrorMsg}
+              />
+            )}
+          </>
+        )}
+      </main>
+    </div>
+  );
+}

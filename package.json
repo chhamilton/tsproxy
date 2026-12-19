@@ -1,0 +1,34 @@
+{
+  "name": "tsproxy-monorepo",
+  "version": "0.3.4",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "packages/iwa",
+    "packages/extension"
+  ],
+  "scripts": {
+    "gen:dev-keys": "node scripts/gen-dev-keys.mjs",
+    "gen:icons": "node scripts/gen-icons.mjs",
+    "sync:version": "node scripts/sync-version.mjs",
+    "prepare:tailscale": "node scripts/prepare-tailscale.mjs",
+    "build:wasm": "npm run prepare:tailscale && cd packages/iwa-wasm && go run ./cmd/build-wasm",
+    "test": "vitest run",
+    "test:e2e": "node e2e/run-e2e.mjs",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build:dev": "npm run sync:version && npm run build -w @tsproxy/shared && npm run build:dev -w @tsproxy/iwa && npm run build:dev -w @tsproxy/extension",
+    "build:cws": "npm run sync:version && npm run build -w @tsproxy/shared && npm run build:cws -w @tsproxy/extension && node scripts/package-cws.mjs"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.6",
+    "@types/chrome": "^0.0.287",
+    "@types/node": "^22.10.0",
+    "preact": "^10.25.0",
+    "typescript": "^5.7.0",
+    "vite": "^6.0.0",
+    "vitest": "^2.1.0",
+    "wbn": "^0.0.10",
+    "wbn-sign": "^0.3.3"
+  }
+}

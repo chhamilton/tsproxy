@@ -1,0 +1,14 @@
+{
+  "name": "@tsproxy/extension",
+  "version": "0.3.4",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:dev": "vite build --mode dev && node scripts/build-ext.mjs dev",
+    "build:cws": "vite build --mode prod && node scripts/build-ext.mjs prod",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@tsproxy/shared": "*"
+  }
+}

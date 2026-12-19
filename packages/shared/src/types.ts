@@ -1,0 +1,323 @@
+export type ProxyMode = "default" | "direct" | "tailnet" | "combined" | "exit_node";
+
+export type FailSafeMode = "fail_closed" | "fail_open";
+
+export type EngineRole = "admin" | "readonly";
+
+export interface TailscalePrefs {
+  controlUrl: string;
+  hostname: string;
+  exitNodeId: string | null;
+  allowLan: boolean;
+  acceptDns: boolean;
+  acceptRoutes: boolean;
+  directUdp?: boolean;
+}
+
+export const DEFAULT_CONTROL_URL = "https://controlplane.tailscale.com";
+
+// Chromium Direct Sockets TCPServerSocket requires localPort == 0 || localPort >= 32768.
+// Manual overrides accept 32768-65535; auto-assigned sticky ports use 61000-65535
+// (above default Linux/ChromeOS ephemeral ip_local_port_range 32768-60999).
+export const SSH_RELAY_PORT_MIN = 32768;
+export const SSH_RELAY_PORT_MAX = 65535;
+export const SSH_RELAY_AUTO_PORT_MIN = 61000;
+export const SSH_RELAY_AUTO_PORT_MAX = 65535;
+export const SSH_RELAY_DEFAULT_ALLOWED_ORIGINS = [
+  "chrome-untrusted://terminal",
+  "chrome-extension://iodihamcpbpeioajjeobimgagajmlibd",
+] as const;
+
+export function pickRandomSshRelayPort(excludePort?: number): number {
+  const span = SSH_RELAY_AUTO_PORT_MAX - SSH_RELAY_AUTO_PORT_MIN + 1;
+  for (let i = 0; i < 16; i++) {
+    const candidate = SSH_RELAY_AUTO_PORT_MIN + Math.floor(Math.random() * span);
+    if (candidate !== excludePort) {
+      return candidate;
+    }
+  }
+  return excludePort === SSH_RELAY_AUTO_PORT_MIN
+    ? SSH_RELAY_AUTO_PORT_MIN + 1
+    : SSH_RELAY_AUTO_PORT_MIN;
+}
+
+export interface SshRelayConfig {
+  enabled: boolean;
+  port: number;
+}
+
+export interface SshRelayDiagnostics {
+  enabled: boolean;
+  listening: boolean;
+  port: number | null;
+  activeSessions: number;
+  totalSessions: number;
+  lastRoute: string | null;
+  lastError: string | null;
+  lastErrorAt: number | null;
+  lastReject: string | null;
+}
+
+export function defaultSshRelayConfig(excludePort?: number): SshRelayConfig {
+  return {
+    enabled: false,
+    port: pickRandomSshRelayPort(excludePort),
+  };
+}
+
+export function buildNasshRelayOptions(port: number): string {
+  return `--proxy-mode=corp-relay-v4@google.com --proxy-host=127.0.0.1 --proxy-port=${port} --no-use-ssl --relay-method=direct`;
+}
+
+export function normalizeControlUrlPref(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  const canonical = trimmed.replace(/\/+$/, "").toLowerCase();
+  if (canonical === DEFAULT_CONTROL_URL) return "";
+  return trimmed;
+}
+
+export function resolveControlUrl(raw?: string | null): string {
+  return normalizeControlUrlPref(raw) || DEFAULT_CONTROL_URL;
+}
+
+export function defaultTailscalePrefs(): TailscalePrefs {
+  return {
+    controlUrl: "",
+    hostname: "chromeos-iwa",
+    exitNodeId: null,
+    allowLan: true,
+    acceptDns: true,
+    acceptRoutes: true,
+    directUdp: true,
+  };
+}
+
+export const WIREGUARD_PROTOCOL_V1 = "wg-v1";
+export const WIREGUARD_PROTOCOL_PQ_HYBRID = "wg-v1-ts-pqh-v1";
+
+export interface PeerInfo {
+  id: string;
+  hostName: string;
+  dnsName: string;
+  tailscaleIps: string[];
+  os: string;
+  online: boolean;
+  exitNodeOption: boolean;
+  exitNodeActive: boolean;
+  primaryRoutes: string[];
+  tags?: string[];
+  curAddr?: string;
+  relay?: string;
+  protocol?: string;
+  pqCapable?: boolean;
+}
+
+export function getNodeTailnetName(
+  node: Pick<PeerInfo, "hostName" | "dnsName"> & { id?: string },
+  magicDnsSuffix?: string
+): string {
+  const dns = (node.dnsName ?? "").trim().replace(/\.+$/, "");
+  const sfx = (magicDnsSuffix ?? "").trim().replace(/\.+$/, "").toLowerCase();
+  if (dns) {
+    if (sfx && dns.toLowerCase().endsWith(`.${sfx}`)) {
+      return dns.slice(0, -(sfx.length + 1));
+    }
+    if (!sfx && dns.includes(".")) {
+      return dns.split(".")[0]!;
+    }
+    return dns;
+  }
+  return (node.hostName ?? "").trim() || (node.id ?? "");
+}
+
+export function getNodeShortName(
+  node: Pick<PeerInfo, "hostName" | "dnsName">,
+  magicDnsSuffix?: string
+): string {
+  const dns = (node.dnsName ?? "").trim().replace(/\.+$/, "");
+  const sfx = (magicDnsSuffix ?? "").trim().replace(/\.+$/, "").toLowerCase();
+  if (dns) {
+    if (sfx && dns.toLowerCase().endsWith(`.${sfx}`)) {
+      const trimmed = dns.slice(0, -(sfx.length + 1));
+      if (trimmed && !trimmed.includes(".")) {
+        return trimmed;
+      }
+    } else if (!sfx && dns.includes(".")) {
+      const first = dns.split(".")[0]?.trim() ?? "";
+      if (first) {
+        return first;
+      }
+    } else if (!dns.includes(".")) {
+      return dns;
+    }
+  }
+  return (node.hostName ?? "").trim();
+}
+
+export interface SharedClientInfo {
+  clientId: string;
+  label: string;
+  connected: boolean;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
+export interface ActiveInviteStatus {
+  uri: string;
+  seq: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface ClockStats {
+  ticks: number;
+  maxDriftMs: number;
+  lastTickAt: number;
+}
+
+export interface WsServerDiagnostics {
+  listening: boolean;
+  port: number | null;
+  lastError: string | null;
+  lastReject: string | null;
+  totalAccepted: number;
+}
+
+export interface SocksServerDiagnostics {
+  totalConnections: number;
+  activeConnections: number;
+  lastError: string | null;
+  lastErrorAt: number | null;
+}
+
+export interface UdpBridgeDiagnostics {
+  available: boolean;
+  enabled: boolean;
+  activeSockets: number;
+  txPackets: number;
+  rxPackets: number;
+  txDropped: number;
+  rxDropped: number;
+  txErrors: number;
+  rebinds: number;
+  lastError: string | null;
+}
+
+export interface EngineStatus {
+  instanceId: string;
+  label: string;
+  appVersion?: string;
+  tailscaleVersion?: string;
+  engineMode: "spike" | "tailscale";
+  backendState: "Stopped" | "NeedsLogin" | "Starting" | "Running" | "Error";
+  controlUrl: string;
+  magicDnsSuffix: string;
+  searchDomains: string[];
+  splitDnsDomains?: string[];
+  derpHosts: string[];
+  socksPort: number | null;
+  controlPort: number | null;
+  selfNode: PeerInfo | null;
+  peers: PeerInfo[];
+  acceptedSubnets: string[];
+  activeExitNode: { id: string; label: string } | null;
+  prefs: TailscalePrefs;
+  tailnetName?: string;
+  healthWarnings?: string[];
+  browseToUrl?: string | null;
+  errorMessage?: string | null;
+  clockStats?: ClockStats;
+  wsDiag?: WsServerDiagnostics;
+  socksDiag?: SocksServerDiagnostics;
+  udpDiag?: UdpBridgeDiagnostics;
+  sshRelayConfig?: SshRelayConfig;
+  sshRelayDiag?: SshRelayDiagnostics;
+  effectiveProxyMode?: ProxyMode;
+  sharedClients?: SharedClientInfo[];
+  pendingInvite?: ActiveInviteStatus | null;
+}
+
+export type CombinedConflictKind =
+  | "magic_dns_suffix"
+  | "search_domain"
+  | "peer_ip"
+  | "subnet_overlap"
+  | "short_hostname";
+
+export interface CombinedConflict {
+  kind: CombinedConflictKind;
+  value: string;
+  engines: { id: string; label: string }[];
+}
+
+export type AdminRpcRequest =
+  | { reqId: string; method: "engine.up" }
+  | { reqId: string; method: "engine.down" }
+  | { reqId: string; method: "engine.login"; params?: { authKey?: string } }
+  | { reqId: string; method: "engine.logout" }
+  | { reqId: string; method: "engine.setPrefs"; params: Partial<TailscalePrefs> }
+  | { reqId: string; method: "engine.setLabel"; params: { label: string } }
+  | { reqId: string; method: "engine.ping"; params: { peerId: string } }
+  | { reqId: string; method: "engine.revokeClient"; params: { clientId: string } }
+  | { reqId: string; method: "engine.revokeAllClients" }
+  | { reqId: string; method: "engine.createInvite" }
+  | { reqId: string; method: "engine.getStatus" }
+  | { reqId: string; method: "engine.minimize" }
+  | { reqId: string; method: "sshRelay.setConfig"; params: Partial<SshRelayConfig> }
+  | { reqId: string; method: "proxy.syncMode"; params: { mode: ProxyMode; failClosed: boolean } }
+  | { reqId: string; method: "control.ping" };
+
+export type AdminPortInbound =
+  | { type: "ANNOUNCE"; status: EngineStatus }
+  | { type: "STATUS_UPDATE"; status: EngineStatus }
+  | { type: "RPC_RESPONSE"; reqId: string; ok: true; result?: unknown }
+  | { type: "RPC_RESPONSE"; reqId: string; ok: false; error: string }
+  | { type: "HEARTBEAT"; ts: number }
+  | { type: "SHUTTING_DOWN" };
+
+export type AdminPortOutbound =
+  | { type: "RPC_REQUEST"; req: AdminRpcRequest }
+  | { type: "HEARTBEAT_ACK"; ts: number };
+
+export type WsHandshakeMessage =
+  | { type: "hello"; v: 1; instanceId: string; serverNonce: string }
+  | {
+      type: "auth";
+      instanceId: string;
+      clientId: string;
+      label: string;
+      clientNonce: string;
+      mac: string;
+    }
+  | {
+      type: "pair";
+      instanceId: string;
+      inviteSeq: number;
+      expiresAt: number;
+      label: string;
+      clientNonce: string;
+      mac: string;
+    }
+  | { type: "auth_ok"; serverMac: string };
+
+export type ReadonlyClientEvent =
+  | { type: "pair.credentials"; clientId: string; clientSecret: string }
+  | { type: "status.update"; status: EngineStatus }
+  | { type: "control.pong"; ts: number }
+  | { type: "error"; code: 403; message: string };
+
+export type ReadonlyClientCommand = { type: "control.ping"; ts: number };
+
+export function sanitizeStatusForReadonly(status: EngineStatus): EngineStatus {
+  const {
+    sharedClients: _ignoredClients,
+    pendingInvite: _ignoredInvite,
+    browseToUrl: _ignoredUrl,
+    sshRelayConfig: _ignoredSshCfg,
+    sshRelayDiag: _ignoredSshDiag,
+    effectiveProxyMode: _ignoredProxyMode,
+    ...safe
+  } = status;
+  return safe;
+}

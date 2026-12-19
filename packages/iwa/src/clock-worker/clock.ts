@@ -1,0 +1,26 @@
+interface ClockInitMessage {
+  sab: SharedArrayBuffer;
+  intervalMs?: number;
+}
+
+self.onmessage = (ev: MessageEvent<ClockInitMessage>) => {
+  const { sab, intervalMs = 250 } = ev.data;
+  const i32 = new Int32Array(sab, 0, 4);
+  const f64 = new Float64Array(sab, 16, 2);
+
+  f64[0] = Date.now();
+  while (Atomics.load(i32, 0) === 0) {
+    const startPerf = performance.now();
+    Atomics.wait(i32, 0, 0, intervalMs);
+    if (Atomics.load(i32, 0) !== 0) break;
+
+    const elapsed = performance.now() - startPerf;
+    const drift = Math.max(0, Math.round(elapsed - intervalMs));
+    Atomics.add(i32, 1, 1);
+    const prevMax = Atomics.load(i32, 2);
+    if (drift > prevMax) {
+      Atomics.store(i32, 2, drift);
+    }
+    f64[0] = Date.now();
+  }
+};

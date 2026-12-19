@@ -1,0 +1,31 @@
+# Secrets & private signing keys — NEVER commit
+secrets/
+config/dev.json
+config/prod.json
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+
+# Build outputs & dependencies
+node_modules/
+dist/
+dist-web/
+dist-dev/
+dist-cws/
+packages/iwa/src/wasm/wasm_exec.js
+packages/iwa-wasm/.tailscale-src/
+e2e/.tmp/
+e2e/bin/
+e2e/node_modules/
+*.swbn
+*.wbn
+*.crx
+*.zip
+*.wasm
+*.wasm.gz
+coverage/
+.vite/
+external/

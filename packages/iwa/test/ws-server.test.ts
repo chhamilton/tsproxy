@@ -1,0 +1,767 @@
+import {
+  DIR_CLIENT_TO_SERVER,
+  DIR_SERVER_TO_CLIENT,
+  EngineStatus,
+  ReadonlyClientEvent,
+  WsHandshakeMessage,
+  computeHandshakeMac,
+  computePairHandshakeMac,
+  decryptJsonFrame,
+  deriveSessionKeys,
+  encryptJsonFrame,
+  fromBase64Url,
+  randomBytes,
+  toBase64Url,
+  verifyHandshakeMac,
+  verifyPairHandshakeMac,
+  defaultTailscalePrefs,
+} from "@tsproxy/shared";
+import { describe, expect, it } from "vitest";
+import {
+  ReadonlyWsServer,
+  WS_OPCODE_BINARY,
+  WS_OPCODE_CLOSE,
+  WS_OPCODE_TEXT,
+  computeWebSocketAccept,
+  encodeWsFrame,
+  parseHttpUpgradeRequest,
+  tryDecodeWsClientFrame,
+} from "../src/net/ws-server.js";
+
+function maskClientFrame(opcode: number, payload: Uint8Array): Uint8Array {
+  const maskKey = new Uint8Array([0x37, 0xfa, 0x21, 0x3d]);
+  const len = payload.length;
+  let headerLen = 2;
+  if (len >= 126 && len <= 0xffff) headerLen = 4;
+  else if (len > 0xffff) headerLen = 10;
+
+  const out = new Uint8Array(headerLen + 4 + len);
+  out[0] = 0x80 | opcode;
+  if (len < 126) {
+    out[1] = 0x80 | len;
+  } else if (len <= 0xffff) {
+    out[1] = 0x80 | 126;
+    new DataView(out.buffer).setUint16(2, len, false);
+  } else {
+    out[1] = 0x80 | 127;
+    const view = new DataView(out.buffer);
+    view.setUint32(2, 0, false);
+    view.setUint32(6, len, false);
+  }
+  out.set(maskKey, headerLen);
+  for (let i = 0; i < len; i++) {
+    out[headerLen + 4 + i] = payload[i]! ^ maskKey[i & 3]!;
+  }
+  return out;
+}
+
+describe("Strict RFC 6455 WS server helpers", () => {
+  const expectedHost = "127.0.0.1:31417";
+  const expectedOrigin = "chrome-extension://opphdkejkdhiddhoddfkncjfhjbmgiod";
+  const enc = new TextEncoder();
+
+  it("validates Host, Origin, path, and upgrade headers strictly", () => {
+    const valid = enc.encode(
+      [
+        "GET /ws HTTP/1.1",
+        `Host: ${expectedHost}`,
+        `Origin: ${expectedOrigin}`,
+        "Upgrade: websocket",
+        "Connection: keep-alive, Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    expect(parseHttpUpgradeRequest(valid, expectedHost, expectedOrigin)).toEqual({
+      status: "ok",
+      secWebSocketKey: "dGhlIHNhbXBsZSBub25jZQ==",
+      bytesConsumed: valid.length,
+    });
+
+    const badOrigin = enc.encode(
+      [
+        "GET /ws HTTP/1.1",
+        `Host: ${expectedHost}`,
+        "Origin: https://evil.example",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    expect(parseHttpUpgradeRequest(badOrigin, expectedHost, expectedOrigin)).toMatchObject({
+      status: "reject",
+      httpStatus: 403,
+    });
+
+    const badHost = enc.encode(
+      [
+        "GET /ws HTTP/1.1",
+        "Host: evil.local:31417",
+        `Origin: ${expectedOrigin}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    expect(parseHttpUpgradeRequest(badHost, expectedHost, expectedOrigin)).toMatchObject({
+      status: "reject",
+      httpStatus: 403,
+    });
+
+    const badPath = enc.encode(
+      [
+        "GET /admin HTTP/1.1",
+        `Host: ${expectedHost}`,
+        `Origin: ${expectedOrigin}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    expect(parseHttpUpgradeRequest(badPath, expectedHost, expectedOrigin)).toMatchObject({
+      status: "reject",
+      httpStatus: 404,
+    });
+  });
+
+  it("computes the RFC 6455 Sec-WebSocket-Accept vector", async () => {
+    expect(await computeWebSocketAccept("dGhlIHNhbXBsZSBub25jZQ==")).toBe(
+      "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+  });
+
+  it("decodes masked 7-bit and 16-bit client frames and rejects unmasked frames", () => {
+    const smallPayload = enc.encode('{"type":"hello"}');
+    const maskedSmall = maskClientFrame(WS_OPCODE_TEXT, smallPayload);
+    expect(tryDecodeWsClientFrame(maskedSmall)).toEqual({
+      status: "ok",
+      frame: { fin: true, opcode: WS_OPCODE_TEXT, payload: smallPayload },
+      bytesConsumed: maskedSmall.length,
+    });
+
+    const largePayload = new Uint8Array(1024);
+    for (let i = 0; i < largePayload.length; i++) largePayload[i] = i & 0xff;
+    const maskedLarge = maskClientFrame(WS_OPCODE_BINARY, largePayload);
+    expect(tryDecodeWsClientFrame(maskedLarge)).toEqual({
+      status: "ok",
+      frame: { fin: true, opcode: WS_OPCODE_BINARY, payload: largePayload },
+      bytesConsumed: maskedLarge.length,
+    });
+
+    const unmasked = encodeWsFrame(WS_OPCODE_TEXT, smallPayload);
+    expect(tryDecodeWsClientFrame(unmasked).status).toBe("error");
+  });
+});
+
+function createMockSocketPair() {
+  const s2c = new TransformStream<Uint8Array, Uint8Array>(
+    undefined,
+    { highWaterMark: 16 },
+    { highWaterMark: 16 }
+  );
+  let c2sController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const serverReadable = new ReadableStream<Uint8Array>({
+    start(controller) {
+      c2sController = controller;
+    },
+  });
+  let closed = false;
+
+  const serverSocket = {
+    opened: Promise.resolve({
+      readable: serverReadable,
+      writable: s2c.writable,
+    }),
+    closed: Promise.resolve(),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      try {
+        c2sController?.close();
+      } catch {
+        // Ignore if already closed
+      }
+    },
+  } as unknown as TCPSocket;
+
+  const clientWriter = {
+    write: async (chunk: Uint8Array) => {
+      if (closed) throw new Error("Socket closed");
+      c2sController?.enqueue(chunk);
+    },
+    close: async () => {
+      try {
+        c2sController?.close();
+      } catch {
+        // Ignore
+      }
+    },
+  };
+
+  return {
+    serverSocket,
+    clientWriter,
+    clientReader: s2c.readable.getReader(),
+  };
+}
+
+function tryDecodeUnmaskedServerFrame(
+  buf: Uint8Array
+): { status: "need_more" } | { status: "ok"; opcode: number; payload: Uint8Array; bytesConsumed: number } {
+  if (buf.length < 2) return { status: "need_more" };
+  const opcode = buf[0]! & 0x0f;
+  let len = buf[1]! & 0x7f;
+  let offset = 2;
+  if (len === 126) {
+    if (buf.length < 4) return { status: "need_more" };
+    len = new DataView(buf.buffer, buf.byteOffset + 2, 2).getUint16(0, false);
+    offset = 4;
+  } else if (len === 127) {
+    if (buf.length < 10) return { status: "need_more" };
+    len = new DataView(buf.buffer, buf.byteOffset + 2, 8).getUint32(4, false);
+    offset = 10;
+  }
+  if (buf.length < offset + len) return { status: "need_more" };
+  return {
+    status: "ok",
+    opcode,
+    payload: buf.subarray(offset, offset + len),
+    bytesConsumed: offset + len,
+  };
+}
+
+describe("ReadonlyWsServer end-to-end handshake & encryption", () => {
+  const extId = "opphdkejkdhiddhoddfkncjfhjbmgiod";
+  const instanceId = "inst-test-001";
+  const clientId = "cli-test-001";
+  const secretBytes = randomBytes(32);
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  function makeStatus(): EngineStatus {
+    return {
+      instanceId,
+      label: "Personal Tailnet",
+      engineMode: "spike",
+      backendState: "Running",
+      controlUrl: "https://controlplane.tailscale.com",
+      magicDnsSuffix: "tail111.ts.net",
+      searchDomains: [],
+      derpHosts: [],
+      socksPort: 41234,
+      controlPort: 31881,
+      selfNode: null,
+      peers: [],
+      acceptedSubnets: [],
+      activeExitNode: null,
+      prefs: defaultTailscalePrefs(),
+      pendingInvite: {
+        uri: "tsproxy://v2/secret-must-be-stripped",
+        seq: 1,
+        createdAt: 1,
+        expiresAt: 9999999999999,
+      },
+      sharedClients: [{ clientId: "other", label: "Other", connected: true, createdAt: 1, lastSeenAt: 1 }],
+    };
+  }
+
+  it("completes HTTP upgrade, mutual HMAC handshake, encrypted status stream, ping/pong, and revocation", async () => {
+    let revoked = false;
+    const connectedIds: string[] = [];
+
+    const srv = new ReadonlyWsServer(
+      extId,
+      () => instanceId,
+      () => makeStatus(),
+      {
+        authenticateClient: async (params) => {
+          if (revoked || params.clientId !== clientId) {
+            return { ok: false, reason: "Revoked" };
+          }
+          const valid = await verifyHandshakeMac(
+            secretBytes,
+            "tsproxy-v1-client-auth",
+            params.clientNonce,
+            params.serverNonce,
+            instanceId,
+            params.clientId,
+            params.macBytes
+          );
+          return valid ? { ok: true, secretBytes } : { ok: false, reason: "Bad MAC" };
+        },
+        onClientConnected: (id) => connectedIds.push(id),
+        onClientDisconnected: () => {},
+      }
+    );
+    srv.setPortForTest(31881);
+
+    const { serverSocket, clientWriter, clientReader } = createMockSocketPair();
+    const handlePromise = srv.handleClient(serverSocket);
+
+    let pending = new Uint8Array(0);
+    const readMore = async () => {
+      const { value, done } = await clientReader.read();
+      if (done || !value) throw new Error("Unexpected EOF");
+      const merged = new Uint8Array(pending.length + value.length);
+      merged.set(pending, 0);
+      merged.set(value, pending.length);
+      pending = merged;
+    };
+
+    const readFrame = async () => {
+      while (true) {
+        const res = tryDecodeUnmaskedServerFrame(pending);
+        if (res.status === "ok") {
+          pending = pending.subarray(res.bytesConsumed);
+          return res;
+        }
+        await readMore();
+      }
+    };
+
+    // 1. Send HTTP upgrade
+    const upgradeReq = enc.encode(
+      [
+        "GET /ws HTTP/1.1",
+        "Host: 127.0.0.1:31881",
+        `Origin: chrome-extension://${extId}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    await clientWriter.write(upgradeReq);
+
+    while (!dec.decode(pending).includes("\r\n\r\n")) {
+      await readMore();
+    }
+    const respText = dec.decode(pending);
+    const hdrEnd = respText.indexOf("\r\n\r\n");
+    expect(respText.slice(0, hdrEnd)).toContain("HTTP/1.1 101 Switching Protocols");
+    expect(respText.slice(0, hdrEnd)).toContain("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    pending = pending.subarray(hdrEnd + 4);
+
+    // 2. Receive Hello
+    const helloFrame = await readFrame();
+    expect(helloFrame.opcode).toBe(WS_OPCODE_TEXT);
+    const hello = JSON.parse(dec.decode(helloFrame.payload)) as Extract<WsHandshakeMessage, { type: "hello" }>;
+    expect(hello.type).toBe("hello");
+    expect(hello.instanceId).toBe(instanceId);
+
+    // 3. Send Auth
+    const serverNonce = fromBase64Url(hello.serverNonce);
+    const clientNonce = randomBytes(32);
+    const clientMac = await computeHandshakeMac(
+      secretBytes,
+      "tsproxy-v1-client-auth",
+      clientNonce,
+      serverNonce,
+      instanceId,
+      clientId
+    );
+    const authMsg: WsHandshakeMessage = {
+      type: "auth",
+      instanceId,
+      clientId,
+      label: "Corp Profile",
+      clientNonce: toBase64Url(clientNonce),
+      mac: toBase64Url(clientMac),
+    };
+    await clientWriter.write(maskClientFrame(WS_OPCODE_TEXT, enc.encode(JSON.stringify(authMsg))));
+
+    // 4. Verify Auth OK
+    const authOkFrame = await readFrame();
+    expect(authOkFrame.opcode).toBe(WS_OPCODE_TEXT);
+    const authOk = JSON.parse(dec.decode(authOkFrame.payload)) as Extract<WsHandshakeMessage, { type: "auth_ok" }>;
+    expect(authOk.type).toBe("auth_ok");
+    expect(
+      await verifyHandshakeMac(
+        secretBytes,
+        "tsproxy-v1-server-auth",
+        clientNonce,
+        serverNonce,
+        instanceId,
+        clientId,
+        fromBase64Url(authOk.serverMac)
+      )
+    ).toBe(true);
+
+    // 5. Decrypt initial status.update & verify admin fields are sanitized out
+    const { c2sKey, s2cKey } = await deriveSessionKeys(secretBytes, clientNonce, serverNonce);
+    const statusFrame = await readFrame();
+    expect(connectedIds).toEqual([clientId]);
+    expect(statusFrame.opcode).toBe(WS_OPCODE_BINARY);
+    const statusEv = await decryptJsonFrame<ReadonlyClientEvent>(
+      s2cKey,
+      DIR_SERVER_TO_CLIENT,
+      0,
+      statusFrame.payload
+    );
+    expect(statusEv.type).toBe("status.update");
+    if (statusEv.type === "status.update") {
+      expect(statusEv.status.socksPort).toBe(41234);
+      expect(statusEv.status.pendingInvite).toBeUndefined();
+      expect(statusEv.status.sharedClients).toBeUndefined();
+    }
+
+    // 6. Mutating command on read-only WS returns encrypted 403 and records lastReject
+    const forbiddenBytes = await encryptJsonFrame(c2sKey, DIR_CLIENT_TO_SERVER, 0, {
+      type: "engine.logout",
+    });
+    await clientWriter.write(maskClientFrame(WS_OPCODE_BINARY, forbiddenBytes));
+
+    const forbiddenFrame = await readFrame();
+    expect(forbiddenFrame.opcode).toBe(WS_OPCODE_BINARY);
+    const forbiddenEv = await decryptJsonFrame<ReadonlyClientEvent>(
+      s2cKey,
+      DIR_SERVER_TO_CLIENT,
+      1,
+      forbiddenFrame.payload
+    );
+    expect(forbiddenEv).toEqual({
+      type: "error",
+      code: 403,
+      message: "Read-only session: mutating commands are forbidden",
+    });
+    expect(srv.getDiagnostics().lastReject).toContain("engine.logout");
+
+    // 7. Subsequent valid encrypted control.ping -> expect encrypted control.pong
+    const pingBytes = await encryptJsonFrame(c2sKey, DIR_CLIENT_TO_SERVER, 1, {
+      type: "control.ping",
+      ts: 4242,
+    });
+    await clientWriter.write(maskClientFrame(WS_OPCODE_BINARY, pingBytes));
+
+    const pongFrame = await readFrame();
+    expect(pongFrame.opcode).toBe(WS_OPCODE_BINARY);
+    const pongEv = await decryptJsonFrame<ReadonlyClientEvent>(
+      s2cKey,
+      DIR_SERVER_TO_CLIENT,
+      2,
+      pongFrame.payload
+    );
+    expect(pongEv).toEqual({ type: "control.pong", ts: 4242 });
+
+    // 8. Revoke client -> expect WS close frame 4003
+    revoked = true;
+    const disconnectPromise = srv.disconnectClient(clientId, "Revoked by host profile");
+    const closeFrame = await readFrame();
+    await disconnectPromise;
+    expect(closeFrame.opcode).toBe(WS_OPCODE_CLOSE);
+    const closeCode = new DataView(closeFrame.payload.buffer, closeFrame.payload.byteOffset, 2).getUint16(
+      0,
+      false
+    );
+    expect(closeCode).toBe(4003);
+
+    await handlePromise;
+  });
+
+  it("records lastReject diagnostic when HTTP upgrade Origin does not match", async () => {
+    const srv = new ReadonlyWsServer(
+      extId,
+      () => instanceId,
+      () => makeStatus(),
+      {
+        authenticateClient: async () => ({ ok: false, reason: "n/a" }),
+        onClientConnected: () => {},
+        onClientDisconnected: () => {},
+      }
+    );
+    srv.setPortForTest(31881);
+
+    const { serverSocket, clientWriter, clientReader } = createMockSocketPair();
+    const handlePromise = srv.handleClient(serverSocket);
+
+    await clientWriter.write(
+      enc.encode(
+        [
+          "GET /ws HTTP/1.1",
+          "Host: 127.0.0.1:31881",
+          "Origin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "",
+          "",
+        ].join("\r\n")
+      )
+    );
+
+    const { value } = await clientReader.read();
+    expect(dec.decode(value)).toContain("HTTP/1.1 403 Forbidden");
+    await handlePromise;
+    expect(srv.getDiagnostics().lastReject).toContain("Forbidden Origin");
+  });
+
+  it("completes single-use pair handshake, delivers encrypted pair.credentials before status.update, and rejects reused/expired invites with 4003", async () => {
+    const inviteSecretBytes = randomBytes(32);
+    const inviteSeq = 3;
+    const expiresAt = Date.now() + 300_000;
+    let inviteConsumed = false;
+    let expiredMode = false;
+    const pairedClients = new Map<string, Uint8Array>();
+
+    const srv = new ReadonlyWsServer(
+      extId,
+      () => instanceId,
+      () => makeStatus(),
+      {
+        authenticateClient: async (params) => {
+          const sec = pairedClients.get(params.clientId);
+          if (!sec) return { ok: false, reason: "This client was revoked by the host profile." };
+          const valid = await verifyHandshakeMac(
+            sec,
+            "tsproxy-v1-client-auth",
+            params.clientNonce,
+            params.serverNonce,
+            instanceId,
+            params.clientId,
+            params.macBytes
+          );
+          return valid ? { ok: true, secretBytes: sec } : { ok: false, reason: "Invalid client HMAC" };
+        },
+        authenticatePair: async (params) => {
+          if (expiredMode) {
+            return {
+              ok: false,
+              reason: "This key has expired — generate a new key from the host profile.",
+            };
+          }
+          if (inviteConsumed || params.inviteSeq !== inviteSeq) {
+            return {
+              ok: false,
+              reason: "This key is no longer valid — generate a new key from the host profile.",
+            };
+          }
+          const valid = await verifyPairHandshakeMac(
+            inviteSecretBytes,
+            "tsproxy-v2-pair-client",
+            params.clientNonce,
+            params.serverNonce,
+            instanceId,
+            inviteSeq,
+            expiresAt,
+            params.macBytes
+          );
+          if (!valid) return { ok: false, reason: "Invalid pairing key (HMAC mismatch)." };
+          inviteConsumed = true;
+          const mintedId = "minted-client-42";
+          const mintedSecretBytes = randomBytes(32);
+          pairedClients.set(mintedId, mintedSecretBytes);
+          return {
+            ok: true,
+            clientId: mintedId,
+            clientSecret: toBase64Url(mintedSecretBytes),
+            handshakeSecretBytes: inviteSecretBytes,
+          };
+        },
+        onClientConnected: () => {},
+        onClientDisconnected: () => {},
+      }
+    );
+    srv.setPortForTest(31881);
+
+    const openWs = async () => {
+      const pair = createMockSocketPair();
+      const handlePromise = srv.handleClient(pair.serverSocket);
+      let pending = new Uint8Array(0);
+      const readMore = async () => {
+        const { value, done } = await pair.clientReader.read();
+        if (done || !value) throw new Error("Unexpected EOF");
+        const merged = new Uint8Array(pending.length + value.length);
+        merged.set(pending, 0);
+        merged.set(value, pending.length);
+        pending = merged;
+      };
+      const readFrame = async () => {
+        while (true) {
+          const res = tryDecodeUnmaskedServerFrame(pending);
+          if (res.status === "ok") {
+            pending = pending.subarray(res.bytesConsumed);
+            return res;
+          }
+          await readMore();
+        }
+      };
+      await pair.clientWriter.write(
+        enc.encode(
+          [
+            "GET /ws HTTP/1.1",
+            "Host: 127.0.0.1:31881",
+            `Origin: chrome-extension://${extId}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "",
+            "",
+          ].join("\r\n")
+        )
+      );
+      while (!dec.decode(pending).includes("\r\n\r\n")) await readMore();
+      pending = pending.subarray(dec.decode(pending).indexOf("\r\n\r\n") + 4);
+      const helloFrame = await readFrame();
+      const hello = JSON.parse(dec.decode(helloFrame.payload)) as Extract<WsHandshakeMessage, { type: "hello" }>;
+      return { pair, handlePromise, readFrame, hello };
+    };
+
+    // 1. Successful pairing
+    const s1 = await openWs();
+    const serverNonce1 = fromBase64Url(s1.hello.serverNonce);
+    const clientNonce1 = randomBytes(32);
+    const pairMac = await computePairHandshakeMac(
+      inviteSecretBytes,
+      "tsproxy-v2-pair-client",
+      clientNonce1,
+      serverNonce1,
+      instanceId,
+      inviteSeq,
+      expiresAt
+    );
+    await s1.pair.clientWriter.write(
+      maskClientFrame(
+        WS_OPCODE_TEXT,
+        enc.encode(
+          JSON.stringify({
+            type: "pair",
+            instanceId,
+            inviteSeq,
+            expiresAt,
+            label: "Secondary",
+            clientNonce: toBase64Url(clientNonce1),
+            mac: toBase64Url(pairMac),
+          } satisfies WsHandshakeMessage)
+        )
+      )
+    );
+    const authOkFrame = await s1.readFrame();
+    const authOk = JSON.parse(dec.decode(authOkFrame.payload)) as Extract<WsHandshakeMessage, { type: "auth_ok" }>;
+    expect(
+      await verifyPairHandshakeMac(
+        inviteSecretBytes,
+        "tsproxy-v2-pair-server",
+        clientNonce1,
+        serverNonce1,
+        instanceId,
+        inviteSeq,
+        expiresAt,
+        fromBase64Url(authOk.serverMac)
+      )
+    ).toBe(true);
+
+    const { s2cKey } = await deriveSessionKeys(inviteSecretBytes, clientNonce1, serverNonce1);
+    const credsFrame = await s1.readFrame();
+    const credsEv = await decryptJsonFrame<ReadonlyClientEvent>(s2cKey, DIR_SERVER_TO_CLIENT, 0, credsFrame.payload);
+    expect(credsEv.type).toBe("pair.credentials");
+    if (credsEv.type !== "pair.credentials") throw new Error("Expected pair.credentials");
+    expect(credsEv.clientId).toBe("minted-client-42");
+    expect(credsEv.clientSecret).not.toBe(toBase64Url(inviteSecretBytes));
+
+    const statusFrame = await s1.readFrame();
+    const statusEv = await decryptJsonFrame<ReadonlyClientEvent>(s2cKey, DIR_SERVER_TO_CLIENT, 1, statusFrame.payload);
+    expect(statusEv.type).toBe("status.update");
+    if (statusEv.type === "status.update") {
+      expect(statusEv.status.pendingInvite).toBeUndefined();
+    }
+    await s1.pair.clientWriter.close();
+    await s1.handlePromise;
+
+    // 2. Reconnect with minted clientSecret via "auth"
+    const s2 = await openWs();
+    const mintedSecretBytes = fromBase64Url(credsEv.clientSecret);
+    const serverNonce2 = fromBase64Url(s2.hello.serverNonce);
+    const clientNonce2 = randomBytes(32);
+    const authMac = await computeHandshakeMac(
+      mintedSecretBytes,
+      "tsproxy-v1-client-auth",
+      clientNonce2,
+      serverNonce2,
+      instanceId,
+      credsEv.clientId
+    );
+    await s2.pair.clientWriter.write(
+      maskClientFrame(
+        WS_OPCODE_TEXT,
+        enc.encode(
+          JSON.stringify({
+            type: "auth",
+            instanceId,
+            clientId: credsEv.clientId,
+            label: "Secondary Renamed",
+            clientNonce: toBase64Url(clientNonce2),
+            mac: toBase64Url(authMac),
+          } satisfies WsHandshakeMessage)
+        )
+      )
+    );
+    const authOk2 = JSON.parse(dec.decode((await s2.readFrame()).payload)) as WsHandshakeMessage;
+    expect(authOk2.type).toBe("auth_ok");
+    await s2.pair.clientWriter.close();
+    await s2.handlePromise;
+
+    // 3. Reusing spent invite closes 4003 with "no longer valid"
+    const s3 = await openWs();
+    await s3.pair.clientWriter.write(
+      maskClientFrame(
+        WS_OPCODE_TEXT,
+        enc.encode(
+          JSON.stringify({
+            type: "pair",
+            instanceId,
+            inviteSeq,
+            expiresAt,
+            label: "Reuser",
+            clientNonce: toBase64Url(clientNonce1),
+            mac: toBase64Url(pairMac),
+          } satisfies WsHandshakeMessage)
+        )
+      )
+    );
+    const close3 = await s3.readFrame();
+    expect(close3.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(new DataView(close3.payload.buffer, close3.payload.byteOffset, 2).getUint16(0, false)).toBe(4003);
+    expect(dec.decode(close3.payload.subarray(2))).toMatch(/no longer valid/i);
+    await s3.handlePromise;
+
+    // 4. Expired invite closes 4003 with "expired"
+    expiredMode = true;
+    const s4 = await openWs();
+    await s4.pair.clientWriter.write(
+      maskClientFrame(
+        WS_OPCODE_TEXT,
+        enc.encode(
+          JSON.stringify({
+            type: "pair",
+            instanceId,
+            inviteSeq: inviteSeq + 1,
+            expiresAt,
+            label: "Late",
+            clientNonce: toBase64Url(clientNonce1),
+            mac: toBase64Url(pairMac),
+          } satisfies WsHandshakeMessage)
+        )
+      )
+    );
+    const close4 = await s4.readFrame();
+    expect(close4.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(new DataView(close4.payload.buffer, close4.payload.byteOffset, 2).getUint16(0, false)).toBe(4003);
+    expect(dec.decode(close4.payload.subarray(2))).toMatch(/expired/i);
+    await s4.handlePromise;
+  });
+});

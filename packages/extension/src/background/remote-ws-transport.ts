@@ -1,0 +1,384 @@
+import {
+  DIR_CLIENT_TO_SERVER,
+  DIR_SERVER_TO_CLIENT,
+  EngineStatus,
+  ReadonlyClientCommand,
+  ReadonlyClientEvent,
+  WsHandshakeMessage,
+  computeHandshakeMac,
+  computePairHandshakeMac,
+  decryptJsonFrame,
+  deriveSessionKeys,
+  encryptJsonFrame,
+  fromBase64Url,
+  randomBytes,
+  toBase64Url,
+  verifyHandshakeMac,
+  verifyPairHandshakeMac,
+} from "@tsproxy/shared";
+import { ImportedEngineRecord } from "../shared-types.js";
+
+export interface RemoteTransportCallbacks {
+  getProfileLabel: () => string;
+  onPairCredentials: (engineId: string, clientId: string, clientSecret: string) => Promise<void>;
+  onStatusUpdate: (engineId: string, status: EngineStatus) => void;
+  onAuthError: (engineId: string, error: string) => void;
+  onDisconnected: (engineId: string, reason: string) => void;
+  onStateChange?: (engineId: string) => void;
+}
+
+export class RemoteWsTransport {
+  private ws: WebSocket | null = null;
+  private status: EngineStatus | null = null;
+  private connected = false;
+  private authError: string | null = null;
+  private lastConnectError: string | null = null;
+  private attemptCount = 0;
+  private stopped = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private backoffMs = 1000;
+
+  constructor(
+    private readonly record: ImportedEngineRecord,
+    private readonly callbacks: RemoteTransportCallbacks
+  ) {}
+
+  getRecord(): ImportedEngineRecord {
+    return this.record;
+  }
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  getAuthError(): string | null {
+    return this.authError;
+  }
+
+  getLastConnectError(): string | null {
+    return this.lastConnectError;
+  }
+
+  getStatus(): EngineStatus | null {
+    return this.status;
+  }
+
+  start(): void {
+    this.stopped = false;
+    this.authError = null;
+    this.lastConnectError = null;
+    this.attemptCount = 0;
+    this.connectNow();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.clearTimers();
+    if (this.ws) {
+      try {
+        this.ws.close(1000, "Removed");
+      } catch {
+        // Ignore
+      }
+      this.ws = null;
+    }
+    this.connected = false;
+  }
+
+  reconnectForLabelUpdate(): void {
+    if (!this.connected || this.stopped || this.authError) {
+      return;
+    }
+    const oldWs = this.ws;
+    // Clear active reference first so oldWs.onclose skips disconnect/fail-closed triggers
+    this.ws = null;
+    this.clearTimers();
+    this.connected = false;
+    try {
+      oldWs?.close(1000, "Label updated");
+    } catch {
+      // Ignore
+    }
+    this.connectNow();
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.keepAliveTimer !== null) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.authError) return;
+    if (this.reconnectTimer !== null) return;
+    const delay = this.backoffMs;
+    this.backoffMs = Math.min(15_000, this.backoffMs * 2);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectNow();
+    }, delay);
+  }
+
+  private connectNow(): void {
+    if (this.stopped) return;
+    this.clearTimers();
+
+    const isPairing =
+      typeof this.record.pendingInviteSeq === "number" &&
+      typeof this.record.pendingInviteExpiresAt === "number";
+    if (isPairing && Date.now() > this.record.pendingInviteExpiresAt!) {
+      this.authError = "This key has expired — generate a new key from the host profile.";
+      this.lastConnectError = null;
+      this.callbacks.onAuthError(this.record.id, this.authError);
+      return;
+    }
+
+    this.attemptCount += 1;
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(`ws://127.0.0.1:${this.record.port}/ws`);
+      ws.binaryType = "arraybuffer";
+    } catch (err) {
+      this.lastConnectError = (err as Error).message;
+      this.callbacks.onStateChange?.(this.record.id);
+      this.callbacks.onDisconnected(this.record.id, this.lastConnectError);
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.ws = ws;
+    const secretBytes = fromBase64Url(this.record.secret);
+    const inviteSeq = isPairing ? this.record.pendingInviteSeq! : 0;
+    const inviteExpiresAt = isPairing ? this.record.pendingInviteExpiresAt! : 0;
+    let awaitingCredentials = isPairing;
+    let handshakePhase: "hello" | "auth_ok" | "session" = "hello";
+    let clientNonce: Uint8Array | null = null;
+    let serverNonce: Uint8Array | null = null;
+    let c2sKey: CryptoKey | null = null;
+    let s2cKey: CryptoKey | null = null;
+    let clientSeq = 0;
+    let expectedServerSeq = 0;
+
+    // Serialize async message processing so sequence numbers remain strictly ordered
+    let msgQueue: Promise<void> = Promise.resolve();
+
+    const sendEncryptedCommand = async (cmd: ReadonlyClientCommand): Promise<void> => {
+      if (!c2sKey || ws.readyState !== WebSocket.OPEN) return;
+      const seq = clientSeq;
+      clientSeq += 1;
+      const frame = await encryptJsonFrame(c2sKey, DIR_CLIENT_TO_SERVER, seq, cmd);
+      ws.send(frame);
+    };
+
+    ws.onmessage = (event: MessageEvent) => {
+      msgQueue = msgQueue
+        .then(async () => {
+          if (this.ws !== ws || this.stopped) return;
+
+          if (handshakePhase !== "session") {
+            if (typeof event.data !== "string") {
+              ws.close(4003, "Expected handshake JSON");
+              return;
+            }
+            const msg = JSON.parse(event.data) as WsHandshakeMessage;
+
+            if (handshakePhase === "hello") {
+              if (msg.type !== "hello" || msg.v !== 1 || msg.instanceId !== this.record.id) {
+                this.authError = "Port occupied by unexpected engine instance";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
+              serverNonce = fromBase64Url(msg.serverNonce);
+              clientNonce = randomBytes(32);
+              let authMsg: WsHandshakeMessage;
+              if (isPairing) {
+                const mac = await computePairHandshakeMac(
+                  secretBytes,
+                  "tsproxy-v2-pair-client",
+                  clientNonce,
+                  serverNonce,
+                  this.record.id,
+                  inviteSeq,
+                  inviteExpiresAt
+                );
+                authMsg = {
+                  type: "pair",
+                  instanceId: this.record.id,
+                  inviteSeq,
+                  expiresAt: inviteExpiresAt,
+                  label: this.callbacks.getProfileLabel(),
+                  clientNonce: toBase64Url(clientNonce),
+                  mac: toBase64Url(mac),
+                };
+              } else {
+                const mac = await computeHandshakeMac(
+                  secretBytes,
+                  "tsproxy-v1-client-auth",
+                  clientNonce,
+                  serverNonce,
+                  this.record.id,
+                  this.record.clientId
+                );
+                authMsg = {
+                  type: "auth",
+                  instanceId: this.record.id,
+                  clientId: this.record.clientId,
+                  label: this.callbacks.getProfileLabel(),
+                  clientNonce: toBase64Url(clientNonce),
+                  mac: toBase64Url(mac),
+                };
+              }
+              handshakePhase = "auth_ok";
+              ws.send(JSON.stringify(authMsg));
+              return;
+            }
+
+            if (handshakePhase === "auth_ok") {
+              if (msg.type !== "auth_ok" || !clientNonce || !serverNonce) {
+                ws.close(4003, "Unexpected handshake response");
+                return;
+              }
+              const serverMac = fromBase64Url(msg.serverMac);
+              const valid = isPairing
+                ? await verifyPairHandshakeMac(
+                    secretBytes,
+                    "tsproxy-v2-pair-server",
+                    clientNonce,
+                    serverNonce,
+                    this.record.id,
+                    inviteSeq,
+                    inviteExpiresAt,
+                    serverMac
+                  )
+                : await verifyHandshakeMac(
+                    secretBytes,
+                    "tsproxy-v1-server-auth",
+                    clientNonce,
+                    serverNonce,
+                    this.record.id,
+                    this.record.clientId,
+                    serverMac
+                  );
+              if (!valid) {
+                this.authError = "Server identity check failed";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
+              // Future improvement: upgrade pairing to use ephemeral ML-KEM (or hybrid
+              // P-384 + ML-KEM) for forward secrecy of the delivered clientSecret against
+              // a passive localhost observer. Avoid bare 256-bit curves (P-256 / X25519).
+              const keys = await deriveSessionKeys(secretBytes, clientNonce, serverNonce);
+              c2sKey = keys.c2sKey;
+              s2cKey = keys.s2cKey;
+              handshakePhase = "session";
+              if (!isPairing) {
+                this.connected = true;
+                this.authError = null;
+                this.lastConnectError = null;
+                this.attemptCount = 0;
+                this.backoffMs = 1000;
+                this.callbacks.onStateChange?.(this.record.id);
+
+                // 20s ping resets MV3 Service Worker 30s idle timer (Chrome 116+)
+                this.keepAliveTimer = setInterval(() => {
+                  void sendEncryptedCommand({ type: "control.ping", ts: Date.now() }).catch(() => {});
+                }, 20_000);
+              }
+              return;
+            }
+            return;
+          }
+
+          // Encrypted session phase
+          if (!(event.data instanceof ArrayBuffer) || !s2cKey) {
+            ws.close(1003, "Expected encrypted binary frame");
+            return;
+          }
+          try {
+            const ev = await decryptJsonFrame<ReadonlyClientEvent>(
+              s2cKey,
+              DIR_SERVER_TO_CLIENT,
+              expectedServerSeq,
+              new Uint8Array(event.data)
+            );
+            expectedServerSeq += 1;
+            if (awaitingCredentials) {
+              if (ev.type !== "pair.credentials") {
+                ws.close(4003, "Expected pair credentials");
+                return;
+              }
+              await this.callbacks.onPairCredentials(this.record.id, ev.clientId, ev.clientSecret);
+              awaitingCredentials = false;
+              this.connected = true;
+              this.authError = null;
+              this.lastConnectError = null;
+              this.attemptCount = 0;
+              this.backoffMs = 1000;
+              this.callbacks.onStateChange?.(this.record.id);
+
+              // 20s ping resets MV3 Service Worker 30s idle timer (Chrome 116+)
+              this.keepAliveTimer = setInterval(() => {
+                void sendEncryptedCommand({ type: "control.ping", ts: Date.now() }).catch(() => {});
+              }, 20_000);
+              return;
+            }
+            if (ev.type === "status.update") {
+              this.status = ev.status;
+              this.callbacks.onStatusUpdate(this.record.id, ev.status);
+            }
+          } catch {
+            ws.close(4003, "Session decryption failed");
+          }
+        })
+        .catch((err) => {
+          this.lastConnectError = `Handshake error: ${(err as Error).message || String(err)}`;
+          this.callbacks.onStateChange?.(this.record.id);
+          try {
+            ws.close(1011, "Client error");
+          } catch {
+            // Ignore
+          }
+        });
+    };
+
+    ws.onclose = (ev: CloseEvent) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.clearTimers();
+      const wasConnected = this.connected;
+      this.connected = false;
+      this.status = null;
+
+      if (this.stopped) return;
+
+      if (ev.code === 4003) {
+        this.authError = ev.reason || "Revoked or unauthorized key";
+        this.lastConnectError = null;
+        this.callbacks.onAuthError(this.record.id, this.authError);
+        return;
+      }
+
+      const reasonPart = ev.reason ? `: ${ev.reason}` : "";
+      this.lastConnectError = `Closed (code ${ev.code}${reasonPart}) · retry #${this.attemptCount}. Check if a proxy intercepts 127.0.0.1.`;
+      this.callbacks.onStateChange?.(this.record.id);
+
+      if (wasConnected) {
+        this.callbacks.onDisconnected(this.record.id, ev.reason || "Remote engine disconnected");
+      }
+      this.scheduleReconnect();
+    };
+
+    ws.onerror = () => {
+      // Handled in onclose
+    };
+  }
+}

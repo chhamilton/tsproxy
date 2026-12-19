@@ -1,0 +1,45 @@
+From 21df5d97eb0ba6f68148e7d4d5137a830f52787a Mon Sep 17 00:00:00 2001
+From: Chris Hamilton <chhamilton@gmail.com>
+Date: Sat, 19 Dec 2026 03:43:09 +0000
+Subject: [PATCH 3/3] derp/derphttp, wgengine/magicsock: keep WebSocket DERP
+ connections across rebinds
+
+Store ConnectedState (including LocalAddr) when derphttp connects over WebSockets, and guard prefixes checks in maybeCloseDERPsOnRebind with la.IsValid() so WebSocket DERP connections without a valid local IP are not torn down spuriously on rebind.
+
+Related to #22592.
+
+Signed-off-by: Chris Hamilton <chhamilton@gmail.com>
+---
+ derp/derphttp/derphttp_client.go | 5 +++++
+ wgengine/magicsock/derp.go       | 2 +-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/derp/derphttp/derphttp_client.go b/derp/derphttp/derphttp_client.go
+index 347b43f..c03cca9 100644
+--- a/derp/derphttp/derphttp_client.go
++++ b/derp/derphttp/derphttp_client.go
+@@ -508,6 +508,11 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
+ 		c.tlsState = wsTLSState
+ 		c.connGen++
+ 		recordConnectTLSMetric(wsTLSState)
++		localAddr, _ := c.client.LocalAddr()
++		c.atomicState.Store(ConnectedState{
++			Connected: true,
++			LocalAddr: localAddr,
++		})
+ 		return c.client, c.connGen, nil
+ 	case c.url != nil:
+ 		c.logf("%s: connecting to %v", caller, c.url)
+diff --git a/wgengine/magicsock/derp.go b/wgengine/magicsock/derp.go
+index f7d6c32..aaab86e 100644
+--- a/wgengine/magicsock/derp.go
++++ b/wgengine/magicsock/derp.go
+@@ -925,7 +925,7 @@ func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
+ 			c.closeOrReconnectDERPLocked(regionID, "rebind-no-localaddr")
+ 			continue
+ 		}
+-		if !tsaddr.PrefixesContainsIP(okayLocalIPs, la.Addr()) {
++		if la.IsValid() && !tsaddr.PrefixesContainsIP(okayLocalIPs, la.Addr()) {
+ 			c.closeOrReconnectDERPLocked(regionID, "rebind-default-route-change")
+ 			continue
+ 		}

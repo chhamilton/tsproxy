@@ -1,0 +1,162 @@
+networks:
+  e2e-public:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.51.100.0/24
+  e2e-private:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24
+  e2e-private2:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.88.0.0/24
+  e2e-lan:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+services:
+  e2e-tailnet:
+    build:
+      context: .
+      dockerfile: Dockerfile.harness
+    command:
+      - "--mode=tailnet"
+      - "--tls-cert=/certs/server.crt"
+      - "--tls-key=/certs/server.key"
+      - "--derp-ip=198.51.100.10"
+      - "--stun-port=3478"
+      - "--stun-listen=true"
+    environment:
+      - SSL_CERT_FILE=/certs/ca.crt
+      - TS_NO_LOGS_NO_SUPPORT=true
+    volumes:
+      - ./.tmp/certs:/certs:ro
+    extra_hosts:
+      - "control.e2e.test:127.0.0.1"
+      - "derp.e2e.test:127.0.0.1"
+    networks:
+      e2e-public:
+        ipv4_address: 198.51.100.10
+      e2e-private:
+        ipv4_address: 10.77.0.2
+
+  e2e-public-target:
+    build:
+      context: .
+      dockerfile: Dockerfile.harness
+    command:
+      - "--mode=echo-http"
+      - "--listen=:80"
+      - "--name=public-target"
+    networks:
+      e2e-public:
+        ipv4_address: 198.51.100.30
+
+  e2e-subnet-target:
+    build:
+      context: .
+      dockerfile: Dockerfile.harness
+    command:
+      - "--mode=echo-http"
+      - "--listen=:80"
+      - "--name=subnet-target"
+    networks:
+      e2e-private:
+        ipv4_address: 10.77.0.10
+
+  e2e-tailnet-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.harness
+    command:
+      - "--mode=tailnet"
+      - "--tls-cert=/certs/server.crt"
+      - "--tls-key=/certs/server.key"
+      - "--control-host=control2.e2e.test"
+      - "--derp-host=derp2.e2e.test"
+      - "--derp-ip=198.51.100.11"
+      - "--stun-port=3479"
+      - "--stun-listen=false"
+      - "--magic-dns=tail-e2e2.ts.net"
+      - "--peer-name=peer-beta"
+      - "--subnet-cidr=10.88.0.0/24"
+      - "--subnet-ip=10.88.0.10"
+      - "--extra-subnets=10.77.0.0/24"
+      - "--require-auth=false"
+    environment:
+      - SSL_CERT_FILE=/certs/ca.crt
+      - TS_NO_LOGS_NO_SUPPORT=true
+    volumes:
+      - ./.tmp/certs:/certs:ro
+    extra_hosts:
+      - "control2.e2e.test:127.0.0.1"
+      - "derp2.e2e.test:127.0.0.1"
+    networks:
+      e2e-public:
+        ipv4_address: 198.51.100.11
+      e2e-private2:
+        ipv4_address: 10.88.0.2
+
+  e2e-subnet2-target:
+    build:
+      context: .
+      dockerfile: Dockerfile.harness
+    command:
+      - "--mode=echo-http"
+      - "--listen=:80"
+      - "--name=subnet2-target"
+    networks:
+      e2e-private2:
+        ipv4_address: 10.88.0.10
+
+  e2e-lan-target:
+    build:
+      context: .
+      dockerfile: Dockerfile.harness
+    command:
+      - "--mode=echo-http"
+      - "--listen=:80"
+      - "--name=lan-target"
+    networks:
+      e2e-lan:
+        ipv4_address: 172.30.0.40
+
+  e2e-browser:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    depends_on:
+      - e2e-tailnet
+      - e2e-tailnet-2
+      - e2e-public-target
+      - e2e-subnet-target
+      - e2e-subnet2-target
+      - e2e-lan-target
+    shm_size: "1gb"
+    environment:
+      - NODE_PATH=/e2e-runner/node_modules
+    extra_hosts:
+      - "control.e2e.test:198.51.100.10"
+      - "derp.e2e.test:198.51.100.10"
+      - "control2.e2e.test:198.51.100.11"
+      - "derp2.e2e.test:198.51.100.11"
+      - "public.e2e.test:198.51.100.30"
+      - "lan.e2e.test:172.30.0.40"
+    volumes:
+      - ../packages/iwa/dist:/artifacts/iwa:ro
+      - ../packages/extension/dist-dev:/artifacts/ext:ro
+      - ../config/dev.json:/artifacts/dev.json:ro
+      - ../VERSION:/artifacts/VERSION:ro
+      - ./.tmp/certs:/certs:ro
+      - ./tests:/e2e/tests:ro
+    networks:
+      e2e-public:
+        ipv4_address: 198.51.100.20
+      e2e-lan:
+        ipv4_address: 172.30.0.20
