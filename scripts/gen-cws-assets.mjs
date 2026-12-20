@@ -33,6 +33,9 @@ if (!process.env.TSPROXY_IN_DOCKER) {
       "HOME=/tmp",
       "-e",
       "TSPROXY_IN_DOCKER=1",
+      ...(process.env.TSPROXY_ASSET_VERSION
+        ? ["-e", `TSPROXY_ASSET_VERSION=${process.env.TSPROXY_ASSET_VERSION}`]
+        : []),
       "-e",
       "NODE_PATH=/e2e-runner/node_modules",
       "-v",
@@ -153,7 +156,9 @@ function rgbaPngToRgbPng(buf, bgRgb = [15, 23, 42]) {
 }
 
 // ---------- Synthetic Non-Identifying Fixtures ----------
-const appVersion = fs.readFileSync(path.join(rootDir, "VERSION"), "utf-8").trim();
+const appVersion =
+  process.env.TSPROXY_ASSET_VERSION ||
+  fs.readFileSync(path.join(rootDir, "VERSION"), "utf-8").trim();
 const prodCfgPath = path.join(rootDir, "config/prod.json");
 const prodCfg = fs.existsSync(prodCfgPath)
   ? JSON.parse(fs.readFileSync(prodCfgPath, "utf-8"))
@@ -401,7 +406,7 @@ function makeFixtures() {
     iwaPlatformNote: "ChromeOS supports Isolated Web Apps natively via chrome://iwa-dev.",
     canControlProxy: true,
     proxyStatus: "ok",
-    proxyMessage: "Proxy control is active for this profile.",
+    proxyMessage: "Active (controlled by TsProxy)",
   };
 
   return {
@@ -492,8 +497,7 @@ function makeFixtures() {
 // ---------- HTML Showcase Templates ----------
 function renderBrowserShowcase({
   dark,
-  badgeText,
-  badgeColor,
+  accentColor,
   modeIconPath,
   omniboxUrl,
   scenario,
@@ -527,7 +531,7 @@ function renderBrowserShowcase({
   const bulletHtml = bullets
     .map(
       ([title, desc]) =>
-        `<li><span class="check" style="background:${badgeColor}"></span><div><strong>${title}</strong><span>${desc}</span></div></li>`
+        `<li><span class="check" style="background:${accentColor}"></span><div><strong>${title}</strong><span>${desc}</span></div></li>`
     )
     .join("");
   const tagHtml = tags.map((t) => `<span class="tag">${t}</span>`).join("");
@@ -579,13 +583,7 @@ function renderBrowserShowcase({
     border: 1.5px solid ${iconHighlightBorder}; position: relative;
     display: flex; align-items: center; justify-content: center;
   }
-  .ts-action img { width: 22px; height: 22px; display: block; margin-top: -2px; }
-  .ts-badge {
-    position: absolute; bottom: 1px; right: 1px; min-width: 19px; height: 12px; padding: 0 3px;
-    border-radius: 3px; background: ${badgeColor}; color: #fff; font-size: 8.5px; font-weight: 800;
-    letter-spacing: 0.02em; display: flex; align-items: center; justify-content: center; line-height: 1;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.35);
-  }
+  .ts-action img { width: 22px; height: 22px; display: block; }
   .ext-divider { width: 1px; height: 18px; background: ${toolbarBorder}; margin: 0 2px; }
   .viewport {
     flex: 1; background: ${viewportBg}; position: relative; display: flex; align-items: center;
@@ -598,7 +596,7 @@ function renderBrowserShowcase({
   .brand-row img { width: 52px; height: 52px; border-radius: 12px; }
   .eyebrow {
     font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.09em;
-    color: ${badgeColor};
+    color: ${accentColor};
   }
   .brand-sub { font-size: 13px; color: ${textMuted}; margin-top: 2px; }
   h1 {
@@ -643,7 +641,6 @@ function renderBrowserShowcase({
         <div class="ext-strip">
           <div class="ts-action">
             <img src="${modeIconPath}" alt="" />
-            <span class="ts-badge">${badgeText}</span>
           </div>
           <div class="ext-divider"></div>
           <div class="ext-slot">⊕</div>
@@ -656,7 +653,7 @@ function renderBrowserShowcase({
             <img src="/ext-icons/icon-128.png" alt="TsProxy" />
             <div>
               <div class="eyebrow">${eyebrow}</div>
-              <div class="brand-sub">TsProxy v${appVersion} · ChromeOS Tailscale &amp; Headscale</div>
+              <div class="brand-sub">TsProxy · ChromeOS Tailscale &amp; Headscale</div>
             </div>
           </div>
           <h1>${headline}</h1>
@@ -775,7 +772,7 @@ function renderIwaShowcase() {
         <img src="/iwa-icons/icon-128.png" alt="TsProxy Engine" />
         <div>
           <div class="eyebrow">Companion Isolated Web App</div>
-          <div class="brand-sub">TsProxy Engine v${appVersion} · Signed Web Bundle (.swbn)</div>
+          <div class="brand-sub">TsProxy Engine · Signed Web Bundle (.swbn)</div>
         </div>
       </div>
       <h1>Passive WASM Tailscale Engine</h1>
@@ -836,7 +833,7 @@ function renderIwaShowcase() {
               <span class="btn">Copy Key</span>
               <span class="btn btn-secondary">New Key</span>
             </div>
-            <div class="share-meta">Single-use · expires in 4m 38s</div>
+            <div class="share-meta">Single-use key #4 · expires in 4:38</div>
           </section>
         </main>
       </div>
@@ -932,8 +929,7 @@ const fixtures = makeFixtures();
 const showcases = {
   status: renderBrowserShowcase({
     dark: false,
-    badgeText: "TS",
-    badgeColor: "#16a34a",
+    accentColor: "#16a34a",
     modeIconPath: "/ext-icons/modes/tailnet-32.png",
     omniboxUrl: "nas-home.homelab.ts.net",
     scenario: "status",
@@ -948,8 +944,7 @@ const showcases = {
   }),
   sharing: renderBrowserShowcase({
     dark: false,
-    badgeText: "ALL",
-    badgeColor: "#6366f1",
+    accentColor: "#6366f1",
     modeIconPath: "/ext-icons/modes/combined-32.png",
     omniboxUrl: "build-01.work.ts.net",
     scenario: "sharing",
@@ -964,8 +959,7 @@ const showcases = {
   }),
   settings: renderBrowserShowcase({
     dark: true,
-    badgeText: "EXIT",
-    badgeColor: "#c026d3",
+    accentColor: "#c026d3",
     modeIconPath: "/ext-icons/modes/exit_node-32.png",
     omniboxUrl: "chromeos-iwa.homelab.ts.net",
     scenario: "settings",

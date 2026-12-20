@@ -20,7 +20,7 @@ const manifest = {
   name: mode === "dev" ? "TsProxy (Dev)" : "TsProxy",
   version: appVersion,
   description:
-    "Tailscale-over-WASM proxy switcher and controller for the TsProxy Isolated Web App.",
+    "Tailscale and Headscale proxy switcher and controller for the companion TsProxy Isolated Web App.",
   minimum_chrome_version: "116",
   icons: {
     "16": "icons/icon-16.png",

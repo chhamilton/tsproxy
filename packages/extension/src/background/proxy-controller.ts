@@ -724,7 +724,7 @@ export class ProxyController {
             "default",
             "",
             "#64748b",
-            "TsProxy: Default (System / Corp)",
+            "TsProxy: Default (System)",
             force
           );
         } else if (mode === "direct") {

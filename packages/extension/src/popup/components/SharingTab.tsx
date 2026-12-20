@@ -222,7 +222,7 @@ export function SharingTab({
             <input
               class="input"
               type="text"
-              placeholder="e.g. Corp Profile"
+              placeholder="e.g. Work Profile"
               value={profileLabel}
               onInput={(e) => setProfileLabel((e.currentTarget as HTMLInputElement).value)}
             />

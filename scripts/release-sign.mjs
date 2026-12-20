@@ -310,7 +310,11 @@ try {
   }
   run("gh", editArgs);
 
-  console.log(`\nPublished GitHub Release: ${releaseJson.url}`);
+  const publishedUrl =
+    run("gh", ["release", "view", tag, "--json", "url", "--jq", ".url"], {
+      capture: true,
+    }).trim() || releaseJson.url;
+  console.log(`\nPublished GitHub Release: ${publishedUrl}`);
   console.log(`Local signed IWA: ${localSwbnOut}`);
   if (crxResult) {
     console.log(`Local signed CRX3 (for CWS upload): ${localCrxOut}`);

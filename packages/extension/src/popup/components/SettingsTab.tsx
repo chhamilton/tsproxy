@@ -177,7 +177,7 @@ export function SettingsTab({
     setConfirmLogout(false);
     try {
       await sendCommand({ type: "engine.adminRpc", req: { method: "engine.logout" } });
-      onNotice("Logged out of Tailscale node.");
+      onNotice("Logged out of tailnet node.");
     } catch (err) {
       onError((err as Error).message);
     }
@@ -271,12 +271,15 @@ export function SettingsTab({
       setShowPortEditor(false);
     }
   };
-  const relayRoutingSummary =
-    snapshot.proxyMode === "default" || snapshot.proxyMode === "direct"
+  const relayRoutingSummary = snapshot.failClosedAlert?.active
+    ? "Fail-closed active — tunneled SSH targets blocked until recovered."
+    : snapshot.proxyMode === "default" || snapshot.proxyMode === "direct"
       ? "Direct passthrough (all SSH/SFTP hosts connect directly)."
       : snapshot.proxyMode === "exit_node"
         ? `Exit Node mode (${st?.prefs.allowLan ? "LAN Direct, tailnet & public via Exit Node" : "LAN blocked locally, all traffic via WireGuard/Exit Node"}).`
-        : "Tailnet/Split DNS/subnets via WireGuard; other hosts Direct passthrough.";
+        : snapshot.proxyMode === "combined"
+          ? "Local engine's tailnet/Split DNS/subnets via WireGuard; other hosts Direct passthrough (shared remote engines apply to browser proxy only)."
+          : "Tailnet/Split DNS/subnets via WireGuard; other hosts Direct passthrough.";
 
   return (
     <>
@@ -385,7 +388,7 @@ export function SettingsTab({
 
       {localAdminEngine?.connected && st ? (
         <form class="card" onSubmit={(e) => void handleSaveNodePrefs(e)}>
-          <div class="card-title">Local Engine &amp; Headscale Preferences</div>
+          <div class="card-title">Local Engine &amp; Tailnet Preferences</div>
           <div class="field">
             <span class="field-label">Engine Display Label</span>
             <input
@@ -425,7 +428,7 @@ export function SettingsTab({
               checked={acceptDns}
               onChange={(e) => setAcceptDns((e.currentTarget as HTMLInputElement).checked)}
             />
-            <span>Use Tailscale MagicDNS</span>
+            <span>Use MagicDNS</span>
           </label>
           <label class="check-row">
             <input
@@ -470,8 +473,8 @@ export function SettingsTab({
         <div class="card">
           <div class="card-title">Local Engine Preferences</div>
           <div class="muted">
-            Launch the same-profile IWA to configure Control Server URL (Headscale), hostname, and
-            Tailscale options.
+            Launch the same-profile IWA to configure Control Server URL (Tailscale/Headscale),
+            hostname, and node options.
           </div>
         </div>
       )}
@@ -649,7 +652,7 @@ export function SettingsTab({
           Chrome extensions cannot silently install IWAs. For first-time setup in this profile, open{" "}
           <span
             class="mono copyable"
-            onClick={() => copyStr("chrome://iwa-dev", "chrome://iwa-dev URL")}
+            onClick={() => void openOrCopyChromeUrl("chrome://iwa-dev", "chrome://iwa-dev")}
           >
             chrome://iwa-dev
           </span>
@@ -669,7 +672,7 @@ export function SettingsTab({
               class="btn btn-sm"
               onClick={() => copyStr(snapshot.localIwaOrigin, "IWA Origin")}
             >
-              Copy ID
+              Copy Origin
             </button>
           </div>
         </div>

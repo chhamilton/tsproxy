@@ -414,7 +414,7 @@ export function renderLandingHtml({
         </div>
         <div class="card">
           <h3><span class="tag-dot" style="background:var(--green)"></span>Direct P2P &amp; PQ WireGuard</h3>
-          <p>Includes Direct Sockets UDP traversal with DERP fallback, TSMP ping, peer search with tailnet display names, and per-peer hybrid post-quantum WireGuard status badges.</p>
+          <p>Includes Direct Sockets UDP traversal with DERP fallback, peer ping (Disco/TSMP), peer search with tailnet display names, and per-peer hybrid post-quantum WireGuard status badges.</p>
         </div>
         <div class="card">
           <h3><span class="tag-dot" style="background:var(--primary)"></span>Tailscale &amp; Headscale</h3>
@@ -428,16 +428,16 @@ export function renderLandingHtml({
       <p class="section-sub">Click any image to enlarge. Rendered from the extension and companion IWA UI using synthetic data.</p>
       <div class="shot-grid">
         <figure class="shot">
-          <img src="./assets/screenshot-1-status.png" alt="TsProxy Status tab in light mode with Tailnet toolbar badge" loading="lazy" />
-          <figcaption><strong>Status &amp; Peer Diagnostics</strong> — Tailnet mode active (<code>TS</code> badge), Direct UDP stats, active subnet routes, and exit node controls.</figcaption>
+          <img src="./assets/screenshot-1-status.png" alt="TsProxy Status tab in light mode with green Tailnet toolbar icon" loading="lazy" />
+          <figcaption><strong>Status &amp; Peer Diagnostics</strong> — Tailnet mode active (green toolbar icon), Direct UDP stats, active subnet routes, and exit node controls.</figcaption>
         </figure>
         <figure class="shot">
-          <img src="./assets/screenshot-2-sharing.png" alt="TsProxy Clients and Keys tab in light mode with Combined toolbar badge" loading="lazy" />
-          <figcaption><strong>Multi-Profile Sharing &amp; Combined Mode</strong> — Combined routing (<code>ALL</code> badge), single-use 5-minute invite keys, and individual client revocation.</figcaption>
+          <img src="./assets/screenshot-2-sharing.png" alt="TsProxy Clients and Keys tab in light mode with indigo Combined toolbar icon" loading="lazy" />
+          <figcaption><strong>Multi-Profile Sharing &amp; Combined Mode</strong> — Combined routing (indigo toolbar icon), single-use 5-minute invite keys, and individual client revocation.</figcaption>
         </figure>
         <figure class="shot">
-          <img src="./assets/screenshot-3-settings.png" alt="TsProxy Settings tab in dark mode with Exit Node toolbar badge" loading="lazy" />
-          <figcaption><strong>Settings &amp; Dark Mode</strong> — Exit Node mode (<code>EXIT</code> badge), permissions preflight, fail-closed policy, Headscale URL, and theme switcher.</figcaption>
+          <img src="./assets/screenshot-3-settings.png" alt="TsProxy Settings tab in dark mode with magenta Exit Node toolbar icon" loading="lazy" />
+          <figcaption><strong>Settings &amp; Dark Mode</strong> — Exit Node mode (magenta toolbar icon), permissions preflight, fail-closed policy, Headscale URL, and theme switcher.</figcaption>
         </figure>
         <figure class="shot">
           <img src="./assets/screenshot-4-iwa.png" alt="Companion TsProxy Engine Isolated Web App window" loading="lazy" />
@@ -591,8 +591,8 @@ export function renderPrivacyHtml({ repo }) {
         <table>
           <thead><tr><th>Permission</th><th>Purpose</th></tr></thead>
           <tbody>
-            <tr><td><code>proxy</code></td><td>Sets browser PAC scripts and fixed proxy rules to route selected traffic through the local TsProxy IWA SOCKS5 proxy on <code>127.0.0.1</code> (and enforces fail-closed blocking on unexpected disconnect).</td></tr>
-            <tr><td><code>storage</code></td><td>Persists local extension preferences and shared-engine client credentials in <code>chrome.storage.local</code>.</td></tr>
+            <tr><td><code>proxy</code></td><td>Sets browser PAC scripts and direct-mode proxy rules to route selected traffic through the local TsProxy IWA SOCKS5 proxy on <code>127.0.0.1</code> (and enforces fail-closed blocking on unexpected disconnect).</td></tr>
+            <tr><td><code>storage</code></td><td>Persists local extension preferences and shared-engine client credentials in <code>chrome.storage.local</code> (and transient fail-closed alert state in <code>chrome.storage.session</code>).</td></tr>
             <tr><td><code>notifications</code></td><td>Displays alerts when fail-closed protection activates after an engine disconnect or client revocation.</td></tr>
             <tr><td><code>http://127.0.0.1/*</code></td><td>Connects secondary Chrome profiles to a host profile's TsProxy IWA over authenticated loopback WebSockets. No external hosts are accessed.</td></tr>
           </tbody>

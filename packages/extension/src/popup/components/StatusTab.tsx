@@ -238,7 +238,7 @@ export function StatusTab({
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
               <div class="muted">
-                No local IWA detected in this profile. Install it to host a Tailscale engine here,
+                No local IWA detected in this profile. Install it to host a Tailscale/Headscale engine here,
                 or connect to another profile&apos;s IWA in Clients &amp; Keys.
               </div>
               <div class="row" style={{ justifyContent: "flex-end" }}>
@@ -483,7 +483,7 @@ export function StatusTab({
             onCopy={(id, val, lbl) => copyText(val, lbl, id)}
           />
         ) : (
-          <div class="muted">Not signed in to Tailscale.</div>
+          <div class="muted">Not signed in.</div>
         )}
       </div>
 

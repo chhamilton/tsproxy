@@ -32,6 +32,7 @@ import (
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
+	"tailscale.com/tsconst"
 	"tailscale.com/tsd"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/nettype"
@@ -710,7 +711,7 @@ func (e *wasmEngine) buildSnapshot() wasmSnapshot {
 	case "NeedsMachineAuth":
 		backendState = "NeedsLogin"
 		if notifyErr == "" {
-			notifyErr = "Machine awaiting admin approval in Tailscale admin console."
+			notifyErr = "Machine awaiting approval in your tailnet admin console."
 		}
 	case "Stopped", "NoState":
 		backendState = "Stopped"
@@ -718,7 +719,7 @@ func (e *wasmEngine) buildSnapshot() wasmSnapshot {
 		backendState = "Stopped"
 	}
 	if needsAuthNote && notifyErr == "" {
-		notifyErr = "Machine awaiting admin approval in Tailscale admin console."
+		notifyErr = "Machine awaiting approval in your tailnet admin console."
 	}
 
 	var selfNode *wasmPeerInfo
@@ -839,9 +840,22 @@ func (e *wasmEngine) buildSnapshot() wasmSnapshot {
 		}
 	}
 
+	var suppressedHealthText string
+	if ht := e.lb.HealthTracker(); ht != nil {
+		if hs := ht.CurrentState(); hs != nil {
+			if u, ok := hs.Warnings[tsconst.HealthWarnableIsUsingUnstableVersion]; ok {
+				suppressedHealthText = u.Text
+			}
+		}
+	}
 	var healthWarnings []string
 	if st != nil && len(st.Health) > 0 {
-		healthWarnings = slices.Clone(st.Health)
+		for _, w := range st.Health {
+			if suppressedHealthText != "" && w == suppressedHealthText {
+				continue
+			}
+			healthWarnings = append(healthWarnings, w)
+		}
 	}
 
 	var browsePtr *string

@@ -2,6 +2,12 @@
 
 WASM Tailscale/Headscale Isolated Web App (IWA) engine + MV3 Chrome Extension proxy switcher for ChromeOS.
 
+## Installation
+
+- **Homepage & Install Guide:** https://chhamilton.github.io/tsproxy/
+- **Chrome Web Store Extension:** https://chromewebstore.google.com/detail/mbiepipaplbijmeomgnooeihkmcalchl
+- **Companion IWA (host profiles only):** Open `chrome://iwa-dev`, enable **Developer mode**, and click **Install → Update Manifest** with `https://chhamilton.github.io/tsproxy/update_manifest.json`. Secondary profiles connecting via a share key only need the extension.
+
 ## Architecture Overview
 
 - **`packages/shared` (`@tsproxy/shared`)**: Shared TypeScript RPC schemas, WebCrypto mutual HMAC + HKDF + AES-256-GCM framing (`crypto.ts`), single-use 5-minute TTL `tsproxy://v2/...` rendezvous token codec (`rendezvous.ts`), and pure-JS PAC script generator + Combined Tailnet conflict analyzer (`pac.ts`).
@@ -47,7 +53,7 @@ npm run build:cws         # Builds packages/extension/dist-cws/ (key stripped, p
 npm run build:prod:unsigned # Builds unsigned packages/iwa/dist/tsproxy-<VERSION>.wbn + tsproxy-cws.zip
 npm run build:prod        # Builds signed packages/iwa/dist/tsproxy-<VERSION>.swbn + tsproxy-cws.zip
 npm run release:bump -- X.Y.Z --push  # Syncs VERSION, tests, commits, creates & pushes vX.Y.Z tag
-npm run release:sign -- vX.Y.Z        # Downloads CI draft .wbn, signs locally, publishes release
+npm run release:sign -- vX.Y.Z        # Downloads CI draft assets, signs .swbn + .crx locally, publishes release
 npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TEST 1–9)
 ```
 
@@ -62,7 +68,7 @@ npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TE
    - Run `npm run release:sign -- v<X.Y.Z>` locally. It downloads the draft assets, validates origins/version/manifest URL, signs `tsproxy-<X.Y.Z>.swbn` with `secrets/prod-iwa-ed25519.pem` and `tsproxy-cws-<X.Y.Z>.crx` with `secrets/prod-ext-rsa.pem`, verifies signatures, uploads `.swbn` + `.crx` + `SHA256SUMS.txt`, removes the unsigned `.wbn`, saves local copies under `packages/iwa/dist/` and `packages/extension/`, and publishes the release.
    - Publishing automatically triggers `.github/workflows/pages.yml`, which updates `https://chhamilton.github.io/tsproxy/update_manifest.json` and mirrors the latest `.swbn` on GitHub Pages. Upload `packages/extension/tsproxy-cws-<X.Y.Z>.crx` to the Chrome Web Store Developer Dashboard (with Verified CRX Uploads opted in using `secrets/prod-ext-rsa.pub.pem`).
 
-## Chromebook Validation Steps (Milestones 1–3)
+## Local Development & Chromebook Verification
 
 1. **Install the Dev Extension (`dist-dev/`):**
    - Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `packages/extension/dist-dev`.
@@ -74,17 +80,17 @@ npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TE
    - Open `chrome://iwa-dev` (older Chrome: `chrome://web-app-internals`), enable **Developer mode**, click **Install → Signed Bundle**, and select `packages/iwa/dist/tsproxy-dev.swbn`.
    - If blocked by enterprise policy, check `IsolatedWebAppUserInstallationEnabled` and `IsolatedWebAppsDeveloperModeAllowed` in `chrome://policy`.
 
-3. **Sign In & Verify Tailnet / Exit Node Routing (Milestone 2):**
+3. **Sign In & Verify Tailnet / Exit Node Routing:**
    - Open the **TsProxy** popup → click **Launch IWA**. Verify the passive IWA window shows `Main Profile Extension: Connected` and matching `Ext v<VERSION>` / `IWA v<VERSION>` in **Settings**.
    - *(Optional Headscale)*: Enter your Headscale URL under **Settings → Control Server URL** (leave blank for standard Tailscale) and click **Save Preferences**.
    - On **Status**, click **Sign In with Browser** (or **Use Pre-Auth Key**) and complete authentication. Verify `This Device`, **Subnet Routes**, and **Machines** populate, and run **Ping** on a peer.
-   - Switch to **Tailnet** (`TS` badge) and verify `*.ts.net`, short hostnames, and advertised subnet CIDRs route through Tailscale while public sites stay direct.
-   - Select an exit node and switch to **Exit Node** (`EXIT` badge). Toggle **Allow local network (LAN) access** and confirm RFC1918 IP literals bypass direct only when enabled.
+   - Switch to **Tailnet** (green toolbar icon) and verify `*.ts.net`, short hostnames, and advertised subnet CIDRs route through Tailscale while public sites stay direct.
+   - Select an exit node and switch to **Exit Node** (magenta toolbar icon). Toggle **Allow local network (LAN) access** and confirm RFC1918 IP literals bypass direct only when enabled.
 
-4. **Verify Multi-Profile Sharing, Combined Mode, & Fail-Safe (Milestone 3):**
+4. **Verify Multi-Profile Sharing, Combined Mode, & Fail-Safe:**
    - Copy the client key from **Clients & Keys** in the host profile (or from the passive IWA window) and import it in the secondary profile's **Clients & Keys** tab.
    - Set **Client Name for This Profile** in the secondary profile and confirm it updates live in the host profile's **Authorized Clients** list and passive IWA window.
    - Verify the secondary profile can independently switch its own proxy modes (`Default`, `Direct`, `Tailnet`, `Exit Node`) while having no admin controls.
-   - *(Optional multi-tailnet)*: Host a second IWA on a second profile connected to a different tailnet, import its key into the primary profile, switch to **Combined** (`ALL` badge), verify non-conflicting routes across both tailnets, and inspect any excluded overlaps in the conflict banner.
+   - *(Optional multi-tailnet)*: Host a second IWA on a second profile connected to a different tailnet, import its key into the primary profile, switch to **Combined** (indigo toolbar icon), verify non-conflicting routes across both tailnets, and inspect any excluded overlaps in the conflict banner.
    - Click **Revoke** on the secondary client from the host profile and verify the secondary profile immediately enters **Fail-Closed** (`!` badge).
    - Close the host IWA window manually (`×`) in **Tailnet**/**Exit Node** mode to confirm **Fail-Closed** blocks targeted traffic until **Relaunch Engine** / **Switch to Default**; test **Fail-Open** in **Settings** to confirm automatic fallback to `Default`.

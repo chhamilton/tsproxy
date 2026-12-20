@@ -2,7 +2,7 @@ name: Deploy IWA Update Manifest (Pages)
 
 on:
   release:
-    types: [published, edited, deleted]
+    types: [published, deleted]
   workflow_dispatch:
 
 permissions:
