@@ -1,0 +1,33 @@
+TsProxy is a proxy controller and management UI for the TsProxy Isolated Web App (IWA), bringing Tailscale and Headscale connectivity—including multi-profile sharing, Combined multi-tailnet routing, and ChromeOS Terminal / SSH relay support—to ChromeOS and IWA-enabled Chromium browsers without requiring an OS-level VPN or Android container.
+
+How It Works
+TsProxy pairs with the open-source TsProxy Engine Isolated Web App running locally in your browser profile. The IWA runs a WebAssembly Tailscale/Headscale node (supporting direct peer-to-peer UDP with DERP fallback) and exposes a local SOCKS5 proxy on 127.0.0.1. This extension manages the engine and routes browser traffic through Chrome's proxy settings.
+
+Key Features
+• Multi-Profile Sharing:
+  - Run a single TsProxy IWA engine in one Chrome profile and share it with other profiles on the same device (for example, sharing a tailnet between personal and secondary profiles).
+  - Pair profiles using single-use, 5-minute expiring invite keys exchanged for dedicated per-client credentials over an authenticated, AES-256-GCM encrypted loopback WebSocket on 127.0.0.1.
+  - Secondary profiles get independent proxy mode switching with strictly read-only engine access, live client labels, and individual client revocation from the host profile.
+• Combined Mode (Multi-Tailnet Routing):
+  - When connected to multiple TsProxy IWAs across different Chrome profiles (each joined to a separate Tailscale or Headscale network), Combined mode routes traffic across all of them at the same time from a single profile.
+  - Each tailnet's MagicDNS domain, short device names, Tailscale IPs, and advertised subnet routes are automatically directed to the matching engine's local proxy while non-tailnet traffic goes direct.
+  - Overlapping hostnames, DNS suffixes, or subnet CIDRs across tailnets are detected automatically, flagged in the UI, and excluded from routing rather than silently sent to the wrong network.
+• Built-In SSH Proxy (Corp Relay v4):
+  - Optional local Corp Relay v4 WebSocket server inside the IWA lets ChromeOS Terminal and the Secure Shell (nassh) extension reach SSH/SFTP hosts over your tailnet and advertised subnet routes (--proxy-host=127.0.0.1 --proxy-port=<port> --relay-protocol=v4).
+  - Routing through the SSH relay is mode-aware and follows your active proxy mode (Tailnet, Combined, Exit Node, Direct, or Default), with a stable auto-selected or configurable local port.
+• Flexible Browser Proxy Modes:
+  - Switch between Default (browser default), Direct, Tailnet (single active tailnet's MagicDNS, IPs, and subnet routes), Combined (multiple simultaneous tailnets), and Exit Node (full-tunnel routing with optional LAN bypass).
+• Fail-Closed Protection:
+  - Blocks targeted traffic by default if an active engine disconnects unexpectedly or a shared client is revoked, surfacing an alert badge, notification, and one-click recovery (optional fail-open mode available).
+• Tailscale & Headscale Diagnostics:
+  - Sign in via browser SSO or pre-auth keys against Tailscale or a custom Headscale control server.
+  - Inspect active subnet routes, searchable peer lists with tailnet display names, hybrid post-quantum WireGuard status, TSMP ping, and one-click IP/hostname copy.
+
+Requirements
+• Requires the companion TsProxy Isolated Web App (open source, BSD-3-Clause), installed via chrome://web-app-internals using the Update Manifest URL:
+  https://chhamilton.github.io/tsproxy/update_manifest.json
+• Secondary profiles connecting to another profile's engine only need this extension—no local IWA installation is required in secondary profiles.
+
+Privacy & Source Code
+• Collects no telemetry, analytics, or personal data. All extension communication stays strictly local between Chrome and your TsProxy IWA over browser-local messaging and 127.0.0.1.
+• Source code and documentation: https://github.com/chhamilton/tsproxy
