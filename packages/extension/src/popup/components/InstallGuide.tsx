@@ -27,8 +27,8 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
     }
   };
 
-  const handleOpenInternals = async () => {
-    await openOrCopyChromeUrl("chrome://web-app-internals", "chrome://web-app-internals");
+  const handleOpenIwaDev = async () => {
+    await openOrCopyChromeUrl("chrome://iwa-dev", "chrome://iwa-dev");
   };
 
   const handleTryLaunch = async () => {
@@ -98,19 +98,23 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
         <ol class="install-steps">
           <li>
             <div>
-              Open <span class="mono">chrome://web-app-internals</span> in a browser tab:
+              Open <span class="mono">chrome://iwa-dev</span> in a browser tab and enable{" "}
+              <strong>Developer mode</strong> (relaunch Chrome if prompted):
             </div>
             <div class="row" style={{ justifyContent: "flex-start", marginTop: "4px" }}>
-              <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleOpenInternals()}>
-                Open Internals
+              <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleOpenIwaDev()}>
+                Open chrome://iwa-dev
               </button>
               <button
                 type="button"
                 class="btn btn-sm"
-                onClick={() => copyText("chrome://web-app-internals", "chrome://web-app-internals")}
+                onClick={() => copyText("chrome://iwa-dev", "chrome://iwa-dev")}
               >
                 Copy URL
               </button>
+            </div>
+            <div class="muted" style={{ fontSize: "11px", marginTop: "4px" }}>
+              Older Chrome versions: use <span class="mono">chrome://web-app-internals</span>.
             </div>
           </li>
 
@@ -118,8 +122,8 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
             {updateManifestUrl ? (
               <>
                 <div>
-                  Under <strong>Isolated Web Apps</strong>, choose{" "}
-                  <strong>Install IWA from Update Manifest</strong> and enter:
+                  Click <strong>Install</strong>, select the <strong>Update Manifest</strong> tab,
+                  and enter:
                 </div>
                 <div class="row" style={{ marginTop: "4px" }}>
                   <code
@@ -137,15 +141,15 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
                   </button>
                 </div>
                 <div class="muted" style={{ fontSize: "11px", marginTop: "4px" }}>
-                  Signed <span class="mono">.swbn</span> bundles are also attached to GitHub
-                  Releases for offline install.
+                  Offline install: choose the <strong>Signed Bundle</strong> tab and select a{" "}
+                  <span class="mono">.swbn</span> file from GitHub Releases.
                 </div>
               </>
             ) : (
               <>
-                Under <strong>Isolated Web Apps</strong>, install the signed{" "}
-                <span class="mono">.swbn</span> bundle (e.g., <span class="mono">tsproxy-dev.swbn</span>{" "}
-                or release bundle / Update Manifest URL).
+                Click <strong>Install</strong>, select the <strong>Signed Bundle</strong> tab, and
+                choose <span class="mono">tsproxy-dev.swbn</span> (or use{" "}
+                <strong>Update Manifest</strong> for release builds).
               </>
             )}
           </li>

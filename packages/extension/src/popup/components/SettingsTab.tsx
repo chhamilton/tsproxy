@@ -649,11 +649,12 @@ export function SettingsTab({
           Chrome extensions cannot silently install IWAs. For first-time setup in this profile, open{" "}
           <span
             class="mono copyable"
-            onClick={() => copyStr("chrome://web-app-internals", "internals URL")}
+            onClick={() => copyStr("chrome://iwa-dev", "chrome://iwa-dev URL")}
           >
-            chrome://web-app-internals
-          </span>{" "}
-          and install the signed <span class="mono">.swbn</span> or Update Manifest URL.
+            chrome://iwa-dev
+          </span>
+          , enable <strong>Developer mode</strong>, and click <strong>Install → Update Manifest</strong>{" "}
+          (or <strong>Signed Bundle</strong> for <span class="mono">.swbn</span> files).
         </div>
         <div class="row">
           <span class="muted mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>

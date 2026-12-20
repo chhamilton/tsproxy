@@ -442,6 +442,7 @@ describe("build-pages-site", () => {
       );
     }
     const iwaHtml = fs.readFileSync(path.join(outDir, "iwa", "index.html"), "utf-8");
+    expect(iwaHtml).toContain("chrome://iwa-dev");
     expect(iwaHtml).toContain("https://chhamilton.github.io/tsproxy/update_manifest.json");
     expect(iwaHtml).toContain(
       "isolated-app://2si27jnzpdesnggfoqlc2juppt6linebv2g3avbbci74szmcqvoqaaic"

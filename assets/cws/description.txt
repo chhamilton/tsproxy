@@ -24,7 +24,7 @@ Key Features
   - Inspect active subnet routes, searchable peer lists with tailnet display names, hybrid post-quantum WireGuard status, TSMP ping, and one-click IP/hostname copy.
 
 Requirements
-• Requires the companion TsProxy Isolated Web App (open source, BSD-3-Clause), installed via chrome://web-app-internals using the Update Manifest URL:
+• Requires the companion TsProxy Isolated Web App (open source, BSD-3-Clause), installed via chrome://iwa-dev (enable Developer mode → Install → Update Manifest) using the URL:
   https://chhamilton.github.io/tsproxy/update_manifest.json
 • Secondary profiles connecting to another profile's engine only need this extension—no local IWA installation is required in secondary profiles.
 

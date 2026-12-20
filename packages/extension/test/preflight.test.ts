@@ -140,6 +140,9 @@ describe("evaluatePreflight", () => {
 
   it("classifies IWA platform eligibility across OSes and Chrome versions", () => {
     expect(evaluatePreflight(baseProbe({ platformOs: "cros" })).iwaPlatformStatus).toBe("supported");
+    expect(evaluatePreflight(baseProbe({ platformOs: "cros" })).iwaPlatformNote).toContain(
+      "chrome://iwa-dev"
+    );
     for (const os of ["linux", "mac", "win"]) {
       const res = evaluatePreflight(baseProbe({ platformOs: os }));
       expect(res.iwaPlatformStatus).toBe("flags_required");

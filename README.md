@@ -71,7 +71,7 @@ npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TE
    - *(Multi-profile)*: Load the exact same `packages/extension/dist-dev` folder in a secondary ChromeOS profile; both get the identical pinned Extension ID.
 
 2. **Install the Dev IWA (`tsproxy-dev.swbn`):**
-   - Open `chrome://web-app-internals`, locate **Isolated Web Apps → Install IWA from Signed Web Bundle**, and select `packages/iwa/dist/tsproxy-dev.swbn`.
+   - Open `chrome://iwa-dev` (older Chrome: `chrome://web-app-internals`), enable **Developer mode**, click **Install → Signed Bundle**, and select `packages/iwa/dist/tsproxy-dev.swbn`.
    - If blocked by enterprise policy, check `IsolatedWebAppUserInstallationEnabled` and `IsolatedWebAppsDeveloperModeAllowed` in `chrome://policy`.
 
 3. **Sign In & Verify Tailnet / Exit Node Routing (Milestone 2):**

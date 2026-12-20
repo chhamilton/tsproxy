@@ -451,7 +451,7 @@ export function renderLandingHtml({
       <div class="card">
         <ol class="steps">
           <li>Install the <strong>TsProxy</strong> Chrome extension (${hasRealExtId ? `<a href="${escapeHtml(cwsUrl)}">Chrome Web Store</a>` : `<a href="${escapeHtml(cwsUrl)}">GitHub Releases</a>`}).</li>
-          <li>On your host profile, follow the <a href="./iwa/">Companion IWA install guide</a> to install <strong>TsProxy Engine</strong> via <code>chrome://web-app-internals</code> (automatic signed updates from GitHub Pages).</li>
+          <li>On your host profile, follow the <a href="./iwa/">Companion IWA install guide</a> to install <strong>TsProxy Engine</strong> via <code>chrome://iwa-dev</code> (automatic signed updates from GitHub Pages).</li>
           <li>Open the popup, click <strong>Launch IWA</strong>, sign in to Tailscale or Headscale, and switch to <strong>Tailnet</strong> mode. For secondary profiles, copy a single-use key under <strong>Clients &amp; Keys</strong>.</li>
         </ol>
       </div>
@@ -497,7 +497,7 @@ export function renderIwaHtml({ repo, baseUrl, manifestUrl, prodConfig, latestRe
     <section class="section">
       <div class="card">
         <h3>Update Manifest URL</h3>
-        <p class="muted">Use this HTTPS endpoint with <strong>Install IWA from Update Manifest</strong> so Chrome checks for signed updates automatically.</p>
+        <p class="muted">Use this HTTPS endpoint under <strong>Install → Update Manifest</strong> in <code>chrome://iwa-dev</code> so Chrome checks for signed updates automatically.</p>
         <div class="copy-row">
           <code>${escapeHtml(manifestUrl)}</code>
           <button type="button" class="btn btn-primary btn-sm" data-copy="${escapeHtml(manifestUrl)}">Copy Manifest URL</button>
@@ -523,11 +523,11 @@ export function renderIwaHtml({ repo, baseUrl, manifestUrl, prodConfig, latestRe
       <div class="card">
         <h2>Install Steps (ChromeOS / Chrome)</h2>
         <ol class="steps">
-          <li>Open <code>chrome://web-app-internals</code> in a browser tab.</li>
-          <li>Under <strong>Isolated Web Apps</strong>, select <strong>Install IWA from Update Manifest</strong>.</li>
-          <li>Paste <code>${escapeHtml(manifestUrl)}</code> and confirm installation.</li>
-          <li>If blocked on a managed device, verify <code>IsolatedWebAppUserInstallationEnabled</code> and <code>IsolatedWebAppsDeveloperModeAllowed</code> in <code>chrome://policy</code>.</li>
-          <li>Launch the app from the <strong>TsProxy</strong> extension popup (or open the signed bundle offline from <a href="https://github.com/${escapeHtml(repo)}/releases">GitHub Releases</a>).</li>
+          <li>Open <code>chrome://iwa-dev</code> in a browser tab <em>(older Chrome versions: <code>chrome://web-app-internals</code>)</em>.</li>
+          <li>Toggle <strong>Developer mode</strong> on in the top-right corner and relaunch Chrome if prompted. <em>(On non-ChromeOS desktop Chrome, enable <code>chrome://flags/#enable-isolated-web-apps</code> first.)</em></li>
+          <li>Click <strong>Install</strong>, select the <strong>Update Manifest</strong> tab, paste <code>${escapeHtml(manifestUrl)}</code>, and click <strong>Install</strong>.</li>
+          <li>If <strong>Developer mode</strong> is disabled by an administrator, verify <code>IsolatedWebAppUserInstallationEnabled</code> and <code>IsolatedWebAppsDeveloperModeAllowed</code> in <code>chrome://policy</code>.</li>
+          <li>Launch the app from the <strong>TsProxy</strong> extension popup (or install offline via the <strong>Signed Bundle</strong> tab with a <code>.swbn</code> from <a href="https://github.com/${escapeHtml(repo)}/releases">GitHub Releases</a>).</li>
         </ol>
       </div>
     </section>

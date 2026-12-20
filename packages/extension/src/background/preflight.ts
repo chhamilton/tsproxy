@@ -94,10 +94,10 @@ export function evaluatePreflight(raw: RawPreflightProbe): EnvironmentPreflight 
   } else if (raw.platformOs === "cros") {
     iwaPlatformStatus = "supported";
     iwaPlatformNote =
-      "ChromeOS supports IWAs via chrome://web-app-internals. Extensions cannot read IWA enterprise policy (IsolatedWebAppUserInstallationEnabled / IsolatedWebAppsDeveloperModeAllowed) — verify in chrome://policy if install is blocked.";
+      "ChromeOS supports IWAs via chrome://iwa-dev (or chrome://web-app-internals on older Chrome). Extensions cannot read IWA enterprise policy (IsolatedWebAppUserInstallationEnabled / IsolatedWebAppsDeveloperModeAllowed) — verify in chrome://policy if install is blocked.";
   } else {
     iwaPlatformStatus = "flags_required";
-    iwaPlatformNote = `Desktop Chrome (${raw.platformOs}) requires #enable-isolated-web-apps and #enable-isolated-web-app-dev-mode in chrome://flags to install local IWAs. Extensions cannot read IWA enterprise policy — verify in chrome://policy.`;
+    iwaPlatformNote = `Desktop Chrome (${raw.platformOs}) requires #enable-isolated-web-apps in chrome://flags and enabling Developer mode in chrome://iwa-dev (older Chrome also requires #enable-isolated-web-app-dev-mode in chrome://flags). Extensions cannot read IWA enterprise policy — verify in chrome://policy.`;
   }
 
   return {

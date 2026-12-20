@@ -398,7 +398,7 @@ function makeFixtures() {
     platformOs: "cros",
     chromeMajorVersion: 146,
     iwaPlatformStatus: "supported",
-    iwaPlatformNote: "ChromeOS supports Isolated Web Apps natively via chrome://web-app-internals.",
+    iwaPlatformNote: "ChromeOS supports Isolated Web Apps natively via chrome://iwa-dev.",
     canControlProxy: true,
     proxyStatus: "ok",
     proxyMessage: "Proxy control is active for this profile.",
