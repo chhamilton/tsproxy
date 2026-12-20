@@ -13,6 +13,7 @@ import {
   compareChromeVersions,
   extractSwbnReleases,
 } from "../../../scripts/build-pages-site.mjs";
+import { signZipToCrx3, verifyCrx3Bytes } from "../../../scripts/lib/crx3.mjs";
 import { signUnsignedWbn } from "../scripts/sign-wbn.mjs";
 
 const tempDirs: string[] = [];
@@ -445,5 +446,89 @@ describe("build-pages-site", () => {
     expect(iwaHtml).toContain(
       "isolated-app://2si27jnzpdesnggfoqlc2juppt6linebv2g3avbbci74szmcqvoqaaic"
     );
+  });
+});
+
+function makeMinimalZip(filename: string, content: Buffer): Buffer {
+  const nameBuf = Buffer.from(filename, "utf-8");
+  const localHeader = Buffer.alloc(30);
+  localHeader.writeUInt32LE(0x04034b50, 0); // PK\x03\x04
+  localHeader.writeUInt16LE(20, 4); // version needed
+  localHeader.writeUInt16LE(nameBuf.length, 26);
+  localHeader.writeUInt32LE(content.length, 18); // compressed size (stored)
+  localHeader.writeUInt32LE(content.length, 22); // uncompressed size
+
+  const cdHeader = Buffer.alloc(46);
+  cdHeader.writeUInt32LE(0x02014b50, 0); // PK\x01\x02
+  cdHeader.writeUInt16LE(20, 4);
+  cdHeader.writeUInt16LE(20, 6);
+  cdHeader.writeUInt32LE(content.length, 20);
+  cdHeader.writeUInt32LE(content.length, 24);
+  cdHeader.writeUInt16LE(nameBuf.length, 28);
+
+  const cdSize = cdHeader.length + nameBuf.length;
+  const cdOffset = localHeader.length + nameBuf.length + content.length;
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // PK\x05\x06
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+
+  return Buffer.concat([localHeader, nameBuf, content, cdHeader, nameBuf, eocd]);
+}
+
+describe("CRX3 signing & verification", () => {
+  it("signs a ZIP to CRX3 and verifies magic, version, crx_id, and signature", async () => {
+    const dir = makeTempDir("tsproxy-crx3-");
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    const keyPath = path.join(dir, "ext-rsa.pem");
+    const zipPath = path.join(dir, "ext.zip");
+    const crxPath = path.join(dir, "ext.crx");
+    fs.writeFileSync(keyPath, privateKey, { mode: 0o600 });
+    fs.writeFileSync(zipPath, makeMinimalZip("manifest.json", Buffer.from('{"manifest_version":3}')));
+
+    const res = await signZipToCrx3({ zipPath, outputPath: crxPath, keyPath });
+    expect(res.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(res.crxIdHex).toMatch(/^[0-9a-f]{32}$/);
+
+    const crxBytes = fs.readFileSync(crxPath);
+    expect(crxBytes.subarray(0, 4).toString("ascii")).toBe("Cr24");
+    expect(crxBytes.readUInt32LE(4)).toBe(3);
+
+    const verified = verifyCrx3Bytes(crxBytes, publicKey);
+    expect(verified.crxIdHex).toBe(res.crxIdHex);
+
+    // Tampered ZIP payload fails verification
+    const badZip = Buffer.from(crxBytes);
+    badZip[badZip.length - 1] = (badZip[badZip.length - 1] ?? 0) ^ 0xff;
+    expect(() => verifyCrx3Bytes(badZip, publicKey)).toThrow(/signature verification failed/);
+
+    // Tampered signature/header fails verification
+    const headerLen = crxBytes.readUInt32LE(8);
+    const badSig = Buffer.from(crxBytes);
+    const flipIdx = 12 + Math.floor(headerLen / 2);
+    badSig[flipIdx] = (badSig[flipIdx] ?? 0) ^ 0x01;
+    expect(() => verifyCrx3Bytes(badSig, publicKey)).toThrow();
+
+    // Wrong expected public key fails verification
+    const other = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    expect(() => verifyCrx3Bytes(crxBytes, other.publicKey)).toThrow(/does not match expected/);
+
+    // Non-ZIP input fails signing
+    const badInput = path.join(dir, "not-a-zip.bin");
+    fs.writeFileSync(badInput, Buffer.from("hello world"));
+    await expect(
+      signZipToCrx3({ zipPath: badInput, outputPath: crxPath, keyPath })
+    ).rejects.toThrow(/ZIP magic/);
   });
 });

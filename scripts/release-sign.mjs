@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPrivateKeyFromPem, signUnsignedWbn } from "../packages/iwa/scripts/sign-wbn.mjs";
 import { loadBuildConfig, readAppVersion } from "./lib/build-config.mjs";
+import { signZipToCrx3 } from "./lib/crx3.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -30,6 +31,7 @@ function parseArgs(argv) {
   let localMode = false;
   let force = false;
   let dryRun = false;
+  let skipCrx = false;
 
   for (const arg of argv) {
     if (arg === "--local") {
@@ -38,6 +40,8 @@ function parseArgs(argv) {
       force = true;
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--skip-crx") {
+      skipCrx = true;
     } else if (!arg.startsWith("-")) {
       if (tagArg) {
         throw new Error(`Unexpected extra argument: ${arg}`);
@@ -48,7 +52,7 @@ function parseArgs(argv) {
     }
   }
 
-  return { tagArg, localMode, force, dryRun };
+  return { tagArg, localMode, force, dryRun, skipCrx };
 }
 
 function stripDraftNotice(body) {
@@ -60,7 +64,7 @@ function stripDraftNotice(body) {
     .trim();
 }
 
-const { tagArg, localMode, force, dryRun } = parseArgs(process.argv.slice(2));
+const { tagArg, localMode, force, dryRun, skipCrx } = parseArgs(process.argv.slice(2));
 const rawVersion = tagArg ? tagArg.replace(/^v/, "") : readAppVersion(rootDir);
 if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(rawVersion)) {
   throw new Error(`Invalid release tag/version "${tagArg}"; expected vX.Y.Z`);
@@ -73,10 +77,10 @@ const prodCfg = loadBuildConfig(rootDir, "prod", {
   requireUpdateManifestUrl: true,
 });
 
-const keyPath =
+const iwaKeyPath =
   process.env.IWA_SIGNING_KEY_PATH || path.join(rootDir, "secrets", "prod-iwa-ed25519.pem");
 const { bundleIdStr: keyBundleId } = await readPrivateKeyFromPem(
-  keyPath,
+  iwaKeyPath,
   process.env.IWA_SIGNING_KEY_PASSPHRASE
 );
 if (keyBundleId !== prodCfg.iwaBundleId) {
@@ -85,10 +89,22 @@ if (keyBundleId !== prodCfg.iwaBundleId) {
   );
 }
 
+const crxKeyPath =
+  process.env.CRX_SIGNING_KEY_PATH || path.join(rootDir, "secrets", "prod-ext-rsa.pem");
+if (!skipCrx && !fs.existsSync(crxKeyPath)) {
+  throw new Error(
+    `Missing CWS CRX3 signing key at ${crxKeyPath}. Run 'npm run gen:prod-keys' (or pass --skip-crx).`
+  );
+}
+
 const wbnName = `tsproxy-${version}.wbn`;
 const swbnName = `tsproxy-${version}.swbn`;
 const cwsZipName = `tsproxy-cws-${version}.zip`;
+const cwsCrxName = `tsproxy-cws-${version}.crx`;
 const sumsName = "SHA256SUMS.txt";
+
+const localSwbnOut = path.join(rootDir, "packages/iwa/dist", swbnName);
+const localCrxOut = path.join(rootDir, "packages/extension", cwsCrxName);
 
 if (!(localMode && dryRun)) {
   run("gh", ["auth", "status"], { capture: true });
@@ -96,7 +112,6 @@ if (!(localMode && dryRun)) {
 
 if (localMode) {
   const localWbn = path.join(rootDir, "packages/iwa/dist", wbnName);
-  const localSwbn = path.join(rootDir, "packages/iwa/dist", swbnName);
   const localVersionedCws = path.join(rootDir, "packages/extension", cwsZipName);
   const localDefaultCws = path.join(rootDir, "packages/extension/tsproxy-cws.zip");
   const localCws = fs.existsSync(localVersionedCws) ? localVersionedCws : localDefaultCws;
@@ -115,29 +130,43 @@ if (localMode) {
 
     const signResult = await signUnsignedWbn({
       inputPath: localWbn,
-      outputPath: localSwbn,
-      keyPath,
+      outputPath: localSwbnOut,
+      keyPath: iwaKeyPath,
       expectedVersion: version,
       expectedUpdateManifestUrl: prodCfg.updateManifestUrl,
     });
 
+    const sumsLines = [`${signResult.sha256}  ${swbnName}`];
     const cwsSha = sha256File(stagedCws);
+    sumsLines.push(`${cwsSha}  ${cwsZipName}`);
+
+    const uploadAssets = [localSwbnOut, stagedCws];
+    let crxResult = null;
+    if (!skipCrx) {
+      crxResult = await signZipToCrx3({
+        zipPath: stagedCws,
+        outputPath: localCrxOut,
+        keyPath: crxKeyPath,
+      });
+      sumsLines.push(`${crxResult.sha256}  ${cwsCrxName}`);
+      uploadAssets.push(localCrxOut);
+    }
+
     const sumsPath = path.join(rootDir, "packages/iwa/dist", sumsName);
-    fs.writeFileSync(
-      sumsPath,
-      `${signResult.sha256}  ${swbnName}\n${cwsSha}  ${cwsZipName}\n`,
-      "utf-8"
-    );
+    fs.writeFileSync(sumsPath, `${sumsLines.join("\n")}\n`, "utf-8");
+    uploadAssets.push(sumsPath);
 
     const mb = (signResult.byteLength / (1024 * 1024)).toFixed(2);
     console.log(`Signed & verified ${swbnName} (${mb} MB, ${signResult.exchangeCount} exchanges)`);
     console.log(`  Bundle ID: ${signResult.bundleIdStr}`);
+    if (crxResult) {
+      console.log(`Signed & verified ${cwsCrxName} (${(crxResult.byteLength / 1024).toFixed(1)} KB, crx_id ${crxResult.crxIdHex})`);
+    }
     console.log(`  ${sumsName}:`);
-    console.log(`    ${signResult.sha256}  ${swbnName}`);
-    console.log(`    ${cwsSha}  ${cwsZipName}`);
+    for (const line of sumsLines) console.log(`    ${line}`);
 
     if (dryRun) {
-      console.log(`[dry-run] Would create/publish GitHub Release ${tag} with ${swbnName}, ${cwsZipName}, ${sumsName}`);
+      console.log(`[dry-run] Would create/publish GitHub Release ${tag} with ${uploadAssets.map((p) => path.basename(p)).join(", ")}`);
       process.exit(0);
     }
 
@@ -157,7 +186,7 @@ if (localMode) {
     }
 
     if (releaseExists) {
-      run("gh", ["release", "upload", tag, localSwbn, stagedCws, sumsPath, "--clobber"]);
+      run("gh", ["release", "upload", tag, ...uploadAssets, "--clobber"]);
       try {
         run("gh", ["release", "delete-asset", tag, wbnName, "-y"], { capture: true });
       } catch {
@@ -169,9 +198,7 @@ if (localMode) {
         "release",
         "create",
         tag,
-        localSwbn,
-        stagedCws,
-        sumsPath,
+        ...uploadAssets,
         "--title",
         `TsProxy ${tag}`,
         "--generate-notes",
@@ -179,8 +206,11 @@ if (localMode) {
     }
 
     console.log(`\nPublished GitHub Release ${tag}.`);
+    console.log(`Local signed IWA: ${localSwbnOut}`);
+    if (crxResult) {
+      console.log(`Local signed CRX3 (for CWS upload): ${localCrxOut}`);
+    }
     console.log(`Update manifest (auto-deploys via pages.yml): ${prodCfg.updateManifestUrl}`);
-    console.log(`Manual CWS upload artifact: ${stagedCws} (also at ${localCws})`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -213,37 +243,62 @@ try {
   const inputWbn = path.join(tmpDir, wbnName);
   const inputCws = path.join(tmpDir, cwsZipName);
   const outputSwbn = path.join(tmpDir, swbnName);
+  const outputCrx = path.join(tmpDir, cwsCrxName);
   const sumsPath = path.join(tmpDir, sumsName);
 
   const signResult = await signUnsignedWbn({
     inputPath: inputWbn,
     outputPath: outputSwbn,
-    keyPath,
+    keyPath: iwaKeyPath,
     expectedVersion: version,
     expectedUpdateManifestUrl: prodCfg.updateManifestUrl,
   });
 
+  const sumsLines = [`${signResult.sha256}  ${swbnName}`];
   const cwsSha = sha256File(inputCws);
-  fs.writeFileSync(
-    sumsPath,
-    `${signResult.sha256}  ${swbnName}\n${cwsSha}  ${cwsZipName}\n`,
-    "utf-8"
-  );
+  sumsLines.push(`${cwsSha}  ${cwsZipName}`);
+
+  const uploadAssets = [outputSwbn];
+  let crxResult = null;
+  if (!skipCrx) {
+    crxResult = await signZipToCrx3({
+      zipPath: inputCws,
+      outputPath: outputCrx,
+      keyPath: crxKeyPath,
+    });
+    sumsLines.push(`${crxResult.sha256}  ${cwsCrxName}`);
+    uploadAssets.push(outputCrx);
+  }
+
+  fs.writeFileSync(sumsPath, `${sumsLines.join("\n")}\n`, "utf-8");
+  uploadAssets.push(sumsPath);
+
+  // Save verified local copies for offline inspection / direct CWS upload
+  fs.mkdirSync(path.dirname(localSwbnOut), { recursive: true });
+  fs.copyFileSync(outputSwbn, localSwbnOut);
+  if (crxResult) {
+    fs.mkdirSync(path.dirname(localCrxOut), { recursive: true });
+    fs.copyFileSync(outputCrx, localCrxOut);
+  }
 
   const mb = (signResult.byteLength / (1024 * 1024)).toFixed(2);
   console.log(`Signed & verified ${swbnName} (${mb} MB, ${signResult.exchangeCount} exchanges)`);
-  console.log(`  Bundle ID: ${signResult.bundleIdStr}`);
+  console.log(`  Bundle ID:  ${signResult.bundleIdStr}`);
   console.log(`  Update URL: ${signResult.updateManifestUrl}`);
+  if (crxResult) {
+    console.log(`Signed & verified ${cwsCrxName} (${(crxResult.byteLength / 1024).toFixed(1)} KB, crx_id ${crxResult.crxIdHex})`);
+  }
   console.log(`  ${sumsName}:`);
-  console.log(`    ${signResult.sha256}  ${swbnName}`);
-  console.log(`    ${cwsSha}  ${cwsZipName}`);
+  for (const line of sumsLines) console.log(`    ${line}`);
 
   if (dryRun) {
-    console.log(`[dry-run] Would upload ${swbnName} and ${sumsName}, delete ${wbnName}, and publish ${tag}.`);
+    console.log(
+      `[dry-run] Would upload ${uploadAssets.map((p) => path.basename(p)).join(", ")}, delete ${wbnName}, and publish ${tag}.`
+    );
     process.exit(0);
   }
 
-  run("gh", ["release", "upload", tag, outputSwbn, sumsPath, "--clobber"]);
+  run("gh", ["release", "upload", tag, ...uploadAssets, "--clobber"]);
   run("gh", ["release", "delete-asset", tag, wbnName, "-y"]);
 
   const editArgs = ["release", "edit", tag, "--draft=false"];
@@ -256,8 +311,11 @@ try {
   run("gh", editArgs);
 
   console.log(`\nPublished GitHub Release: ${releaseJson.url}`);
+  console.log(`Local signed IWA: ${localSwbnOut}`);
+  if (crxResult) {
+    console.log(`Local signed CRX3 (for CWS upload): ${localCrxOut}`);
+  }
   console.log(`Update manifest (auto-deploys via pages.yml): ${prodCfg.updateManifestUrl}`);
-  console.log(`Upload ${cwsZipName} from the release to the Chrome Web Store Developer Dashboard.`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

@@ -15,6 +15,8 @@ const secretsDir = path.join(rootDir, "secrets");
 const configDir = path.join(rootDir, "config");
 
 const iwaKeyPath = path.join(secretsDir, "prod-iwa-ed25519.pem");
+const extKeyPath = path.join(secretsDir, "prod-ext-rsa.pem");
+const extPubKeyPath = path.join(secretsDir, "prod-ext-rsa.pub.pem");
 const prodConfigPath = path.join(configDir, "prod.json");
 
 function parseArgs(argv) {
@@ -62,19 +64,45 @@ fs.mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
 fs.chmodSync(secretsDir, 0o700);
 fs.mkdirSync(configDir, { recursive: true });
 
-let generatedNewKey = false;
+// 1. Production IWA Ed25519 signing key (strictly idempotent)
+let generatedNewIwaKey = false;
 if (!fs.existsSync(iwaKeyPath)) {
   const { privateKey } = crypto.generateKeyPairSync("ed25519", {
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
   fs.writeFileSync(iwaKeyPath, privateKey, { mode: 0o600 });
-  generatedNewKey = true;
+  generatedNewIwaKey = true;
   console.log("Generated new production IWA Ed25519 key in secrets/prod-iwa-ed25519.pem (mode 0600)");
 } else {
   fs.chmodSync(iwaKeyPath, 0o600);
   console.log("Using existing production IWA Ed25519 key at secrets/prod-iwa-ed25519.pem");
 }
+
+// 2. Production CWS Verified CRX3 Upload RSA-2048 key (strictly idempotent)
+let generatedNewExtKey = false;
+if (!fs.existsSync(extKeyPath)) {
+  const { privateKey } = crypto.generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  fs.writeFileSync(extKeyPath, privateKey, { mode: 0o600 });
+  generatedNewExtKey = true;
+  console.log("Generated new production CRX3 RSA-2048 key in secrets/prod-ext-rsa.pem (mode 0600)");
+} else {
+  fs.chmodSync(extKeyPath, 0o600);
+  console.log("Using existing production CRX3 RSA-2048 key at secrets/prod-ext-rsa.pem");
+}
+
+const extPrivPem = fs.readFileSync(extKeyPath, "utf-8");
+const extPrivObj = crypto.createPrivateKey({
+  key: extPrivPem,
+  format: "pem",
+  passphrase: process.env.CRX_SIGNING_KEY_PASSPHRASE,
+});
+const extPubPem = crypto.createPublicKey(extPrivObj).export({ type: "spki", format: "pem" }).toString();
+fs.writeFileSync(extPubKeyPath, extPubPem, { mode: 0o644 });
 
 const iwaPem = fs.readFileSync(iwaKeyPath, "utf-8");
 const parsedIwaKey = wbnSign.parsePemKey(iwaPem, process.env.IWA_SIGNING_KEY_PASSPHRASE);
@@ -114,12 +142,19 @@ console.log(`  iwaBundleId:       ${iwaBundleId}`);
 console.log(`  iwaOrigin:         ${iwaOrigin}`);
 console.log(`  extensionId:       ${extensionId}`);
 console.log(`  updateManifestUrl: ${updateManifestUrl}`);
+console.log(`  crxPublicKeyFile:  secrets/prod-ext-rsa.pub.pem`);
 
-if (generatedNewKey) {
+if (generatedNewIwaKey || generatedNewExtKey) {
   console.log("");
-  console.log("IMPORTANT: Back up secrets/prod-iwa-ed25519.pem to secure offline storage.");
-  console.log("This key permanently defines the production IWA identity (isolated-app:// origin).");
+  console.log("IMPORTANT: Back up BOTH private keys to secure offline storage (NOT Google Drive):");
+  console.log("  - secrets/prod-iwa-ed25519.pem (permanent IWA identity)");
+  console.log("  - secrets/prod-ext-rsa.pem     (CWS Verified CRX3 upload signing key)");
 }
+
+console.log("");
+console.log("CWS Verified CRX Uploads public key (paste into Package -> Verified CRX Uploads -> Opt in):");
+console.log(extPubPem.trim());
+
 if (!isValidExtensionId(extensionId)) {
   console.log("");
   console.log("Next step for Chrome Web Store bootstrap:");

@@ -27,6 +27,7 @@ WASM Tailscale/Headscale Isolated Web App (IWA) engine + MV3 Chrome Extension pr
   - `secrets/dev-iwa-ed25519.pem`: Dev IWA signing key.
   - `secrets/dev-ext-rsa.pem`: Dev extension key whose public SPKI is injected into `dist-dev/manifest.json` so unpacked installs use a deterministic `extensionId` across profiles.
   - `secrets/prod-iwa-ed25519.pem`: Permanent production IWA Ed25519 signing key (back up securely offline; never uploaded to GitHub).
+  - `secrets/prod-ext-rsa.pem`: Production RSA-2048 signing key for Chrome Web Store Verified CRX3 Uploads (public SPKI written to `secrets/prod-ext-rsa.pub.pem`; back up securely offline, not in Google Drive).
 - **Public IDs live in `config/dev.json` (gitignored) and `config/prod.json` (tracked for reproducible CI release builds; see `config/prod.example.json`).**
 
 ## Local Commands
@@ -58,8 +59,8 @@ npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TE
    - Run `npm run gen:prod-keys -- --extension-id <cws-extension-id>`, then commit and push `config/prod.json`.
 2. **Cut a release:**
    - Run `npm run release:bump -- <X.Y.Z> --push`. Pushing `v<X.Y.Z>` triggers `.github/workflows/release.yml`, which validates tests + Docker E2E and creates an **unsigned Draft GitHub Release** containing `tsproxy-<X.Y.Z>.wbn` and `tsproxy-cws-<X.Y.Z>.zip`.
-   - Run `npm run release:sign -- v<X.Y.Z>` locally. It downloads the draft assets, validates origins/version/manifest URL, signs with `secrets/prod-iwa-ed25519.pem`, verifies signatures, uploads `tsproxy-<X.Y.Z>.swbn` + `SHA256SUMS.txt`, removes the unsigned `.wbn`, and publishes the release.
-   - Publishing automatically triggers `.github/workflows/pages.yml`, which updates `https://chhamilton.github.io/tsproxy/update_manifest.json` and mirrors the latest `.swbn` on GitHub Pages. Upload `tsproxy-cws-<X.Y.Z>.zip` from the release to the Chrome Web Store Developer Dashboard.
+   - Run `npm run release:sign -- v<X.Y.Z>` locally. It downloads the draft assets, validates origins/version/manifest URL, signs `tsproxy-<X.Y.Z>.swbn` with `secrets/prod-iwa-ed25519.pem` and `tsproxy-cws-<X.Y.Z>.crx` with `secrets/prod-ext-rsa.pem`, verifies signatures, uploads `.swbn` + `.crx` + `SHA256SUMS.txt`, removes the unsigned `.wbn`, saves local copies under `packages/iwa/dist/` and `packages/extension/`, and publishes the release.
+   - Publishing automatically triggers `.github/workflows/pages.yml`, which updates `https://chhamilton.github.io/tsproxy/update_manifest.json` and mirrors the latest `.swbn` on GitHub Pages. Upload `packages/extension/tsproxy-cws-<X.Y.Z>.crx` to the Chrome Web Store Developer Dashboard (with Verified CRX Uploads opted in using `secrets/prod-ext-rsa.pub.pem`).
 
 ## Chromebook Validation Steps (Milestones 1–3)
 
