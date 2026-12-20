@@ -119,10 +119,13 @@ function roundedRectStroke(x, y, w, h, r, strokeWidth, rgb, alpha = 1) {
 }
 
 // 4x4 supersampled premultiplied RGBA rasterizer in 0..32 coordinate space
-function renderLayers(size, layers) {
+function renderLayers(size, layers, opts = {}) {
   const rgba = Buffer.alloc(size * size * 4);
   const ss = 4;
-  const scale = 32 / size;
+  const hasPad =
+    typeof opts.artworkPx === "number" && typeof opts.logicalSpan === "number";
+  const scale = hasPad ? opts.logicalSpan / opts.artworkPx : 32 / size;
+  const halfCanvas = size / 2;
   const aaWidth = Math.max(scale * 0.28, 0.04);
   const invSamples = 1 / (ss * ss);
 
@@ -134,9 +137,13 @@ function renderLayers(size, layers) {
       let accA = 0;
 
       for (let sy = 0; sy < ss; sy++) {
-        const y = (py + (sy + 0.5) / ss) * scale;
+        const y = hasPad
+          ? 16 + (py + (sy + 0.5) / ss - halfCanvas) * scale
+          : (py + (sy + 0.5) / ss) * scale;
         for (let sx = 0; sx < ss; sx++) {
-          const x = (px + (sx + 0.5) / ss) * scale;
+          const x = hasPad
+            ? 16 + (px + (sx + 0.5) / ss - halfCanvas) * scale
+            : (px + (sx + 0.5) / ss) * scale;
           let sr = 0;
           let sg = 0;
           let sb = 0;
@@ -367,6 +374,14 @@ for (const [key, layers] of Object.entries(MODE_ICON_LAYERS)) {
   }
 }
 
+// 4. Chrome Web Store listing icon (128x128 canvas, 96x96 artwork + 16px transparent border)
+const cwsDir = path.join(rootDir, "assets/cws");
+fs.mkdirSync(cwsDir, { recursive: true });
+fs.writeFileSync(
+  path.join(cwsDir, "store-icon-128.png"),
+  renderLayers(128, extLayers, { artworkPx: 96, logicalSpan: 30.8 })
+);
+
 console.log(
-  `Generated Y-Bridge icons: IWA (5), Extension app (3), and Extension mode icons (${Object.keys(MODE_ICON_LAYERS).length * 2}).`
+  `Generated Y-Bridge icons: IWA (5), Extension app (3), Extension mode icons (${Object.keys(MODE_ICON_LAYERS).length * 2}), and CWS store icon (1).`
 );

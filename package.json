@@ -12,6 +12,7 @@
     "gen:dev-keys": "node scripts/gen-dev-keys.mjs",
     "gen:prod-keys": "node scripts/gen-prod-keys.mjs",
     "gen:icons": "node scripts/gen-icons.mjs",
+    "gen:cws-assets": "node scripts/gen-cws-assets.mjs",
     "sync:version": "node scripts/sync-version.mjs",
     "prepare:tailscale": "node scripts/prepare-tailscale.mjs",
     "build:wasm": "npm run prepare:tailscale && cd packages/iwa-wasm && go run ./cmd/build-wasm",

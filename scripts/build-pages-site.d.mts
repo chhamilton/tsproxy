@@ -1,3 +1,4 @@
+export const GOOGLE_SITE_VERIFICATION: string;
 export interface SwbnReleaseEntry {
   tagName: string;
   version: string;
@@ -30,4 +31,5 @@ export function buildPagesSite(opts: {
   manifest: UpdateManifest;
   latestRelease: SwbnReleaseEntry | null;
   swbnReleases: SwbnReleaseEntry[];
+  copiedAssets: string[];
 }>;

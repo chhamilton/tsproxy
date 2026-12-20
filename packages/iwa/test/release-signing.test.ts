@@ -7,6 +7,7 @@ import * as wbn from "wbn";
 import * as wbnSign from "wbn-sign";
 import { loadBuildConfig } from "../../../scripts/lib/build-config.mjs";
 import {
+  GOOGLE_SITE_VERIFICATION,
   buildPagesSite,
   buildUpdateManifest,
   compareChromeVersions,
@@ -386,6 +387,28 @@ describe("build-pages-site", () => {
 
     const outDir = makeTempDir("tsproxy-pages-");
     const rootDir = makeTempDir("tsproxy-root-");
+    fs.mkdirSync(path.join(rootDir, "config"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootDir, "config", "prod.json"),
+      JSON.stringify({
+        iwaBundleId: "2si27jnzpdesnggfoqlc2juppt6linebv2g3avbbci74szmcqvoqaaic",
+        iwaOrigin: "isolated-app://2si27jnzpdesnggfoqlc2juppt6linebv2g3avbbci74szmcqvoqaaic",
+        extensionId: "REPLACE_WITH_CWS_EXTENSION_ID",
+        updateManifestUrl: "https://chhamilton.github.io/tsproxy/update_manifest.json",
+      })
+    );
+    const fakeAssetsDir = path.join(rootDir, "assets", "cws");
+    fs.mkdirSync(fakeAssetsDir, { recursive: true });
+    for (const f of [
+      "store-icon-128.png",
+      "screenshot-1-status.png",
+      "screenshot-2-sharing.png",
+      "screenshot-3-settings.png",
+      "screenshot-4-iwa.png",
+    ]) {
+      fs.writeFileSync(path.join(fakeAssetsDir, f), Buffer.from(`fake-${f}`));
+    }
+
     const fakePayload = Buffer.from("signed-bundle-bytes");
     const result = await buildPagesSite({
       rootDir,
@@ -399,9 +422,28 @@ describe("build-pages-site", () => {
     });
 
     expect(result.manifest.versions).toHaveLength(2);
+    expect(result.copiedAssets).toHaveLength(5);
     expect(fs.existsSync(path.join(outDir, "update_manifest.json"))).toBe(true);
     expect(fs.existsSync(path.join(outDir, ".nojekyll"))).toBe(true);
     expect(fs.existsSync(path.join(outDir, "index.html"))).toBe(true);
+    expect(fs.existsSync(path.join(outDir, "iwa", "index.html"))).toBe(true);
+    expect(fs.existsSync(path.join(outDir, "privacy", "index.html"))).toBe(true);
+    expect(fs.existsSync(path.join(outDir, "assets", "screenshot-1-status.png"))).toBe(true);
     expect(fs.readFileSync(path.join(outDir, "tsproxy-0.3.10.swbn"))).toEqual(fakePayload);
+
+    for (const relHtml of ["index.html", "iwa/index.html", "privacy/index.html"]) {
+      const html = fs.readFileSync(path.join(outDir, relHtml), "utf-8");
+      expect(html, `${relHtml} must include Search Console meta tag`).toContain(
+        `<meta name="google-site-verification" content="${GOOGLE_SITE_VERIFICATION}" />`
+      );
+      expect(html, `${relHtml} must detect system dark/light mode`).toContain(
+        "@media (prefers-color-scheme: dark)"
+      );
+    }
+    const iwaHtml = fs.readFileSync(path.join(outDir, "iwa", "index.html"), "utf-8");
+    expect(iwaHtml).toContain("https://chhamilton.github.io/tsproxy/update_manifest.json");
+    expect(iwaHtml).toContain(
+      "isolated-app://2si27jnzpdesnggfoqlc2juppt6linebv2g3avbbci74szmcqvoqaaic"
+    );
   });
 });
