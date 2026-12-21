@@ -1169,6 +1169,12 @@ async function runTests() {
     assert.equal(relayDirect.json.name, "public-target");
     assert.equal(relayDirect.json.clientIp, "198.51.100.20");
 
+    // Hardening check: Corp Relay v4 in Direct mode must refuse dialing TsProxy's own controlPort
+    await assert.rejects(
+      corpRelayFetchHttpJson(autoPort, "127.0.0.1", controlPort),
+      /Corp Relay closed early|Refusing to dial|not allowed/i
+    );
+
     // Tailnet mode -> Tailscale for tailnet host, Direct passthrough for public host
     await clickMode(p1Popup, "Tailnet");
     await waitFor("effectiveProxyMode=tailnet", async () => {

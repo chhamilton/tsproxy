@@ -1,4 +1,5 @@
 import { UdpBridgeDiagnostics as SharedUdpBridgeDiagnostics } from "@tsproxy/shared";
+import { withTimeout } from "./net-utils.js";
 
 export type UdpBridgeDiagnostics = Omit<SharedUdpBridgeDiagnostics, "enabled">;
 
@@ -79,22 +80,6 @@ export function isUsableLocalIp(raw: string | undefined): raw is string {
 
 function defaultSocketFactory(options: UDPSocketOptions): UdpSocketLike {
   return new UDPSocket(options);
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
 }
 
 /**

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DirectTcpDialer,
   SOCKS_ATYP_DOMAIN,
   SOCKS_ATYP_IPV4,
   SOCKS_ATYP_IPV6,
@@ -7,8 +8,10 @@ import {
   SOCKS_REP_ATYP_NOT_SUPPORTED,
   SOCKS_REP_CMD_NOT_SUPPORTED,
   SOCKS_REP_HOST_UNREACHABLE,
+  SOCKS_REP_NOT_ALLOWED,
   SOCKS_REP_SUCCEEDED,
   Socks5Server,
+  SocksDialError,
   buildSocks5ConnectReply,
   buildSocks5GreetingReply,
   parseSocks5ConnectRequest,
@@ -191,6 +194,129 @@ describe("Socks5Server diagnostics", () => {
       expect(warnSpy).toHaveBeenCalledWith("[tsproxy-socks5]", stats.lastError);
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+});
+
+describe("Socks5Server and DirectTcpDialer hardening", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("closes stalled clients that exceed handshakeTimeoutMs", async () => {
+    vi.useFakeTimers();
+    const server = new Socks5Server(
+      { dial: async () => { throw new Error("should not dial"); } },
+      undefined,
+      undefined,
+      { handshakeTimeoutMs: 150 }
+    );
+    const { serverSocket } = createMockSocketPair();
+    const closeSpy = vi.spyOn(serverSocket, "close");
+
+    const p = server.handleClient(serverSocket);
+    await vi.advanceTimersByTimeAsync(150);
+    await p;
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects connections beyond maxConnections", async () => {
+    const onError = vi.fn();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const orig = (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+    let controller: ReadableStreamDefaultController<TCPSocket> | null = null;
+    const closed: string[] = [];
+
+    (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = class {
+      opened = Promise.resolve({
+        localPort: 45678,
+        readable: new ReadableStream<TCPSocket>({
+          start(c) {
+            controller = c;
+          },
+        }),
+      });
+      close = async () => {
+        controller?.close();
+      };
+    };
+
+    try {
+      const server = new Socks5Server(
+        { dial: async () => { throw new Error("unused"); } },
+        undefined,
+        onError,
+        { maxConnections: 1, handshakeTimeoutMs: 5000 }
+      );
+      await server.start();
+
+      const sock1 = createMockSocketPair().serverSocket;
+      const sock2 = {
+        opened: Promise.reject(new Error("should never open")),
+        closed: Promise.resolve(),
+        close: async () => {
+          closed.push("sock2");
+        },
+      } as unknown as TCPSocket;
+      // Avoid unhandled rejection on unused sock2.opened
+      void sock2.opened.catch(() => {});
+
+      controller!.enqueue(sock1);
+      await Promise.resolve();
+      await Promise.resolve();
+      controller!.enqueue(sock2);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(closed).toEqual(["sock2"]);
+      expect(server.getStats().activeConnections).toBe(1);
+      expect(server.getStats().lastError).toContain("max concurrent connections (1)");
+      await server.stop();
+    } finally {
+      if (orig === undefined) {
+        delete (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+      } else {
+        (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = orig;
+      }
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("DirectTcpDialer blocks self-loop targets and times out stalled dials", async () => {
+    vi.useFakeTimers();
+    const origTcp = (globalThis as { TCPSocket?: unknown }).TCPSocket;
+    const closeSpy = vi.fn(async () => {});
+    (globalThis as { TCPSocket?: unknown }).TCPSocket = class {
+      opened = new Promise(() => {});
+      close = closeSpy;
+    };
+    try {
+      const dialer = new DirectTcpDialer({
+        dialTimeoutMs: 200,
+        getForbiddenSelfPorts: () => [61234, 65022],
+      });
+
+      await expect(dialer.dial("127.0.0.1", 65022)).rejects.toMatchObject({
+        replyCode: SOCKS_REP_NOT_ALLOWED,
+      });
+      await expect(dialer.dial("[::1]", 61234)).rejects.toMatchObject({
+        replyCode: SOCKS_REP_NOT_ALLOWED,
+      });
+      await expect(dialer.dial("localhost", 65022)).rejects.toBeInstanceOf(SocksDialError);
+
+      const dialPromise = dialer.dial("198.51.100.30", 80);
+      const assertion = expect(dialPromise).rejects.toMatchObject({
+        replyCode: SOCKS_REP_HOST_UNREACHABLE,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      await assertion;
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      if (origTcp === undefined) {
+        delete (globalThis as { TCPSocket?: unknown }).TCPSocket;
+      } else {
+        (globalThis as { TCPSocket?: unknown }).TCPSocket = origTcp;
+      }
     }
   });
 });

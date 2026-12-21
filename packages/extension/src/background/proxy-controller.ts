@@ -23,6 +23,7 @@ import { RemoteWsTransport } from "./remote-ws-transport.js";
 
 const FAIL_CLOSED_NOTIF_ID = "tsproxy-fail-closed";
 const FAIL_OPEN_NOTIF_ID = "tsproxy-fail-open";
+export const KEEPALIVE_ALARM_NAME = "tsproxy-health-check";
 
 function proxySet(details: chrome.types.ChromeSettingSetDetails): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -191,6 +192,8 @@ export class ProxyController {
       }, 4000);
     }
 
+    await this.syncHealthAlarm();
+
     const onEnvChange = () => {
       void this.refreshPreflight()
         .then(() => {
@@ -322,6 +325,7 @@ export class ProxyController {
         }
         await this.saveConfig();
         this.startRemoteTransport(rec);
+        void this.syncHealthAlarm();
         this.broadcastState();
         return this.getSnapshot();
       }
@@ -334,6 +338,7 @@ export class ProxyController {
           this.config.activeEngineId = this.config.localEngineId ?? Object.keys(this.config.remoteEngines)[0] ?? null;
         }
         await this.saveConfig();
+        void this.syncHealthAlarm();
         await this.reconcileActiveProxy();
         this.broadcastState();
         return this.getSnapshot();
@@ -450,6 +455,55 @@ export class ProxyController {
     transport.start();
   }
 
+  async handleStartup(): Promise<void> {
+    await this.readyPromise;
+    await this.refreshPreflight();
+    await this.syncHealthAlarm();
+    for (const remote of this.remoteTransports.values()) {
+      remote.ensureConnected();
+    }
+    if (
+      this.config.localEngineDesiredRunning &&
+      this.hasLocalEngineEntry() &&
+      !this.localTransport.isConnected()
+    ) {
+      this.scheduleLocalAutoRestart("Engine offline on browser startup");
+    }
+  }
+
+  async handleHealthAlarm(): Promise<void> {
+    await this.readyPromise;
+    if (this.localTransport.isConnected()) {
+      await this.localTransport.checkLivenessIfStale(15_000);
+    } else if (this.config.localEngineDesiredRunning && this.hasLocalEngineEntry()) {
+      this.scheduleLocalAutoRestart("Engine offline on health check");
+    }
+    for (const remote of this.remoteTransports.values()) {
+      remote.ensureConnected();
+    }
+    await this.syncHealthAlarm();
+  }
+
+  private async syncHealthAlarm(): Promise<void> {
+    if (
+      typeof chrome.alarms?.create !== "function" ||
+      typeof chrome.alarms?.clear !== "function"
+    ) {
+      return;
+    }
+    const needed =
+      this.config.localEngineDesiredRunning || Object.keys(this.config.remoteEngines).length > 0;
+    try {
+      if (needed) {
+        await chrome.alarms.create(KEEPALIVE_ALARM_NAME, { periodInMinutes: 1 });
+      } else {
+        await chrome.alarms.clear(KEEPALIVE_ALARM_NAME);
+      }
+    } catch {
+      // Ignore alarm errors in restricted/mock environments
+    }
+  }
+
   private cancelAutoRestart(): void {
     if (this.autoRestartTimer !== null) {
       clearTimeout(this.autoRestartTimer);
@@ -486,6 +540,7 @@ export class ProxyController {
       this.pendingMinimizeOnAutoRestart = false;
       this.config.localEngineDesiredRunning = false;
       await this.saveConfig();
+      void this.syncHealthAlarm();
       await this.handleEngineLoss(localId, reason);
       return;
     }
@@ -540,6 +595,7 @@ export class ProxyController {
       }
     }
     await this.saveConfig();
+    void this.syncHealthAlarm();
     this.broadcastState();
   }
 
@@ -568,6 +624,7 @@ export class ProxyController {
       }
     }, this.autoRestartPolicy.stableResetMs);
     await this.saveConfig();
+    void this.syncHealthAlarm();
 
     if (this.failClosedAlert?.active && this.hasReadyRouteForCurrentMode()) {
       await this.clearFailClosedAlert();

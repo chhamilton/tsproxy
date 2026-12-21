@@ -1,7 +1,17 @@
 import { PopupCommand } from "../shared-types.js";
-import { ProxyController } from "./proxy-controller.js";
+import { KEEPALIVE_ALARM_NAME, ProxyController } from "./proxy-controller.js";
 
 const controller = new ProxyController();
+
+chrome.runtime.onStartup?.addListener(() => {
+  void controller.handleStartup();
+});
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm.name === KEEPALIVE_ALARM_NAME) {
+    void controller.handleHealthAlarm();
+  }
+});
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === "popup") {

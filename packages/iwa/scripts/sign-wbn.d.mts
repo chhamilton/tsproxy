@@ -1,3 +1,5 @@
+export const IWA_CSP: string;
+
 export function validateUnsignedBundle(
   unsignedBytes: Uint8Array,
   expectedOriginWithSlash: string,

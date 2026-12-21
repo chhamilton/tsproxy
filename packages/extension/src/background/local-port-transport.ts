@@ -33,8 +33,9 @@ interface PendingRpc {
 
 const DEFAULT_DISCONNECT_GRACE_MS = 2500;
 const DEFAULT_LAUNCH_VERIFY_TIMEOUT_MS = 4000;
-const DEFAULT_WATCHDOG_INTERVAL_MS = 15_000;
-const DEFAULT_STALE_THRESHOLD_MS = 25_000;
+// Keep worst-case watchdog detection (17s + 8s + 3s = 28s) strictly under Chrome's 30s MV3 SW idle limit.
+const DEFAULT_WATCHDOG_INTERVAL_MS = 8_000;
+const DEFAULT_STALE_THRESHOLD_MS = 17_000;
 const DEFAULT_PING_TIMEOUT_MS = 3000;
 const DEFAULT_WAKE_GAP_MS = 15_000;
 
@@ -176,7 +177,7 @@ export class LocalPortTransport {
       if (this.windowId !== null) {
         this.syncWindowMinimizedState(this.windowId);
       }
-      if (Date.now() - this.lastInboundAt > this.staleThresholdMs) {
+      if (Date.now() - this.lastInboundAt >= this.staleThresholdMs) {
         void this.verifyLiveness("Heartbeat timeout");
       }
     }, this.watchdogIntervalMs);

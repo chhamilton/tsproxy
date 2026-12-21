@@ -8,6 +8,7 @@ import {
   randomIdHex,
 } from "@tsproxy/shared";
 import { BufferedStreamReader } from "./buffered-reader.js";
+import { withTimeout } from "./net-utils.js";
 import { BidirectionalStream, SocksDialer } from "./socks5.js";
 import {
   WS_OPCODE_BINARY,
@@ -394,9 +395,14 @@ function buildHttpErrorResponse(status: number, reason: string, origin?: string)
   return out;
 }
 
+const DEFAULT_SSH_MAX_CONNECTIONS = 64;
+const DEFAULT_SSH_HANDSHAKE_TIMEOUT_MS = 10_000;
+
 export interface CorpRelayV4ServerOptions {
   allowedOrigins?: readonly string[];
   onDiagnosticChange?: () => void;
+  maxConnections?: number;
+  handshakeTimeoutMs?: number;
 }
 
 export interface CorpRelayStartOptions {
@@ -412,6 +418,8 @@ export interface CorpRelayStartOptions {
 export class CorpRelayV4Server {
   private readonly allowedOrigins: readonly string[];
   private readonly onDiagnosticChange?: () => void;
+  private readonly maxConnections: number;
+  private readonly handshakeTimeoutMs: number;
 
   private serverSocket: TCPServerSocket | null = null;
   private acceptReader: ReadableStreamDefaultReader<TCPSocket> | null = null;
@@ -433,6 +441,8 @@ export class CorpRelayV4Server {
   ) {
     this.allowedOrigins = options.allowedOrigins ?? SSH_RELAY_DEFAULT_ALLOWED_ORIGINS;
     this.onDiagnosticChange = options.onDiagnosticChange;
+    this.maxConnections = options.maxConnections ?? DEFAULT_SSH_MAX_CONNECTIONS;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_SSH_HANDSHAKE_TIMEOUT_MS;
   }
 
   getPort(): number | null {
@@ -675,6 +685,11 @@ export class CorpRelayV4Server {
       while (this.running && this.serverSocket === srv) {
         const { value: sock, done } = await reader.read();
         if (done || !sock || !this.running || this.serverSocket !== srv) break;
+        if (this.activeSockets.size >= this.maxConnections) {
+          this.recordReject(`503 Too many SSH relay connections (${this.maxConnections})`);
+          void sock.close().catch(() => {});
+          continue;
+        }
         this.activeSockets.add(sock);
         void this.handleClient(sock).finally(() => {
           this.activeSockets.delete(sock);
@@ -702,8 +717,13 @@ export class CorpRelayV4Server {
     let upstream: BidirectionalStream | null = null;
     let countedSession = false;
 
+    const deadline = Date.now() + this.handshakeTimeoutMs;
     try {
-      const opened = await clientSocket.opened;
+      const opened = await withTimeout(
+        clientSocket.opened,
+        this.handshakeTimeoutMs,
+        "SSH relay socket open"
+      );
       buffered = new BufferedStreamReader(opened.readable.getReader());
       clientWriter = opened.writable.getWriter();
 
@@ -719,7 +739,7 @@ export class CorpRelayV4Server {
       while (true) {
         req = parseCorpRelayHttpRequest(buffered.peek(), allowedHosts, this.allowedOrigins);
         if (req.status === "need_more") {
-          if (!(await buffered.fillMore(MAX_HTTP_HEADER_BYTES))) return;
+          if (!(await buffered.fillMore(MAX_HTTP_HEADER_BYTES, deadline))) return;
           continue;
         }
         break;
@@ -961,7 +981,11 @@ export class CorpRelayV4Server {
         }
       }
       if (buffered) {
-        buffered.release();
+        if (countedSession) {
+          buffered.release();
+        } else {
+          await buffered.cancelAndRelease();
+        }
       }
       if (upstream) {
         try {

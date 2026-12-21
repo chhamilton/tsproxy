@@ -14,7 +14,7 @@ import {
   extractSwbnReleases,
 } from "../../../scripts/build-pages-site.mjs";
 import { signZipToCrx3, verifyCrx3Bytes } from "../../../scripts/lib/crx3.mjs";
-import { signUnsignedWbn } from "../scripts/sign-wbn.mjs";
+import { IWA_CSP, signUnsignedWbn } from "../scripts/sign-wbn.mjs";
 
 const tempDirs: string[] = [];
 
@@ -531,5 +531,21 @@ describe("CRX3 signing & verification", () => {
     await expect(
       signZipToCrx3({ zipPath: badInput, outputPath: crxPath, keyPath })
     ).rejects.toThrow(/ZIP magic/);
+  });
+
+  it("enforces tightened IWA_CSP directives without unnecessary remote/blob allowances", () => {
+    expect(IWA_CSP).toContain("base-uri 'none'");
+    expect(IWA_CSP).toContain("object-src 'none'");
+    expect(IWA_CSP).toContain("frame-src 'none'");
+    expect(IWA_CSP).toContain("media-src 'none'");
+    expect(IWA_CSP).toContain("img-src 'self'");
+    expect(IWA_CSP).toContain("font-src 'self'");
+    expect(IWA_CSP).toContain("worker-src 'self'");
+    expect(IWA_CSP).toContain("connect-src 'self' https: wss:");
+    expect(IWA_CSP).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(IWA_CSP).toContain("require-trusted-types-for 'script'");
+    expect(IWA_CSP).not.toContain("worker-src 'self' blob:");
+    expect(IWA_CSP).not.toContain("img-src 'self' https:");
+    expect(IWA_CSP).not.toContain("frame-src 'self' https:");
   });
 });

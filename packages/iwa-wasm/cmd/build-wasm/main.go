@@ -37,6 +37,12 @@ var keepFeatures = []featuretags.FeatureTag{
 }
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	outPath := flag.String("out", "../iwa/public/wasm/tsproxy.wasm.gz", "Output path for compiled WebAssembly binary (.gz compresses output)")
 	wasmExecOut := flag.String("wasm-exec", "../iwa/src/wasm/wasm_exec.js", "Output path for Go wasm_exec.js helper")
 	versionFile := flag.String("version-file", "../../VERSION", "Path to root VERSION file")
@@ -44,38 +50,38 @@ func main() {
 
 	verBytes, err := os.ReadFile(*versionFile)
 	if err != nil {
-		log.Fatalf("read -version-file %s: %v", *versionFile, err)
+		return fmt.Errorf("read -version-file %s: %w", *versionFile, err)
 	}
 	ver := strings.TrimSpace(string(verBytes))
 	if !validChromeVersion.MatchString(ver) {
-		log.Fatalf("invalid VERSION %q in %s", ver, *versionFile)
+		return fmt.Errorf("invalid VERSION %q in %s", ver, *versionFile)
 	}
 
 	absOut, err := filepath.Abs(*outPath)
 	if err != nil {
-		log.Fatalf("resolve -out path: %v", err)
+		return fmt.Errorf("resolve -out path: %w", err)
 	}
 	absWasmExecOut, err := filepath.Abs(*wasmExecOut)
 	if err != nil {
-		log.Fatalf("resolve -wasm-exec path: %v", err)
+		return fmt.Errorf("resolve -wasm-exec path: %w", err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(absOut), 0o755); err != nil {
-		log.Fatalf("create wasm output dir: %v", err)
+		return fmt.Errorf("create wasm output dir: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(absWasmExecOut), 0o755); err != nil {
-		log.Fatalf("create wasm_exec output dir: %v", err)
+		return fmt.Errorf("create wasm_exec output dir: %w", err)
 	}
 
 	for _, ft := range keepFeatures {
 		if _, ok := featuretags.Features[ft]; !ok {
-			log.Fatalf("unknown tailscale featuretag %q", ft)
+			return fmt.Errorf("unknown tailscale featuretag %q", ft)
 		}
 	}
 	tags := strings.Join(featuretags.MinTags(keepFeatures...), ",")
 	tsVer := strings.TrimSpace(tailscaleroot.VersionDotTxt)
 	if tsVer == "" {
-		log.Fatalf("empty tailscale.com VersionDotTxt")
+		return errors.New("empty tailscale.com VersionDotTxt")
 	}
 	shortStamp := fmt.Sprintf("%s-tsproxy-%s", tsVer, ver)
 	longStamp := fmt.Sprintf("%s-tsproxy-%s-wasm", tsVer, ver)
@@ -89,12 +95,12 @@ func main() {
 	if compressGzip {
 		tmpWasm, err := os.CreateTemp(filepath.Dir(absOut), ".tsproxy-*.wasm")
 		if err != nil {
-			log.Fatalf("create temp wasm file: %v", err)
+			return fmt.Errorf("create temp wasm file: %w", err)
 		}
 		goOutPath = tmpWasm.Name()
 		if err := tmpWasm.Close(); err != nil {
 			_ = os.Remove(goOutPath)
-			log.Fatalf("close temp wasm file: %v", err)
+			return fmt.Errorf("close temp wasm file: %w", err)
 		}
 		defer os.Remove(goOutPath)
 	}
@@ -114,33 +120,33 @@ func main() {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		log.Fatalf("go build (js/wasm) failed: %v", err)
+		return fmt.Errorf("go build (js/wasm) failed: %w", err)
 	}
 
 	if err := copyWasmExec(absWasmExecOut); err != nil {
-		log.Fatalf("copy wasm_exec.js failed: %v", err)
+		return fmt.Errorf("copy wasm_exec.js failed: %w", err)
 	}
 
 	if compressGzip {
 		rawSt, err := os.Stat(goOutPath)
 		if err != nil {
-			log.Fatalf("stat temp wasm output: %v", err)
+			return fmt.Errorf("stat temp wasm output: %w", err)
 		}
 		level := gzip.DefaultCompression
 		if os.Getenv("TSPROXY_ENV") == "prod" {
 			level = gzip.BestCompression
 		}
 		if err := gzipFileAtomic(goOutPath, absOut, level); err != nil {
-			log.Fatalf("gzip wasm output failed: %v", err)
+			return fmt.Errorf("gzip wasm output failed: %w", err)
 		}
 		// Remove any stale uncompressed sibling so Vite/pack-swbn never bundle both.
 		uncompressedSibling := strings.TrimSuffix(absOut, ".gz")
 		if err := os.Remove(uncompressedSibling); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Fatalf("remove stale uncompressed wasm %s: %v", uncompressedSibling, err)
+			return fmt.Errorf("remove stale uncompressed wasm %s: %w", uncompressedSibling, err)
 		}
 		gzSt, err := os.Stat(absOut)
 		if err != nil {
-			log.Fatalf("stat gzip wasm output: %v", err)
+			return fmt.Errorf("stat gzip wasm output: %w", err)
 		}
 		rawMB := float64(rawSt.Size()) / (1024.0 * 1024.0)
 		gzMB := float64(gzSt.Size()) / (1024.0 * 1024.0)
@@ -149,15 +155,16 @@ func main() {
 			pct = (1.0 - float64(gzSt.Size())/float64(rawSt.Size())) * 100.0
 		}
 		fmt.Printf("Built %s v%s (tailscale %s, raw %.2f MB -> gzip %.2f MB, -%.1f%%) and %s in %s\n", absOut, ver, tsVer, rawMB, gzMB, pct, absWasmExecOut, time.Since(start).Round(time.Millisecond))
-		return
+		return nil
 	}
 
 	st, err := os.Stat(absOut)
 	if err != nil {
-		log.Fatalf("stat wasm output: %v", err)
+		return fmt.Errorf("stat wasm output: %w", err)
 	}
 	mb := float64(st.Size()) / (1024.0 * 1024.0)
 	fmt.Printf("Built %s v%s (tailscale %s, %.2f MB) and %s in %s\n", absOut, ver, tsVer, mb, absWasmExecOut, time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 func gzipFileAtomic(srcPath, dstPath string, level int) error {

@@ -16,7 +16,7 @@ import {
   verifyPairHandshakeMac,
   defaultTailscalePrefs,
 } from "@tsproxy/shared";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ReadonlyWsServer,
   WS_OPCODE_BINARY,
@@ -763,5 +763,138 @@ describe("ReadonlyWsServer end-to-end handshake & encryption", () => {
     expect(new DataView(close4.payload.buffer, close4.payload.byteOffset, 2).getUint16(0, false)).toBe(4003);
     expect(dec.decode(close4.payload.subarray(2))).toMatch(/expired/i);
     await s4.handlePromise;
+  });
+
+  it("enforces handshakeTimeoutMs on stalled HTTP upgrade and stalled auth frames", async () => {
+    vi.useFakeTimers();
+    try {
+      const srv = new ReadonlyWsServer(
+        extId,
+        () => instanceId,
+        () => makeStatus(),
+        {
+          authenticateClient: async () => ({ ok: false, reason: "unused" }),
+          onClientConnected: () => {},
+          onClientDisconnected: () => {},
+        },
+        { handshakeTimeoutMs: 150 }
+      );
+      srv.setPortForTest(31881);
+
+      // 1. Stalled HTTP upgrade
+      const p1 = createMockSocketPair();
+      const close1 = vi.spyOn(p1.serverSocket, "close");
+      const h1 = srv.handleClient(p1.serverSocket);
+      await vi.advanceTimersByTimeAsync(150);
+      await h1;
+      expect(close1).toHaveBeenCalledTimes(1);
+
+      // 2. Valid HTTP upgrade followed by stalled auth frame
+      const p2 = createMockSocketPair();
+      const close2 = vi.spyOn(p2.serverSocket, "close");
+      const h2 = srv.handleClient(p2.serverSocket);
+      await p2.clientWriter.write(
+        enc.encode(
+          [
+            "GET /ws HTTP/1.1",
+            "Host: 127.0.0.1:31881",
+            `Origin: chrome-extension://${extId}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "",
+            "",
+          ].join("\r\n")
+        )
+      );
+      // Drain 101 + hello frame so server reaches readNextWsFrame(deadline)
+      await p2.clientReader.read();
+      await vi.advanceTimersByTimeAsync(150);
+      await h2;
+      expect(close2).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces maxConnections and strict start(port, { allowFallback: false })", async () => {
+    const orig = (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+    let controller: ReadableStreamDefaultController<TCPSocket> | null = null;
+    const occupied = new Set<number>([62000]);
+    const triedPorts: number[] = [];
+    const closed: string[] = [];
+
+    (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = class {
+      opened: Promise<{ localPort: number; readable: ReadableStream<TCPSocket> }>;
+      constructor(_host: string, opts?: { localPort?: number }) {
+        const port = opts?.localPort ?? 62999;
+        triedPorts.push(port);
+        if (occupied.has(port)) {
+          this.opened = Promise.reject(new Error(`EADDRINUSE ${port}`));
+        } else {
+          this.opened = Promise.resolve({
+            localPort: port,
+            readable: new ReadableStream<TCPSocket>({
+              start(c) {
+                controller = c;
+              },
+            }),
+          });
+        }
+      }
+      close = async () => {
+        controller?.close();
+      };
+    };
+
+    try {
+      const srv = new ReadonlyWsServer(
+        extId,
+        () => instanceId,
+        () => makeStatus(),
+        {
+          authenticateClient: async () => ({ ok: false, reason: "unused" }),
+          onClientConnected: () => {},
+          onClientDisconnected: () => {},
+        },
+        { maxConnections: 1, handshakeTimeoutMs: 5000 }
+      );
+
+      // Strict bind fails without trying fallback ports
+      await expect(srv.start(62000, { allowFallback: false })).rejects.toThrow("EADDRINUSE 62000");
+      expect(triedPorts).toEqual([62000]);
+
+      // Binding free port succeeds
+      const bound = await srv.start(62001, { allowFallback: false });
+      expect(bound).toBe(62001);
+
+      const sock1 = createMockSocketPair().serverSocket;
+      const sock2 = {
+        opened: Promise.reject(new Error("should never open")),
+        closed: Promise.resolve(),
+        close: async () => {
+          closed.push("sock2");
+        },
+      } as unknown as TCPSocket;
+      void sock2.opened.catch(() => {});
+
+      controller!.enqueue(sock1);
+      await Promise.resolve();
+      await Promise.resolve();
+      controller!.enqueue(sock2);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(closed).toEqual(["sock2"]);
+      expect(srv.getDiagnostics().lastReject).toContain("Too many control WS connections (1)");
+      await srv.stop();
+    } finally {
+      if (orig === undefined) {
+        delete (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+      } else {
+        (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = orig;
+      }
+    }
   });
 });

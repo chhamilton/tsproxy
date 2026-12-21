@@ -121,6 +121,10 @@ async function idbLoadAllStrings(
   });
 }
 
+export interface IwaStateStoreOptions {
+  onStorageErrorChange?: (err: string | null) => void;
+}
+
 export class IwaStateStore {
   private db: IDBDatabase | null = null;
   private state: PersistedEngineState | null = null;
@@ -128,9 +132,55 @@ export class IwaStateStore {
   private tsStateCache = new Map<string, string>();
   private tsWriteQueue: Promise<void> = Promise.resolve();
   private pairLock: Promise<void> = Promise.resolve();
+  private lastWriteError: string | null = null;
+  private storagePersisted: boolean | null = null;
+  private warnedNonPersistent = false;
+  private readonly onStorageErrorChange?: (err: string | null) => void;
+
+  constructor(options?: IwaStateStoreOptions) {
+    this.onStorageErrorChange = options?.onStorageErrorChange;
+  }
+
+  getLastWriteError(): string | null {
+    return this.lastWriteError;
+  }
+
+  isStoragePersisted(): boolean | null {
+    return this.storagePersisted;
+  }
+
+  private async requestPersistentStorage(): Promise<void> {
+    if (typeof navigator === "undefined" || typeof navigator.storage?.persist !== "function") {
+      return;
+    }
+    try {
+      const granted = await navigator.storage.persist();
+      this.storagePersisted = Boolean(granted);
+      if (!granted && !this.warnedNonPersistent) {
+        this.warnedNonPersistent = true;
+        console.warn(
+          "[tsproxy-state] Persistent storage request was denied; IndexedDB state may be evicted under disk pressure."
+        );
+      }
+    } catch (err) {
+      this.storagePersisted = false;
+      console.warn(
+        "[tsproxy-state] Persistent storage request failed:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  private setLastWriteError(err: string | null): void {
+    if (this.lastWriteError !== err) {
+      this.lastWriteError = err;
+      this.onStorageErrorChange?.(err);
+    }
+  }
 
   async init(): Promise<PersistedEngineState> {
     this.db = await openDb();
+    await this.requestPersistentStorage();
     this.tsStateCache = await idbLoadAllStrings(this.db, TS_STORE_NAME);
     const loaded = await idbGet<Partial<PersistedEngineState> & { pendingInvite?: unknown }>(
       this.db,
@@ -255,7 +305,16 @@ export class IwaStateStore {
     if (!db) return;
     this.tsWriteQueue = this.tsWriteQueue
       .catch(() => {})
-      .then(() => idbSet(db, TS_STORE_NAME, key, valueHex));
+      .then(async () => {
+        try {
+          await idbSet(db, TS_STORE_NAME, key, valueHex);
+          this.setLastWriteError(null);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error("[tsproxy-state] IndexedDB write failed:", key, err);
+          this.setLastWriteError(`IndexedDB write failed (${key}): ${msg}`);
+        }
+      });
   }
 
   async flushTailscaleState(): Promise<void> {

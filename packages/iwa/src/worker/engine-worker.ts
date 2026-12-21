@@ -21,6 +21,7 @@ import { DirectSocketsUdpBridge } from "../net/udp-bridge.js";
 import { WasmTailscaleDialer } from "../net/wasm-dialer.js";
 import { ReadonlyWsServer } from "../net/ws-server.js";
 import { IwaStateStore } from "../storage/state.js";
+import { combineErrorMessages, resolveBackendState, retryPreferredPort } from "./status-helpers.js";
 
 type WorkerInbound =
   | { type: "init"; clockSab: SharedArrayBuffer | null; extensionId: string }
@@ -46,7 +47,11 @@ interface WasmSnapshotPayload {
   errorMessage: string | null;
 }
 
-const store = new IwaStateStore();
+const store = new IwaStateStore({
+  onStorageErrorChange: () => {
+    broadcastAll();
+  },
+});
 let clockSab: SharedArrayBuffer | null = null;
 let socksServer: Socks5Server | null = null;
 let wsServer: ReadonlyWsServer | null = null;
@@ -106,13 +111,13 @@ function attachNetworkListenersOnce(): void {
 }
 
 function combinedErrorMessage(): string | null {
-  const parts = [
+  return combineErrorMessages([
     wsBindError,
     socksBindError,
     wasmError,
+    store.getLastWriteError(),
     latestWasmSnapshot?.errorMessage,
-  ].filter(Boolean);
-  return parts.length > 0 ? parts.join(" | ") : null;
+  ]);
 }
 
 function postInbound(msg: AdminPortInbound): void {
@@ -153,13 +158,11 @@ function buildStatus(): EngineStatus {
   const st = store.getState();
   const snap = latestWasmSnapshot;
 
-  let backendState: EngineStatus["backendState"] = snap?.backendState ?? "Starting";
-  if (wasmError && !snap) {
-    backendState = "Error";
-  }
-  if (socksBindError && backendState !== "Error") {
-    backendState = "Error";
-  }
+  const backendState = resolveBackendState({
+    snapshotState: snap?.backendState,
+    wasmError,
+    socksBindError,
+  });
 
   return {
     instanceId: st.instanceId,
@@ -257,6 +260,9 @@ function ensureWasmRuntimeLoaded(): Promise<void> {
 
       void go.run(instance).catch((err) => {
         wasmError = `WASM runtime exited: ${(err as Error).message || String(err)}`;
+        wasmEngine = null;
+        wasmRuntimeLoadPromise = null;
+        networkRecovery.stop();
         broadcastAll();
       });
 
@@ -350,6 +356,8 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
             return;
           }
           wasmError = `Tailscale WASM panic: ${errMsg}`;
+          wasmEngine = null;
+          networkRecovery.stop();
           broadcastAll();
         },
       },
@@ -373,24 +381,6 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
     wasmError = `WASM engine init failed: ${(err as Error).message || String(err)}`;
     broadcastAll();
   }
-}
-
-async function retryPreferredPort<T>(
-  attempts: number,
-  delayMs: number,
-  strictBind: () => Promise<T>,
-  fallbackBind: () => Promise<T>
-): Promise<T> {
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await strictBind();
-    } catch {
-      if (i < attempts - 1) {
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
-    }
-  }
-  return fallbackBind();
 }
 
 async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promise<void> {
@@ -437,7 +427,12 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   }
 
   const tailscaleDialer = new WasmTailscaleDialer(() => wasmEngine);
-  const directDialer = new DirectTcpDialer();
+  const directDialer = new DirectTcpDialer({
+    getForbiddenSelfPorts: () =>
+      [wsServer?.getPort(), socksServer?.getPort(), sshRelayServer?.getPort()].filter(
+        (p): p is number => typeof p === "number" && p > 0
+      ),
+  });
   socksServer = new Socks5Server(tailscaleDialer, undefined, () => broadcastAll());
   try {
     await socksServer.start();

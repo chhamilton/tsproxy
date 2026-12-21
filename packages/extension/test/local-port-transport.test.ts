@@ -359,10 +359,11 @@ describe("LocalPortTransport liveness and crash recovery", () => {
     });
 
     const mockPort = env.connectMockPort(99);
-    // Simulate silent death -> forceDisconnectDeadPort preserves lastKnownWindowId=99
-    await vi.advanceTimersByTimeAsync(28_000);
+    // Default watchdog: 8s tick, 17s stale threshold, 3s ping timeout.
+    // Tick at 8s (not stale), 16s (not stale), 24s (stale -> ping), +3s timeout = 27s (< 30s MV3 SW idle limit).
+    await vi.advanceTimersByTimeAsync(23_000);
     expect(mockPort.disconnectCalls).toBe(0);
-    await vi.advanceTimersByTimeAsync(5000); // watchdog at 15s (not stale), 30s (stale -> ping), +3s timeout
+    await vi.advanceTimersByTimeAsync(4_000); // 24s ping + 3s timeout
     expect(transport.isConnected()).toBe(false);
 
     const relaunchPromise = transport.relaunchCrashedIwa();
@@ -374,5 +375,50 @@ describe("LocalPortTransport liveness and crash recovery", () => {
     expect(env.windowsRemoved).toEqual([99]);
     expect(env.windowsCreated).toHaveLength(1);
     expect(env.windowsCreated[0]?.url).toBe(`${TEST_IWA_ORIGIN}/`);
+  });
+
+  it("detects silent zombie ports within 29s under default MV3 watchdog timings", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected,
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+
+    env.connectMockPort(88);
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(transport.isConnected()).toBe(false);
+    expect(onDisconnected).toHaveBeenCalledWith(expect.stringContaining("Local IWA unresponsive"), false);
+  });
+
+  it("proceeds with launching a fresh IWA if chrome.windows.remove hangs past 2s", async () => {
+    const env = createMockChrome();
+    env.chromeMock.windows.remove = vi.fn(() => new Promise<void>(() => {}));
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const transport = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+
+    env.connectMockPort(123);
+    await vi.advanceTimersByTimeAsync(27_000);
+    expect(transport.isConnected()).toBe(false);
+
+    const relaunchPromise = transport.relaunchCrashedIwa();
+    await vi.advanceTimersByTimeAsync(2000);
+    const res = await relaunchPromise;
+
+    expect(env.chromeMock.windows.remove).toHaveBeenCalledWith(123);
+    expect(res.ok).toBe(true);
+    expect(env.windowsCreated).toHaveLength(1);
   });
 });

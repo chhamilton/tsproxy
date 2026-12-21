@@ -446,6 +446,44 @@ if (clockSab) {
 const engineWorker = createTrustedWorker(
   new URL("/workers/engine-worker.js", self.location.origin)
 );
+let workerFailed = false;
+let heartbeatTimer: number | null = null;
+
+function handleWorkerCrash(reason: string): void {
+  if (workerFailed) return;
+  workerFailed = true;
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  console.error("[tsproxy-iwa] Engine worker failed:", reason);
+  ui.engineState.textContent = "Worker crashed — restarting…";
+  ui.mainDot.className = "dot dot-off";
+  ui.mainLabel.textContent = "Reconnecting…";
+  const port = adminPort;
+  adminPort = null;
+  mainExtConnected = false;
+  if (port) {
+    // Disconnect WITHOUT sending SHUTTING_DOWN so the extension treats this as
+    // an unexpected crash, asserts fail-closed, closes this window, and relaunches.
+    try {
+      port.disconnect();
+    } catch {
+      // Ignore already-closed port
+    }
+  }
+}
+
+engineWorker.onerror = (ev) => {
+  handleWorkerCrash(ev.message || "Unhandled worker error");
+};
+engineWorker.onmessageerror = () => {
+  handleWorkerCrash("Worker message deserialization error");
+};
 
 function sendToAdminPort(msg: AdminPortInbound): void {
   if (!adminPort) return;
@@ -457,6 +495,9 @@ function sendToAdminPort(msg: AdminPortInbound): void {
 }
 
 function connectAdminPort(): void {
+  if (workerFailed) {
+    return;
+  }
   if (reconnectTimer !== null) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -492,6 +533,7 @@ function connectAdminPort(): void {
       }
       mainExtConnected = false;
       renderUi();
+      if (workerFailed) return;
       const delay = backoffMs;
       backoffMs = Math.min(5000, backoffMs * 2);
       reconnectTimer = window.setTimeout(connectAdminPort, delay);
@@ -580,9 +622,10 @@ navigator.connection?.addEventListener("change", () => {
 });
 
 // Keep MV3 Service Worker active across 30s idle limit
-setInterval(() => {
+heartbeatTimer = window.setInterval(() => {
+  if (workerFailed) return;
   sendToAdminPort({ type: "HEARTBEAT", ts: Date.now() });
-}, 20_000);
+}, 12_000);
 
 let shutdownNotified = false;
 const notifyShutdown = () => {

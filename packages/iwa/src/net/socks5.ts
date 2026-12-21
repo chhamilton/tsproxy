@@ -1,4 +1,5 @@
 import { BufferedStreamReader, pumpBufferedToWritable, pumpReadableToWritable } from "./buffered-reader.js";
+import { isSelfLoopTarget, withTimeout } from "./net-utils.js";
 
 export const SOCKS_VERSION = 0x05;
 export const SOCKS_AUTH_NONE = 0x00;
@@ -141,20 +142,46 @@ export interface SocksDialer {
   dial(host: string, port: number): Promise<BidirectionalStream>;
 }
 
+const DEFAULT_DIRECT_DIAL_TIMEOUT_MS = 15_000;
+const DEFAULT_SOCKS_MAX_CONNECTIONS = 256;
+const DEFAULT_SOCKS_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+export interface DirectTcpDialerOptions {
+  dialTimeoutMs?: number;
+  getForbiddenSelfPorts?: () => Iterable<number>;
+}
+
 export class DirectTcpDialer implements SocksDialer {
+  private readonly dialTimeoutMs: number;
+  private readonly getForbiddenSelfPorts?: () => Iterable<number>;
+
+  constructor(options?: DirectTcpDialerOptions) {
+    this.dialTimeoutMs = options?.dialTimeoutMs ?? DEFAULT_DIRECT_DIAL_TIMEOUT_MS;
+    this.getForbiddenSelfPorts = options?.getForbiddenSelfPorts;
+  }
+
   async dial(host: string, port: number): Promise<BidirectionalStream> {
     if (port <= 0 || port > 65535) {
       throw new SocksDialError(SOCKS_REP_GENERAL_FAILURE, `Invalid target port: ${port}`);
     }
+    const selfPorts = this.getForbiddenSelfPorts?.();
+    if (selfPorts && isSelfLoopTarget(host, port, selfPorts)) {
+      throw new SocksDialError(SOCKS_REP_NOT_ALLOWED, "Refusing to dial TsProxy internal port");
+    }
     const socket = new TCPSocket(host, port, { noDelay: true });
     try {
-      const opened = await socket.opened;
+      const opened = await withTimeout(
+        socket.opened,
+        this.dialTimeoutMs,
+        `Direct TCP dial ${host}:${port}`
+      );
       return {
         readable: opened.readable,
         writable: opened.writable,
         close: () => socket.close(),
       };
     } catch (err) {
+      void socket.close().catch(() => {});
       const msg = (err as Error).message || String(err);
       const code = /refused/i.test(msg)
         ? SOCKS_REP_CONNECTION_REFUSED
@@ -174,6 +201,11 @@ export interface Socks5ServerStats {
   lastErrorAt: number | null;
 }
 
+export interface Socks5ServerOptions {
+  maxConnections?: number;
+  handshakeTimeoutMs?: number;
+}
+
 export class Socks5Server {
   private serverSocket: TCPServerSocket | null = null;
   private running = false;
@@ -182,12 +214,18 @@ export class Socks5Server {
   private activeSockets = new Set<TCPSocket>();
   private lastError: string | null = null;
   private lastErrorAt: number | null = null;
+  private readonly maxConnections: number;
+  private readonly handshakeTimeoutMs: number;
 
   constructor(
     private readonly dialer: SocksDialer,
     private readonly onStatsChange?: (stats: Socks5ServerStats) => void,
-    private readonly onError?: (errMsg: string) => void
-  ) {}
+    private readonly onError?: (errMsg: string) => void,
+    options?: Socks5ServerOptions
+  ) {
+    this.maxConnections = options?.maxConnections ?? DEFAULT_SOCKS_MAX_CONNECTIONS;
+    this.handshakeTimeoutMs = options?.handshakeTimeoutMs ?? DEFAULT_SOCKS_HANDSHAKE_TIMEOUT_MS;
+  }
 
   getPort(): number | null {
     return this.port;
@@ -267,6 +305,11 @@ export class Socks5Server {
       while (this.running) {
         const { value: clientSocket, done } = await reader.read();
         if (done || !clientSocket) break;
+        if (this.activeSockets.size >= this.maxConnections) {
+          this.recordError(`SOCKS5 max concurrent connections (${this.maxConnections}) reached`);
+          void clientSocket.close().catch(() => {});
+          continue;
+        }
         this.totalConnections += 1;
         this.activeSockets.add(clientSocket);
         this.emitStats();
@@ -292,9 +335,15 @@ export class Socks5Server {
     let buffered: BufferedStreamReader | null = null;
     let clientWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
     let upstream: BidirectionalStream | null = null;
+    let handshakeCompleted = false;
+    const deadline = Date.now() + this.handshakeTimeoutMs;
 
     try {
-      const opened = await clientSocket.opened;
+      const opened = await withTimeout(
+        clientSocket.opened,
+        this.handshakeTimeoutMs,
+        "SOCKS5 socket open"
+      );
       buffered = new BufferedStreamReader(opened.readable.getReader());
       clientWriter = opened.writable.getWriter();
 
@@ -303,7 +352,7 @@ export class Socks5Server {
       while (!greetingOk) {
         const parsed = parseSocks5Greeting(buffered.peek());
         if (parsed.status === "need_more") {
-          if (!(await buffered.fillMore())) return;
+          if (!(await buffered.fillMore(64 * 1024, deadline))) return;
           continue;
         }
         if (parsed.status === "error") {
@@ -325,7 +374,7 @@ export class Socks5Server {
       while (true) {
         const req = parseSocks5ConnectRequest(buffered.peek());
         if (req.status === "need_more") {
-          if (!(await buffered.fillMore())) return;
+          if (!(await buffered.fillMore(64 * 1024, deadline))) return;
           continue;
         }
         if (req.status === "error") {
@@ -352,6 +401,7 @@ export class Socks5Server {
       await clientWriter.write(buildSocks5ConnectReply(SOCKS_REP_SUCCEEDED));
       clientWriter.releaseLock();
       clientWriter = null;
+      handshakeCompleted = true;
 
       await Promise.all([
         pumpBufferedToWritable(buffered, upstream.writable),
@@ -368,7 +418,11 @@ export class Socks5Server {
         }
       }
       if (buffered) {
-        buffered.release();
+        if (handshakeCompleted) {
+          buffered.release();
+        } else {
+          await buffered.cancelAndRelease();
+        }
       }
       if (upstream) {
         try {

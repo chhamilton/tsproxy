@@ -6,6 +6,21 @@ import { fileURLToPath } from "node:url";
 import * as wbn from "wbn";
 import * as wbnSign from "wbn-sign";
 
+export const IWA_CSP = [
+  "base-uri 'none'",
+  "default-src 'self'",
+  "object-src 'none'",
+  "frame-src 'none'",
+  "connect-src 'self' https: wss:",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "img-src 'self'",
+  "media-src 'none'",
+  "font-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "worker-src 'self'",
+  "require-trusted-types-for 'script'",
+].join("; ");
+
 export function validateUnsignedBundle(unsignedBytes, expectedOriginWithSlash, opts = {}) {
   const { expectedVersion, expectedUpdateManifestUrl } = opts;
   const parsed = new wbn.Bundle(unsignedBytes);

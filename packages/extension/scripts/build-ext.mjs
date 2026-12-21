@@ -39,7 +39,7 @@ const manifest = {
     service_worker: "background.js",
     type: "module",
   },
-  permissions: ["proxy", "storage", "notifications"],
+  permissions: ["proxy", "storage", "notifications", "alarms"],
   host_permissions: ["http://127.0.0.1/*"],
   externally_connectable: {
     matches: [`isolated-app://${cfg.iwaBundleId}/*`],

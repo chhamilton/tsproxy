@@ -21,6 +21,7 @@ import {
   verifyPairHandshakeMac,
 } from "@tsproxy/shared";
 import { BufferedStreamReader } from "./buffered-reader.js";
+import { withTimeout } from "./net-utils.js";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES = 16 * 1024;
@@ -262,6 +263,14 @@ interface ActiveWsSession {
   closeWithCode: (code: number, reason: string) => Promise<void>;
 }
 
+const DEFAULT_WS_MAX_CONNECTIONS = 32;
+const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+export interface ReadonlyWsServerOptions {
+  maxConnections?: number;
+  handshakeTimeoutMs?: number;
+}
+
 export class ReadonlyWsServer {
   private serverSocket: TCPServerSocket | null = null;
   private running = false;
@@ -271,13 +280,19 @@ export class ReadonlyWsServer {
   private totalAccepted = 0;
   private lastReject: string | null = null;
   private lastError: string | null = null;
+  private readonly maxConnections: number;
+  private readonly handshakeTimeoutMs: number;
 
   constructor(
     private readonly expectedExtensionId: string,
     private readonly getInstanceId: () => string,
     private readonly getStatusSnapshot: () => EngineStatus,
-    private readonly authDelegate: WsAuthDelegate
-  ) {}
+    private readonly authDelegate: WsAuthDelegate,
+    options?: ReadonlyWsServerOptions
+  ) {
+    this.maxConnections = options?.maxConnections ?? DEFAULT_WS_MAX_CONNECTIONS;
+    this.handshakeTimeoutMs = options?.handshakeTimeoutMs ?? DEFAULT_WS_HANDSHAKE_TIMEOUT_MS;
+  }
 
   getPort(): number | null {
     return this.port;
@@ -413,6 +428,12 @@ export class ReadonlyWsServer {
       while (this.running) {
         const { value: sock, done } = await reader.read();
         if (done || !sock) break;
+        if (this.sockets.size >= this.maxConnections) {
+          this.lastReject = `Too many control WS connections (${this.maxConnections})`;
+          this.authDelegate.onDiagnosticChange?.();
+          void sock.close().catch(() => {});
+          continue;
+        }
         this.totalAccepted += 1;
         this.sockets.add(sock);
         this.authDelegate.onDiagnosticChange?.();
@@ -450,8 +471,13 @@ export class ReadonlyWsServer {
       return writeQueue;
     };
 
+    const deadline = Date.now() + this.handshakeTimeoutMs;
     try {
-      const opened = await sock.opened;
+      const opened = await withTimeout(
+        sock.opened,
+        this.handshakeTimeoutMs,
+        "Control WS socket open"
+      );
       buffered = new BufferedStreamReader(opened.readable.getReader());
       writer = opened.writable.getWriter();
 
@@ -462,7 +488,7 @@ export class ReadonlyWsServer {
       while (true) {
         const res = parseHttpUpgradeRequest(buffered.peek(), expectedHost, expectedOrigin);
         if (res.status === "need_more") {
-          if (!(await buffered.fillMore())) return;
+          if (!(await buffered.fillMore(MAX_HTTP_HEADER_BYTES, deadline))) return;
           continue;
         }
         if (res.status === "reject") {
@@ -502,7 +528,9 @@ export class ReadonlyWsServer {
       await enqueueWrite(encodeWsFrame(WS_OPCODE_TEXT, textEncoder.encode(JSON.stringify(helloMsg))));
 
       // Helper to read next complete unfragmented WS message
-      const readNextWsFrame = async (): Promise<{ opcode: number; payload: Uint8Array } | null> => {
+      const readNextWsFrame = async (
+        deadlineAtMs?: number
+      ): Promise<{ opcode: number; payload: Uint8Array } | null> => {
         let fragmentedOpcode: number | null = null;
         const fragments: Uint8Array[] = [];
         let totalFragBytes = 0;
@@ -510,7 +538,7 @@ export class ReadonlyWsServer {
         while (true) {
           const decoded = tryDecodeWsClientFrame(buffered!.peek());
           if (decoded.status === "need_more") {
-            if (!(await buffered!.fillMore(MAX_WS_PAYLOAD_BYTES))) return null;
+            if (!(await buffered!.fillMore(MAX_WS_PAYLOAD_BYTES, deadlineAtMs))) return null;
             continue;
           }
           if (decoded.status === "error") {
@@ -564,7 +592,7 @@ export class ReadonlyWsServer {
         this.authDelegate.onDiagnosticChange?.();
       };
 
-      const authFrame = await readNextWsFrame();
+      const authFrame = await readNextWsFrame(deadline);
       if (!authFrame || authFrame.opcode !== WS_OPCODE_TEXT) {
         recordReject("Expected auth frame");
         await enqueueWrite(encodeWsCloseFrame(4003, "Expected auth frame"));
@@ -842,7 +870,7 @@ export class ReadonlyWsServer {
         }
       }
       if (buffered) {
-        buffered.release();
+        await buffered.cancelAndRelease();
       }
       try {
         await sock.close();

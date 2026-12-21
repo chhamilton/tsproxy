@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import * as wbn from "wbn";
 import * as wbnSign from "wbn-sign";
 import { loadBuildConfig, readAppVersion } from "../../../scripts/lib/build-config.mjs";
-import { readPrivateKeyFromPem, validateUnsignedBundle } from "./sign-wbn.mjs";
+import { IWA_CSP, readPrivateKeyFromPem, validateUnsignedBundle } from "./sign-wbn.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const iwaDir = path.resolve(__dirname, "..");
@@ -26,21 +26,6 @@ const baseOriginWithSlash = `${buildConfig.iwaOrigin}/`; // isolated-app://<id>/
 const distWebDir = path.join(iwaDir, "dist-web");
 const distOutDir = path.join(iwaDir, "dist");
 fs.mkdirSync(distOutDir, { recursive: true });
-
-const IWA_CSP = [
-  "base-uri 'none'",
-  "default-src 'self'",
-  "object-src 'none'",
-  "frame-src 'self' https: blob: data:",
-  "connect-src 'self' https: wss:",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "img-src 'self' https: blob: data:",
-  "media-src 'self' https: blob: data:",
-  "font-src 'self' blob: data:",
-  "style-src 'self' 'unsafe-inline'",
-  "worker-src 'self' blob:",
-  "require-trusted-types-for 'script'",
-].join("; ");
 
 const MIME_MAP = new Map([
   [".html", "text/html; charset=utf-8"],

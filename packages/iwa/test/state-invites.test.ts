@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   INVITE_TTL_MS,
   computeHandshakeMac,
@@ -420,5 +420,55 @@ describe("IwaStateStore single-use invites", () => {
     expect(reloaded.instanceId).toBe("legacy-inst-001");
     expect(reloaded.pendingInvite).toBeNull();
     expect(reloaded.clients["existing-client-1"]?.secret).toBe(existingClientSecret);
+  });
+
+  it("requests persistent storage during init and reports then clears IndexedDB write errors", async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const persistMock = vi.fn(async () => true);
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { storage: { persist: persistMock } },
+    });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const onErr = vi.fn();
+
+    try {
+      const store = new IwaStateStore({ onStorageErrorChange: onErr });
+      await store.init();
+      expect(persistMock).toHaveBeenCalledTimes(1);
+      expect(store.isStoragePersisted()).toBe(true);
+
+      // Inject a one-shot write failure on ts_state put
+      const tsMap = memDb.dbs.get("tsproxy-iwa-v1")!.get("ts_state")!;
+      const origSet = tsMap.set.bind(tsMap);
+      let failOnce = true;
+      tsMap.set = (key: string, val: unknown) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("QuotaExceededError");
+        }
+        return origSet(key, val);
+      };
+
+      store.setTailscaleState("k1", "aa");
+      await store.flushTailscaleState();
+      expect(store.getLastWriteError()).toContain("QuotaExceededError");
+      expect(onErr).toHaveBeenLastCalledWith(expect.stringContaining("QuotaExceededError"));
+      expect(errSpy).toHaveBeenCalled();
+
+      // Subsequent write succeeds, keeps queue alive, and clears lastWriteError
+      store.setTailscaleState("k2", "bb");
+      await store.flushTailscaleState();
+      expect(store.getLastWriteError()).toBeNull();
+      expect(onErr).toHaveBeenLastCalledWith(null);
+      expect(tsMap.get("k2")).toBe("bb");
+    } finally {
+      errSpy.mockRestore();
+      if (origNav) {
+        Object.defineProperty(globalThis, "navigator", origNav);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+    }
   });
 });

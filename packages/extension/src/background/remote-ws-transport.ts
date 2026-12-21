@@ -27,22 +27,37 @@ export interface RemoteTransportCallbacks {
   onStateChange?: (engineId: string) => void;
 }
 
+export interface RemoteWsTransportOptions {
+  keepAliveIntervalMs?: number;
+  staleTimeoutMs?: number;
+}
+
+const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 15_000;
+const DEFAULT_STALE_TIMEOUT_MS = 25_000;
+
 export class RemoteWsTransport {
   private ws: WebSocket | null = null;
   private status: EngineStatus | null = null;
   private connected = false;
   private authError: string | null = null;
   private lastConnectError: string | null = null;
+  private lastInboundAt = 0;
   private attemptCount = 0;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private backoffMs = 1000;
+  private readonly keepAliveIntervalMs: number;
+  private readonly staleTimeoutMs: number;
 
   constructor(
     private readonly record: ImportedEngineRecord,
-    private readonly callbacks: RemoteTransportCallbacks
-  ) {}
+    private readonly callbacks: RemoteTransportCallbacks,
+    options?: RemoteWsTransportOptions
+  ) {
+    this.keepAliveIntervalMs = options?.keepAliveIntervalMs ?? DEFAULT_KEEP_ALIVE_INTERVAL_MS;
+    this.staleTimeoutMs = options?.staleTimeoutMs ?? DEFAULT_STALE_TIMEOUT_MS;
+  }
 
   getRecord(): ImportedEngineRecord {
     return this.record;
@@ -101,6 +116,48 @@ export class RemoteWsTransport {
       // Ignore
     }
     this.connectNow();
+  }
+
+  ensureConnected(): void {
+    if (this.stopped || this.authError) {
+      return;
+    }
+    if (this.connected && this.ws) {
+      if (Date.now() - this.lastInboundAt > this.staleTimeoutMs) {
+        try {
+          this.ws.close(4000, "Remote engine unresponsive");
+        } catch {
+          // Ignore close errors
+        }
+      }
+      return;
+    }
+    if (!this.ws && this.reconnectTimer === null) {
+      this.connectNow();
+    }
+  }
+
+  private startKeepAlive(
+    ws: WebSocket,
+    sendEncryptedCommand: (cmd: ReadonlyClientCommand) => Promise<void>
+  ): void {
+    if (this.keepAliveTimer !== null) {
+      clearInterval(this.keepAliveTimer);
+    }
+    this.keepAliveTimer = setInterval(() => {
+      if (this.ws !== ws || this.stopped) {
+        return;
+      }
+      if (Date.now() - this.lastInboundAt > this.staleTimeoutMs) {
+        try {
+          ws.close(4000, "Remote engine unresponsive");
+        } catch {
+          // Ignore close errors
+        }
+        return;
+      }
+      void sendEncryptedCommand({ type: "control.ping", ts: Date.now() }).catch(() => {});
+    }, this.keepAliveIntervalMs);
   }
 
   private clearTimers(): void {
@@ -280,6 +337,7 @@ export class RemoteWsTransport {
               c2sKey = keys.c2sKey;
               s2cKey = keys.s2cKey;
               handshakePhase = "session";
+              this.lastInboundAt = Date.now();
               if (!isPairing) {
                 this.connected = true;
                 this.authError = null;
@@ -287,11 +345,7 @@ export class RemoteWsTransport {
                 this.attemptCount = 0;
                 this.backoffMs = 1000;
                 this.callbacks.onStateChange?.(this.record.id);
-
-                // 20s ping resets MV3 Service Worker 30s idle timer (Chrome 116+)
-                this.keepAliveTimer = setInterval(() => {
-                  void sendEncryptedCommand({ type: "control.ping", ts: Date.now() }).catch(() => {});
-                }, 20_000);
+                this.startKeepAlive(ws, sendEncryptedCommand);
               }
               return;
             }
@@ -311,6 +365,7 @@ export class RemoteWsTransport {
               new Uint8Array(event.data)
             );
             expectedServerSeq += 1;
+            this.lastInboundAt = Date.now();
             if (awaitingCredentials) {
               if (ev.type !== "pair.credentials") {
                 ws.close(4003, "Expected pair credentials");
@@ -324,11 +379,7 @@ export class RemoteWsTransport {
               this.attemptCount = 0;
               this.backoffMs = 1000;
               this.callbacks.onStateChange?.(this.record.id);
-
-              // 20s ping resets MV3 Service Worker 30s idle timer (Chrome 116+)
-              this.keepAliveTimer = setInterval(() => {
-                void sendEncryptedCommand({ type: "control.ping", ts: Date.now() }).catch(() => {});
-              }, 20_000);
+              this.startKeepAlive(ws, sendEncryptedCommand);
               return;
             }
             if (ev.type === "status.update") {

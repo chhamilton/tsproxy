@@ -692,4 +692,68 @@ describe("SSH relay auto port selection & bind fallback", () => {
       warnSpy.mockRestore();
     }
   });
+
+  it("closes stalled HTTP clients after handshakeTimeoutMs and enforces maxConnections", async () => {
+    vi.useFakeTimers();
+    const orig = (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+    let controller: ReadableStreamDefaultController<TCPSocket> | null = null;
+    const closed: string[] = [];
+
+    (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = class {
+      opened = Promise.resolve({
+        localPort: 65022,
+        readable: new ReadableStream<TCPSocket>({
+          start(c) {
+            controller = c;
+          },
+        }),
+      });
+      close = async () => {
+        controller?.close();
+      };
+    };
+
+    try {
+      const server = new CorpRelayV4Server(
+        { dial: async () => makeFakeStream().stream },
+        { maxConnections: 1, handshakeTimeoutMs: 150 }
+      );
+      await server.start(65022, { allowFallback: false });
+
+      const sock1 = createMockSocketPair().serverSocket;
+      const sock1Close = vi.spyOn(sock1, "close");
+      const sock2 = {
+        opened: Promise.reject(new Error("should never open")),
+        closed: Promise.resolve(),
+        close: async () => {
+          closed.push("sock2");
+        },
+      } as unknown as TCPSocket;
+      void sock2.opened.catch(() => {});
+
+      controller!.enqueue(sock1);
+      await Promise.resolve();
+      await Promise.resolve();
+      controller!.enqueue(sock2);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(closed).toEqual(["sock2"]);
+      expect(server.getDiagnostics().lastReject).toContain("503 Too many SSH relay connections (1)");
+
+      await vi.advanceTimersByTimeAsync(150);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sock1Close).toHaveBeenCalledTimes(1);
+
+      await server.stop();
+    } finally {
+      vi.useRealTimers();
+      if (orig === undefined) {
+        delete (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+      } else {
+        (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = orig;
+      }
+    }
+  });
 });
