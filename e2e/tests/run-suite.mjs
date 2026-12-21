@@ -244,6 +244,14 @@ function findInterfaceForIp(ipv4) {
   throw new Error(`Could not find network interface owning ${ipv4}: ${out}`);
 }
 
+function swapInterfaceIp(iface, oldCidr, newCidr) {
+  runIp(["addr", "del", oldCidr, "dev", iface]);
+  runIp(["addr", "add", newCidr, "dev", iface]);
+  const after = runIp(["-o", "-4", "addr", "show", "dev", iface]).trim();
+  log(`swapInterfaceIp(${iface}: ${oldCidr} -> ${newCidr}): ${after}`);
+  assert.ok(after.includes(`inet ${newCidr}`), `Expected ${iface} to own ${newCidr}, got: ${after}`);
+}
+
 function listChromiumRendererPids() {
   const out = new Map();
   let entries;
@@ -1796,8 +1804,7 @@ async function runTests() {
     try {
       // 10A: Live IP-address swap without going offline (reproduces Chromebook Test 1)
       log("TEST 10A: Live IP swap 198.51.100.20 -> 198.51.100.25 on " + pubIf);
-      runIp(["addr", "add", "198.51.100.25/24", "dev", pubIf]);
-      runIp(["addr", "del", "198.51.100.20/24", "dev", pubIf]);
+      swapInterfaceIp(pubIf, "198.51.100.20/24", "198.51.100.25/24");
 
       await waitFor(
         "auto-recovery (ping + fetch) after live IP swap to 198.51.100.25",
@@ -1851,8 +1858,7 @@ async function runTests() {
 
       // Restore original IP 198.51.100.20 before 10C
       log("TEST 10: Restoring IP 198.51.100.25 -> 198.51.100.20 on " + pubIf);
-      runIp(["addr", "add", "198.51.100.20/24", "dev", pubIf]);
-      runIp(["addr", "del", "198.51.100.25/24", "dev", pubIf]);
+      swapInterfaceIp(pubIf, "198.51.100.25/24", "198.51.100.20/24");
       await waitFor(
         "recovery after restoring 198.51.100.20",
         async () => {
