@@ -13,6 +13,16 @@ export interface LocalTransportCallbacks {
   onDisconnected: (reason: string, intentional: boolean) => void;
   onLaunchStateChange: (state: LocalIwaLaunchState) => void;
   onLaunchNotInstalled: () => void;
+  onWakeDetected?: () => void;
+}
+
+export interface LocalPortTransportOptions {
+  disconnectGraceMs?: number;
+  launchVerifyTimeoutMs?: number;
+  watchdogIntervalMs?: number;
+  staleThresholdMs?: number;
+  pingTimeoutMs?: number;
+  wakeGapMs?: number;
 }
 
 interface PendingRpc {
@@ -21,30 +31,57 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>;
 }
 
-const DISCONNECT_GRACE_MS = 2500;
-const LAUNCH_VERIFY_TIMEOUT_MS = 4000;
+const DEFAULT_DISCONNECT_GRACE_MS = 2500;
+const DEFAULT_LAUNCH_VERIFY_TIMEOUT_MS = 4000;
+const DEFAULT_WATCHDOG_INTERVAL_MS = 15_000;
+const DEFAULT_STALE_THRESHOLD_MS = 25_000;
+const DEFAULT_PING_TIMEOUT_MS = 3000;
+const DEFAULT_WAKE_GAP_MS = 15_000;
 
 export class LocalPortTransport {
   private port: chrome.runtime.Port | null = null;
   private status: EngineStatus | null = null;
   private windowId: number | null = null;
+  private lastKnownWindowId: number | null = null;
+  private lastWindowMinimized = false;
+  private lastInboundAt = 0;
   private launchState: LocalIwaLaunchState = "idle";
   private pendingLaunchWinId: number | null = null;
   private launchVerifyTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalShutdown = false;
   private graceTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private livenessProbe: Promise<boolean> | null = null;
   private pendingRpcs = new Map<string, PendingRpc>();
+
+  private readonly disconnectGraceMs: number;
+  private readonly launchVerifyTimeoutMs: number;
+  private readonly watchdogIntervalMs: number;
+  private readonly staleThresholdMs: number;
+  private readonly pingTimeoutMs: number;
+  private readonly wakeGapMs: number;
 
   constructor(
     private readonly expectedIwaOrigin: string,
-    private readonly callbacks: LocalTransportCallbacks
+    private readonly callbacks: LocalTransportCallbacks,
+    options?: LocalPortTransportOptions
   ) {
+    this.disconnectGraceMs = options?.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS;
+    this.launchVerifyTimeoutMs = options?.launchVerifyTimeoutMs ?? DEFAULT_LAUNCH_VERIFY_TIMEOUT_MS;
+    this.watchdogIntervalMs = options?.watchdogIntervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
+    this.staleThresholdMs = options?.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
+    this.pingTimeoutMs = options?.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS;
+    this.wakeGapMs = options?.wakeGapMs ?? DEFAULT_WAKE_GAP_MS;
+
     chrome.runtime.onConnectExternal.addListener((port) => {
       this.handleExternalConnect(port);
     });
     chrome.windows.onRemoved.addListener((closedId) => {
       if (closedId === this.windowId) {
         this.windowId = null;
+      }
+      if (closedId === this.lastKnownWindowId) {
+        this.lastKnownWindowId = null;
       }
       if (closedId === this.pendingLaunchWinId) {
         this.clearLaunchVerifyTimer();
@@ -78,8 +115,15 @@ export class LocalPortTransport {
     }
   }
 
+  wasLastWindowMinimized(): boolean {
+    return this.lastWindowMinimized;
+  }
+
   setTrackedWindowId(id: number | null): void {
     this.windowId = id;
+    if (id !== null) {
+      this.lastKnownWindowId = id;
+    }
   }
 
   private setLaunchState(state: LocalIwaLaunchState): void {
@@ -94,6 +138,115 @@ export class LocalPortTransport {
       clearTimeout(this.launchVerifyTimer);
       this.launchVerifyTimer = null;
     }
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private syncWindowMinimizedState(windowId: number): void {
+    if (typeof chrome.windows?.get !== "function") {
+      return;
+    }
+    try {
+      void Promise.resolve(chrome.windows.get(windowId))
+        .then((win) => {
+          if (win && typeof win.state === "string" && (this.windowId === windowId || this.lastKnownWindowId === windowId)) {
+            this.lastWindowMinimized = win.state === "minimized";
+          }
+        })
+        .catch(() => {
+          // Ignore unavailable/closed window
+        });
+    } catch {
+      // Ignore sync errors in mock/restricted environments
+    }
+  }
+
+  private startWatchdog(): void {
+    this.stopWatchdog();
+    this.watchdogTimer = setInterval(() => {
+      if (!this.port) {
+        this.stopWatchdog();
+        return;
+      }
+      if (this.windowId !== null) {
+        this.syncWindowMinimizedState(this.windowId);
+      }
+      if (Date.now() - this.lastInboundAt > this.staleThresholdMs) {
+        void this.verifyLiveness("Heartbeat timeout");
+      }
+    }, this.watchdogIntervalMs);
+  }
+
+  async checkLivenessIfStale(staleMs = 12_000): Promise<boolean> {
+    if (!this.port) {
+      return false;
+    }
+    if (Date.now() - this.lastInboundAt < staleMs) {
+      return true;
+    }
+    return this.verifyLiveness("Stale connection on check");
+  }
+
+  async verifyLiveness(reason: string): Promise<boolean> {
+    if (!this.port) {
+      return false;
+    }
+    if (this.livenessProbe) {
+      return this.livenessProbe;
+    }
+
+    const probePort = this.port;
+    const staleGapMs = Date.now() - this.lastInboundAt;
+    this.livenessProbe = (async () => {
+      try {
+        await this.sendRpc({ method: "control.ping" }, this.pingTimeoutMs);
+        if (this.port !== probePort) {
+          return false;
+        }
+        this.lastInboundAt = Date.now();
+        if (staleGapMs >= this.wakeGapMs) {
+          this.callbacks.onWakeDetected?.();
+        }
+        return true;
+      } catch {
+        if (this.port === probePort) {
+          this.forceDisconnectDeadPort(`Local IWA unresponsive (${reason})`);
+        }
+        return false;
+      } finally {
+        this.livenessProbe = null;
+      }
+    })();
+
+    return this.livenessProbe;
+  }
+
+  private forceDisconnectDeadPort(reason: string): void {
+    this.stopWatchdog();
+    if (this.graceTimer !== null) {
+      clearTimeout(this.graceTimer);
+      this.graceTimer = null;
+    }
+    if (this.windowId !== null) {
+      this.lastKnownWindowId = this.windowId;
+    }
+    const oldPort = this.port;
+    this.port = null;
+    this.status = null;
+    this.windowId = null;
+    this.intentionalShutdown = false;
+    try {
+      oldPort?.disconnect();
+    } catch {
+      // Ignore already-dead port
+    }
+    this.rejectAllPending(reason);
+    this.callbacks.onDisconnected(reason, false);
   }
 
   private handleExternalConnect(port: chrome.runtime.Port): void {
@@ -125,10 +278,14 @@ export class LocalPortTransport {
     }
 
     this.port = port;
+    this.lastInboundAt = Date.now();
     this.intentionalShutdown = false;
     if (typeof port.sender?.tab?.windowId === "number") {
       this.windowId = port.sender.tab.windowId;
+      this.lastKnownWindowId = port.sender.tab.windowId;
+      this.syncWindowMinimizedState(port.sender.tab.windowId);
     }
+    this.startWatchdog();
 
     port.onMessage.addListener((raw: unknown) => {
       this.handleMessage(port, raw as AdminPortInbound);
@@ -136,12 +293,17 @@ export class LocalPortTransport {
 
     port.onDisconnect.addListener(() => {
       if (this.port !== port) return;
+      this.stopWatchdog();
+      if (this.windowId !== null) {
+        this.lastKnownWindowId = this.windowId;
+      }
       this.port = null;
       this.rejectAllPending("Local engine port disconnected");
 
       if (this.intentionalShutdown) {
         this.status = null;
         this.windowId = null;
+        this.lastKnownWindowId = null;
         this.callbacks.onDisconnected("IWA window closed", true);
         return;
       }
@@ -153,12 +315,13 @@ export class LocalPortTransport {
           this.status = null;
           this.callbacks.onDisconnected("Local IWA connection lost", false);
         }
-      }, DISCONNECT_GRACE_MS);
+      }, this.disconnectGraceMs);
     });
   }
 
   private handleMessage(port: chrome.runtime.Port, msg: AdminPortInbound): void {
     if (!msg || typeof msg !== "object") return;
+    this.lastInboundAt = Date.now();
     switch (msg.type) {
       case "ANNOUNCE": {
         this.status = msg.status;
@@ -198,7 +361,7 @@ export class LocalPortTransport {
     }
   }
 
-  async sendRpc(body: AdminRpcBody): Promise<unknown> {
+  async sendRpc(body: AdminRpcBody, timeoutMs = 10_000): Promise<unknown> {
     if (!this.port) {
       throw new Error("Local IWA engine is not connected");
     }
@@ -210,7 +373,10 @@ export class LocalPortTransport {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(reqId);
         reject(new Error(`RPC timeout: ${body.method}`));
-      }, 10_000);
+        if (body.method !== "control.ping") {
+          void this.verifyLiveness(`RPC timeout: ${body.method}`);
+        }
+      }, timeoutMs);
 
       this.pendingRpcs.set(reqId, { resolve, reject, timer });
       try {
@@ -221,6 +387,19 @@ export class LocalPortTransport {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  async relaunchCrashedIwa(): Promise<{ ok: boolean; windowId?: number; error?: string }> {
+    const staleWinId = this.lastKnownWindowId;
+    this.lastKnownWindowId = null;
+    if (staleWinId !== null && typeof chrome.windows?.remove === "function") {
+      try {
+        await chrome.windows.remove(staleWinId);
+      } catch {
+        // Ignore if already closed
+      }
+    }
+    return this.launchOrFocusIwa();
   }
 
   async launchOrFocusIwa(): Promise<{ ok: boolean; windowId?: number; error?: string }> {
@@ -251,6 +430,9 @@ export class LocalPortTransport {
       });
       const winId = win?.id ?? null;
       this.windowId = winId;
+      if (winId !== null) {
+        this.lastKnownWindowId = winId;
+      }
       this.pendingLaunchWinId = winId;
       this.launchState = "launching";
       this.callbacks.onLaunchStateChange("launching");
@@ -258,7 +440,7 @@ export class LocalPortTransport {
       if (winId !== null) {
         this.launchVerifyTimer = setTimeout(() => {
           void this.handleLaunchTimeout(winId);
-        }, LAUNCH_VERIFY_TIMEOUT_MS);
+        }, this.launchVerifyTimeoutMs);
       }
       return { ok: true, windowId: win?.id };
     } catch (err) {
@@ -294,6 +476,7 @@ export class LocalPortTransport {
     if (this.windowId === null) return false;
     try {
       await chrome.windows.update(this.windowId, { state: "minimized" });
+      this.lastWindowMinimized = true;
       return true;
     } catch {
       return false;

@@ -1,0 +1,378 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AdminPortInbound, AdminPortOutbound } from "@tsproxy/shared";
+import { AutoRestartPolicy } from "../src/background/auto-restart.js";
+import { LocalPortTransport } from "../src/background/local-port-transport.js";
+
+const TEST_IWA_ORIGIN = "isolated-app://testbundleid";
+
+interface MockPort {
+  port: chrome.runtime.Port;
+  posted: AdminPortOutbound[];
+  disconnectCalls: number;
+  emitMessage: (msg: AdminPortInbound) => void;
+  emitDisconnect: () => void;
+}
+
+function createMockChrome() {
+  const onConnectListeners: Array<(port: chrome.runtime.Port) => void> = [];
+  const onRemovedListeners: Array<(windowId: number) => void> = [];
+  const windowsRemoved: number[] = [];
+  const windowsCreated: chrome.windows.CreateData[] = [];
+  const windowStates = new Map<number, string>();
+  let nextWinId = 100;
+
+  const chromeMock = {
+    runtime: {
+      onConnectExternal: {
+        addListener(fn: (port: chrome.runtime.Port) => void) {
+          onConnectListeners.push(fn);
+        },
+      },
+    },
+    windows: {
+      onRemoved: {
+        addListener(fn: (windowId: number) => void) {
+          onRemovedListeners.push(fn);
+        },
+      },
+      create: vi.fn(async (data: chrome.windows.CreateData) => {
+        windowsCreated.push(data);
+        return { id: nextWinId++ } as chrome.windows.Window;
+      }),
+      remove: vi.fn(async (windowId: number) => {
+        windowsRemoved.push(windowId);
+        for (const fn of onRemovedListeners) fn(windowId);
+      }),
+      get: vi.fn(async (windowId: number) => {
+        return { id: windowId, state: windowStates.get(windowId) ?? "normal" } as chrome.windows.Window;
+      }),
+      update: vi.fn(async (windowId: number, info: chrome.windows.UpdateInfo) => {
+        if (info.state) {
+          windowStates.set(windowId, info.state);
+        }
+        return { id: windowId, state: windowStates.get(windowId) ?? "normal" } as chrome.windows.Window;
+      }),
+    },
+  };
+
+  function connectMockPort(windowId = 42): MockPort {
+    const msgListeners: Array<(msg: unknown) => void> = [];
+    const discListeners: Array<() => void> = [];
+    const mock: MockPort = {
+      posted: [],
+      disconnectCalls: 0,
+      port: {
+        name: "tsproxy-admin",
+        sender: { origin: TEST_IWA_ORIGIN, tab: { windowId } },
+        onMessage: {
+          addListener(fn: (msg: unknown) => void) {
+            msgListeners.push(fn);
+          },
+        },
+        onDisconnect: {
+          addListener(fn: () => void) {
+            discListeners.push(fn);
+          },
+        },
+        postMessage(msg: AdminPortOutbound) {
+          mock.posted.push(msg);
+        },
+        disconnect() {
+          mock.disconnectCalls += 1;
+          for (const fn of [...discListeners]) fn();
+        },
+      } as unknown as chrome.runtime.Port,
+      emitMessage(msg: AdminPortInbound) {
+        for (const fn of [...msgListeners]) fn(msg);
+      },
+      emitDisconnect() {
+        for (const fn of [...discListeners]) fn();
+      },
+    };
+
+    for (const fn of onConnectListeners) fn(mock.port);
+    return mock;
+  }
+
+  return {
+    chromeMock,
+    connectMockPort,
+    windowsRemoved,
+    windowsCreated,
+  };
+}
+
+describe("AutoRestartPolicy", () => {
+  it("enforces maxAttempts within windowMs, escalates backoff, prunes old attempts, and resets", () => {
+    const policy = new AutoRestartPolicy({
+      maxAttempts: 3,
+      windowMs: 300_000,
+      backoffMs: [1500, 4000, 10_000],
+    });
+
+    const t0 = 1_000_000;
+    expect(policy.canAttempt(t0)).toEqual({ allowed: true, delayMs: 1500, attemptNumber: 1 });
+    policy.recordAttempt(t0);
+
+    expect(policy.canAttempt(t0 + 10_000)).toEqual({ allowed: true, delayMs: 4000, attemptNumber: 2 });
+    policy.recordAttempt(t0 + 10_000);
+
+    expect(policy.canAttempt(t0 + 20_000)).toEqual({ allowed: true, delayMs: 10_000, attemptNumber: 3 });
+    policy.recordAttempt(t0 + 20_000);
+
+    expect(policy.canAttempt(t0 + 30_000)).toEqual({ allowed: false, delayMs: 0, attemptNumber: 3 });
+    expect(policy.getRecentAttemptCount(t0 + 30_000)).toBe(3);
+
+    // After first attempt expires past 5 minutes, one slot opens up
+    expect(policy.canAttempt(t0 + 300_001)).toEqual({
+      allowed: true,
+      delayMs: 10_000,
+      attemptNumber: 3,
+    });
+
+    policy.reset();
+    expect(policy.getRecentAttemptCount(t0 + 300_001)).toBe(0);
+    expect(policy.canAttempt(t0 + 300_001)).toEqual({
+      allowed: true,
+      delayMs: 1500,
+      attemptNumber: 1,
+    });
+  });
+});
+
+describe("LocalPortTransport liveness and crash recovery", () => {
+  const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    if (originalChrome === undefined) {
+      delete (globalThis as { chrome?: unknown }).chrome;
+    } else {
+      (globalThis as { chrome?: unknown }).chrome = originalChrome;
+    }
+  });
+
+  it("keeps healthy port connected while periodic HEARTBEAT messages arrive", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(
+      TEST_IWA_ORIGIN,
+      {
+        onAnnounce: vi.fn(),
+        onStatusUpdate: vi.fn(),
+        onDisconnected,
+        onLaunchStateChange: vi.fn(),
+        onLaunchNotInstalled: vi.fn(),
+      },
+      {
+        watchdogIntervalMs: 15_000,
+        staleThresholdMs: 25_000,
+        pingTimeoutMs: 3000,
+      }
+    );
+
+    const mockPort = env.connectMockPort(42);
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(15_000);
+      mockPort.emitMessage({ type: "HEARTBEAT", ts: Date.now() });
+    }
+
+    expect(transport.isConnected()).toBe(true);
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(mockPort.disconnectCalls).toBe(0);
+  });
+
+  it("detects a silent zombie port via watchdog ping timeout and emits unintentional disconnect", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(
+      TEST_IWA_ORIGIN,
+      {
+        onAnnounce: vi.fn(),
+        onStatusUpdate: vi.fn(),
+        onDisconnected,
+        onLaunchStateChange: vi.fn(),
+        onLaunchNotInstalled: vi.fn(),
+      },
+      {
+        watchdogIntervalMs: 15_000,
+        staleThresholdMs: 25_000,
+        pingTimeoutMs: 3000,
+      }
+    );
+
+    const mockPort = env.connectMockPort(77);
+    // At 30s, lastInboundAt is 30s old (>25s), so watchdog sends control.ping
+    await vi.advanceTimersByTimeAsync(30_000);
+    const pingMsg = mockPort.posted.find(
+      (m) => m.type === "RPC_REQUEST" && m.req.method === "control.ping"
+    );
+    expect(pingMsg).toBeDefined();
+    expect(transport.isConnected()).toBe(true);
+
+    // No response within pingTimeoutMs -> force disconnect with intentional=false
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(transport.isConnected()).toBe(false);
+    expect(mockPort.disconnectCalls).toBe(1);
+    expect(onDisconnected).toHaveBeenCalledTimes(1);
+    expect(onDisconnected).toHaveBeenCalledWith(
+      expect.stringContaining("Local IWA unresponsive"),
+      false
+    );
+  });
+
+  it("fires onWakeDetected when control.ping succeeds after a stale sleep gap", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onWakeDetected = vi.fn();
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(
+      TEST_IWA_ORIGIN,
+      {
+        onAnnounce: vi.fn(),
+        onStatusUpdate: vi.fn(),
+        onDisconnected,
+        onWakeDetected,
+        onLaunchStateChange: vi.fn(),
+        onLaunchNotInstalled: vi.fn(),
+      },
+      {
+        watchdogIntervalMs: 15_000,
+        staleThresholdMs: 25_000,
+        pingTimeoutMs: 3000,
+        wakeGapMs: 15_000,
+      }
+    );
+
+    const mockPort = env.connectMockPort(55);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    const pingMsg = mockPort.posted.find(
+      (m): m is Extract<AdminPortOutbound, { type: "RPC_REQUEST" }> =>
+        m.type === "RPC_REQUEST" && m.req.method === "control.ping"
+    );
+    expect(pingMsg).toBeDefined();
+
+    mockPort.emitMessage({
+      type: "RPC_RESPONSE",
+      reqId: pingMsg!.req.reqId,
+      ok: true,
+      result: { ts: Date.now() },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(transport.isConnected()).toBe(true);
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(onWakeDetected).toHaveBeenCalledTimes(1);
+  });
+
+  it("triggers immediate liveness probe on RPC timeout and tears down unresponsive port", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(
+      TEST_IWA_ORIGIN,
+      {
+        onAnnounce: vi.fn(),
+        onStatusUpdate: vi.fn(),
+        onDisconnected,
+        onLaunchStateChange: vi.fn(),
+        onLaunchNotInstalled: vi.fn(),
+      },
+      {
+        watchdogIntervalMs: 60_000,
+        staleThresholdMs: 120_000,
+        pingTimeoutMs: 3000,
+      }
+    );
+
+    const mockPort = env.connectMockPort(66);
+    const rpcPromise = transport.sendRpc({ method: "engine.ping", params: { peerId: "peer-1" } });
+    const rejectionExpectation = expect(rpcPromise).rejects.toThrow("RPC timeout: engine.ping");
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await rejectionExpectation;
+
+    // Immediate control.ping probe should have been dispatched
+    expect(
+      mockPort.posted.some((m) => m.type === "RPC_REQUEST" && m.req.method === "control.ping")
+    ).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(transport.isConnected()).toBe(false);
+    expect(onDisconnected).toHaveBeenCalledWith(
+      expect.stringContaining("RPC timeout: engine.ping"),
+      false
+    );
+  });
+
+  it("distinguishes intentional SHUTTING_DOWN disconnect from unexpected disconnect", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(
+      TEST_IWA_ORIGIN,
+      {
+        onAnnounce: vi.fn(),
+        onStatusUpdate: vi.fn(),
+        onDisconnected,
+        onLaunchStateChange: vi.fn(),
+        onLaunchNotInstalled: vi.fn(),
+      },
+      { disconnectGraceMs: 2500 }
+    );
+
+    const port1 = env.connectMockPort(11);
+    port1.emitMessage({ type: "SHUTTING_DOWN" });
+    port1.emitDisconnect();
+    expect(onDisconnected).toHaveBeenCalledWith("IWA window closed", true);
+
+    onDisconnected.mockClear();
+    const port2 = env.connectMockPort(22);
+    port2.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(onDisconnected).toHaveBeenCalledWith("Local IWA connection lost", false);
+  });
+
+  it("relaunchCrashedIwa closes the lingering dead window before creating a new window", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const transport = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+
+    const mockPort = env.connectMockPort(99);
+    // Simulate silent death -> forceDisconnectDeadPort preserves lastKnownWindowId=99
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(mockPort.disconnectCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000); // watchdog at 15s (not stale), 30s (stale -> ping), +3s timeout
+    expect(transport.isConnected()).toBe(false);
+
+    const relaunchPromise = transport.relaunchCrashedIwa();
+    await Promise.resolve();
+    await Promise.resolve();
+    const res = await relaunchPromise;
+
+    expect(res.ok).toBe(true);
+    expect(env.windowsRemoved).toEqual([99]);
+    expect(env.windowsCreated).toHaveLength(1);
+    expect(env.windowsCreated[0]?.url).toBe(`${TEST_IWA_ORIGIN}/`);
+  });
+});

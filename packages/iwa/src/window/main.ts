@@ -534,6 +534,51 @@ engineWorker.postMessage({
 
 connectAdminPort();
 
+let lastHiddenAt: number | null = null;
+let lastVisibleCheck = Date.now();
+
+const triggerWindowReconnect = () => {
+  if (!mainExtConnected) {
+    backoffMs = 300;
+    connectAdminPort();
+  }
+};
+
+window.addEventListener("online", () => {
+  triggerWindowReconnect();
+  engineWorker.postMessage({ type: "network-event", reason: "online" });
+});
+
+window.addEventListener("offline", () => {
+  engineWorker.postMessage({ type: "network-event", reason: "offline" });
+});
+
+window.addEventListener("resume", () => {
+  triggerWindowReconnect();
+  engineWorker.postMessage({ type: "network-event", reason: "resume" });
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    lastHiddenAt = Date.now();
+    return;
+  }
+  const now = Date.now();
+  const hiddenMs = lastHiddenAt !== null ? now - lastHiddenAt : 0;
+  const gapMs = now - lastVisibleCheck;
+  lastHiddenAt = null;
+  lastVisibleCheck = now;
+  triggerWindowReconnect();
+  if (hiddenMs > 30_000 || gapMs > 15_000) {
+    engineWorker.postMessage({ type: "network-event", reason: "visible" });
+  }
+});
+
+navigator.connection?.addEventListener("change", () => {
+  triggerWindowReconnect();
+  engineWorker.postMessage({ type: "network-event", reason: "connection-change" });
+});
+
 // Keep MV3 Service Worker active across 30s idle limit
 setInterval(() => {
   sendToAdminPort({ type: "HEARTBEAT", ts: Date.now() });

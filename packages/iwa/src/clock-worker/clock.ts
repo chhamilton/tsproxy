@@ -8,12 +8,14 @@ self.onmessage = (ev: MessageEvent<ClockInitMessage>) => {
   const i32 = new Int32Array(sab, 0, 4);
   const f64 = new Float64Array(sab, 16, 2);
 
-  f64[0] = Date.now();
+  let prevWall = Date.now();
+  f64[0] = prevWall;
   while (Atomics.load(i32, 0) === 0) {
     const startPerf = performance.now();
     Atomics.wait(i32, 0, 0, intervalMs);
     if (Atomics.load(i32, 0) !== 0) break;
 
+    const nowWall = Date.now();
     const elapsed = performance.now() - startPerf;
     const drift = Math.max(0, Math.round(elapsed - intervalMs));
     Atomics.add(i32, 1, 1);
@@ -21,6 +23,11 @@ self.onmessage = (ev: MessageEvent<ClockInitMessage>) => {
     if (drift > prevMax) {
       Atomics.store(i32, 2, drift);
     }
-    f64[0] = Date.now();
+    if (nowWall - prevWall > 15_000) {
+      Atomics.add(i32, 3, 1);
+      f64[1] = nowWall;
+    }
+    prevWall = nowWall;
+    f64[0] = nowWall;
   }
 };

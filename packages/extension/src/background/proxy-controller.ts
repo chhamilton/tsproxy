@@ -16,6 +16,7 @@ import {
   PopupCommand,
   ThemePreference,
 } from "../shared-types.js";
+import { AutoRestartPolicy } from "./auto-restart.js";
 import { LocalPortTransport } from "./local-port-transport.js";
 import { createInitialPreflight, probeEnvironmentPreflight } from "./preflight.js";
 import { RemoteWsTransport } from "./remote-ws-transport.js";
@@ -54,6 +55,7 @@ interface PersistedExtensionConfig {
   activeEngineId: string | null;
   localEngineId: string | null;
   localEngineLabel: string;
+  localEngineDesiredRunning: boolean;
   profileLabel: string;
   remoteEngines: Record<string, ImportedEngineRecord>;
 }
@@ -65,6 +67,7 @@ const DEFAULT_CONFIG: PersistedExtensionConfig = {
   activeEngineId: null,
   localEngineId: null,
   localEngineLabel: "Local Engine",
+  localEngineDesiredRunning: false,
   profileLabel: "Secondary Profile",
   remoteEngines: {},
 };
@@ -83,6 +86,11 @@ export class ProxyController {
   private lastIndicatorKey: string | null = null;
   private popupPorts = new Set<chrome.runtime.Port>();
 
+  private readonly autoRestartPolicy = new AutoRestartPolicy();
+  private autoRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private healthyStabilityTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingMinimizeOnAutoRestart = false;
+
   private readonly localTransport: LocalPortTransport;
   private readonly remoteTransports = new Map<string, RemoteWsTransport>();
   private readonly readyPromise: Promise<void>;
@@ -95,8 +103,11 @@ export class ProxyController {
       onStatusUpdate: (status) => {
         void this.handleLocalStatusUpdate(status);
       },
-      onDisconnected: (reason) => {
-        void this.handleEngineLoss(this.config.localEngineId ?? "__local__", reason);
+      onDisconnected: (reason, intentional) => {
+        void this.handleLocalDisconnected(reason, intentional);
+      },
+      onWakeDetected: () => {
+        void this.handleLocalWakeDetected();
       },
       onLaunchStateChange: () => {
         this.broadcastState();
@@ -162,6 +173,24 @@ export class ProxyController {
       await this.applyEffectiveProxy(true);
     }
 
+    if (
+      this.config.localEngineDesiredRunning &&
+      this.hasLocalEngineEntry() &&
+      !this.localTransport.isConnected()
+    ) {
+      setTimeout(() => {
+        void this.readyPromise.then(() => {
+          if (
+            this.config.localEngineDesiredRunning &&
+            this.hasLocalEngineEntry() &&
+            !this.localTransport.isConnected()
+          ) {
+            this.scheduleLocalAutoRestart("Engine offline after browser/worker restart");
+          }
+        });
+      }, 4000);
+    }
+
     const onEnvChange = () => {
       void this.refreshPreflight()
         .then(() => {
@@ -199,6 +228,7 @@ export class ProxyController {
     void this.readyPromise.then(async () => {
       await this.refreshPreflight();
       await this.syncBlockedIndicator();
+      await this.localTransport.checkLivenessIfStale();
       try {
         port.postMessage({ type: "STATE_SNAPSHOT", state: this.getSnapshot() });
       } catch {
@@ -215,6 +245,7 @@ export class ProxyController {
       case "popup.getState": {
         await this.refreshPreflight();
         await this.syncBlockedIndicator();
+        await this.localTransport.checkLivenessIfStale();
         return this.getSnapshot();
       }
       case "ui.setTheme": {
@@ -247,6 +278,9 @@ export class ProxyController {
         return this.getSnapshot();
       }
       case "engine.launchLocal": {
+        this.cancelAutoRestart();
+        this.autoRestartPolicy.reset();
+        this.pendingMinimizeOnAutoRestart = false;
         const res = await this.localTransport.launchOrFocusIwa();
         if (!res.ok) {
           this.lastError = res.error ?? "Failed to launch IWA";
@@ -338,6 +372,9 @@ export class ProxyController {
       }
       case "failClosed.recover": {
         if (cmd.action === "relaunch") {
+          this.cancelAutoRestart();
+          this.autoRestartPolicy.reset();
+          this.pendingMinimizeOnAutoRestart = false;
           const res = await this.localTransport.launchOrFocusIwa();
           if (!res.ok) {
             this.lastError = res.error ?? "Failed to relaunch IWA";
@@ -413,24 +450,106 @@ export class ProxyController {
     transport.start();
   }
 
+  private cancelAutoRestart(): void {
+    if (this.autoRestartTimer !== null) {
+      clearTimeout(this.autoRestartTimer);
+      this.autoRestartTimer = null;
+    }
+  }
+
+  private clearStabilityTimer(): void {
+    if (this.healthyStabilityTimer !== null) {
+      clearTimeout(this.healthyStabilityTimer);
+      this.healthyStabilityTimer = null;
+    }
+  }
+
+  private async handleLocalWakeDetected(): Promise<void> {
+    await this.readyPromise;
+    if (!this.localTransport.isConnected()) return;
+    void this.localTransport
+      .sendRpc({
+        method: "engine.refreshNetwork",
+        params: { reason: "extension-wake", forceReset: true },
+      })
+      .catch(() => {
+        // Ignore transient wake RPC errors
+      });
+  }
+
+  private async handleLocalDisconnected(reason: string, intentional: boolean): Promise<void> {
+    await this.readyPromise;
+    this.clearStabilityTimer();
+    const localId = this.config.localEngineId ?? "__local__";
+    if (intentional) {
+      this.cancelAutoRestart();
+      this.pendingMinimizeOnAutoRestart = false;
+      this.config.localEngineDesiredRunning = false;
+      await this.saveConfig();
+      await this.handleEngineLoss(localId, reason);
+      return;
+    }
+    await this.handleEngineLoss(localId, reason);
+    this.scheduleLocalAutoRestart(reason);
+  }
+
+  private scheduleLocalAutoRestart(reason: string): void {
+    if (
+      !this.config.localEngineDesiredRunning ||
+      !this.hasLocalEngineEntry() ||
+      this.localTransport.isConnected() ||
+      this.autoRestartTimer !== null
+    ) {
+      return;
+    }
+    const decision = this.autoRestartPolicy.canAttempt();
+    if (!decision.allowed) {
+      this.lastError =
+        "Local IWA stopped unexpectedly multiple times; click Launch IWA to retry.";
+      this.broadcastState();
+      return;
+    }
+    this.autoRestartTimer = setTimeout(() => {
+      this.autoRestartTimer = null;
+      if (!this.config.localEngineDesiredRunning || this.localTransport.isConnected()) {
+        return;
+      }
+      this.autoRestartPolicy.recordAttempt();
+      this.pendingMinimizeOnAutoRestart = this.localTransport.wasLastWindowMinimized();
+      void this.localTransport.relaunchCrashedIwa().then((res) => {
+        if (!res.ok) {
+          this.lastError = res.error ?? `Auto-restart failed (${reason})`;
+        }
+        this.broadcastState();
+      });
+    }, decision.delayMs);
+  }
+
   private async handleLocalLaunchNotInstalled(): Promise<void> {
     await this.readyPromise;
+    this.cancelAutoRestart();
+    this.clearStabilityTimer();
+    this.pendingMinimizeOnAutoRestart = false;
     this.pendingTailnetAutoSwitch = false;
+    this.config.localEngineDesiredRunning = false;
     if (this.config.localEngineId !== null) {
       const oldId = this.config.localEngineId;
       this.config.localEngineId = null;
       if (this.config.activeEngineId === oldId) {
         this.config.activeEngineId = Object.keys(this.config.remoteEngines)[0] ?? null;
       }
-      await this.saveConfig();
     }
+    await this.saveConfig();
     this.broadcastState();
   }
 
   private async handleLocalAnnounce(status: EngineStatus): Promise<void> {
     await this.readyPromise;
+    this.cancelAutoRestart();
+    this.clearStabilityTimer();
     this.config.localEngineId = status.instanceId;
     this.config.localEngineLabel = status.label;
+    this.config.localEngineDesiredRunning = true;
     if (!this.config.activeEngineId) {
       this.config.activeEngineId = status.instanceId;
     }
@@ -438,6 +557,16 @@ export class ProxyController {
       this.pendingTailnetAutoSwitch = false;
       this.config.proxyMode = "tailnet";
     }
+    if (this.pendingMinimizeOnAutoRestart) {
+      this.pendingMinimizeOnAutoRestart = false;
+      void this.localTransport.minimizeIwa();
+    }
+    this.healthyStabilityTimer = setTimeout(() => {
+      this.healthyStabilityTimer = null;
+      if (this.localTransport.isConnected()) {
+        this.autoRestartPolicy.reset();
+      }
+    }, this.autoRestartPolicy.stableResetMs);
     await this.saveConfig();
 
     if (this.failClosedAlert?.active && this.hasReadyRouteForCurrentMode()) {

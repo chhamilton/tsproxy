@@ -114,7 +114,7 @@ interface WasmTailscaleEngineHandle {
   login(authKey?: string): Promise<void>;
   logout(): Promise<void>;
   setPrefs(prefsJson: string): Promise<void>;
-  refreshNetwork?(): void;
+  refreshNetwork?(reason?: string, forceReset?: boolean): Promise<string> | void;
   ping(peerId: string): Promise<string>;
   dial(host: string, port: number): Promise<number>;
   connRead(connId: number, maxBytes?: number): Promise<Uint8Array | null>;
@@ -158,6 +158,19 @@ interface WasmCreateEngineConfig {
   prefsJson: string;
   callbacks: WasmEngineCallbacks;
   udpBridge?: WasmUdpBridge;
+}
+
+interface NetworkInformationLike extends EventTarget {
+  readonly type?: string;
+  readonly effectiveType?: string;
+}
+
+interface Navigator {
+  readonly connection?: NetworkInformationLike;
+}
+
+interface WorkerNavigator {
+  readonly connection?: NetworkInformationLike;
 }
 
 declare var __tsproxyWasmReady: boolean | undefined;

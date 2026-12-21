@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"tailscale.com/control/controlclient"
+	"tailscale.com/health"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnauth"
@@ -182,6 +183,13 @@ type wasmPingResponse struct {
 	Error     string `json:"error,omitempty"`
 }
 
+type wasmRefreshResult struct {
+	Changed  bool `json:"changed"`
+	HasIP    bool `json:"hasIP"`
+	ResetRan bool `json:"resetRan"`
+	Healthy  bool `json:"healthy"`
+}
+
 type wasmEngine struct {
 	lb          *ipnlocal.LocalBackend
 	dialer      *tsdial.Dialer
@@ -190,10 +198,14 @@ type wasmEngine struct {
 	magicSock   interface{ ReSTUN(why string) }
 	callbacks   js.Value
 
-	notifyMu        sync.Mutex
-	lastBrowseToURL string
-	lastNotifyErr   string
-	needsAuthNote   bool
+	refreshMu   sync.Mutex
+	lastResetAt time.Time
+
+	notifyMu          sync.Mutex
+	lastBrowseToURL   string
+	lastNotifyErr     string
+	needsAuthNote     bool
+	reconnectingUntil time.Time
 
 	statusTrigger chan struct{}
 	stopCh        chan struct{}
@@ -251,7 +263,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	if jsUdp := jsCfg.Get("udpBridge"); jsUdp.Type() == js.TypeObject && !jsUdp.IsNull() {
 		udpListener = newJSPacketListener(jsUdp)
 		udpListener.registerInterfaces()
-		udpListener.refreshLocalInterfaces(initPrefs.ControlURL)
+		_, _ = udpListener.refreshLocalInterfaces(initPrefs.ControlURL)
 		packetLn = udpListener
 		logf("Direct Sockets UDPSocket bridge enabled")
 	} else {
@@ -359,6 +371,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 				engine.lastBrowseToURL = ""
 				engine.lastNotifyErr = ""
 				engine.needsAuthNote = false
+				engine.reconnectingUntil = time.Time{}
 			} else if *n.State == ipn.NeedsMachineAuth {
 				engine.needsAuthNote = true
 			} else {
@@ -487,8 +500,17 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 			})
 		}),
 		"refreshNetwork": js.FuncOf(func(this js.Value, args []js.Value) any {
-			go engine.refreshNetwork("online")
-			return nil
+			reason := "online"
+			if len(args) >= 1 && args[0].Type() == js.TypeString && strings.TrimSpace(args[0].String()) != "" {
+				reason = strings.TrimSpace(args[0].String())
+			}
+			forceReset := true
+			if len(args) >= 2 && args[1].Type() == js.TypeBoolean {
+				forceReset = args[1].Bool()
+			}
+			return makePromise(func() (any, error) {
+				return engine.refreshNetwork(reason, forceReset)
+			})
 		}),
 		"ping": js.FuncOf(func(this js.Value, args []js.Value) any {
 			if len(args) != 1 || args[0].Type() != js.TypeString {
@@ -612,7 +634,7 @@ func (e *wasmEngine) applyPrefs(in wasmPrefsInput) error {
 		if err := e.lb.Start(ipn.Options{UpdatePrefs: nextPrefs}); err != nil {
 			return err
 		}
-		go e.refreshNetwork("control-url-change")
+		go func() { _, _ = e.refreshNetwork("control-url-change", false) }()
 		return nil
 	}
 
@@ -669,7 +691,23 @@ func (e *wasmEngine) statusLoop() {
 	}
 }
 
+func (e *wasmEngine) isReconnecting() bool {
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+	return !e.reconnectingUntil.IsZero() && time.Now().Before(e.reconnectingUntil)
+}
+
 func (e *wasmEngine) emitSnapshot() {
+	if e.isReconnecting() {
+		st := e.lb.Status()
+		prefs := e.lb.Prefs()
+		if prefs.Valid() && prefs.WantRunning() && st != nil &&
+			st.BackendState != "Running" &&
+			st.BackendState != "NeedsLogin" &&
+			st.BackendState != "NeedsMachineAuth" {
+			return
+		}
+	}
 	snap := e.buildSnapshot()
 	raw, err := json.Marshal(snap)
 	if err != nil {
@@ -947,21 +985,100 @@ func convertPeerStatus(p *ipnstate.PeerStatus, pqCapable bool) wasmPeerInfo {
 	}
 }
 
-func (e *wasmEngine) refreshNetwork(reason string) {
-	if e.udpListener == nil {
-		return
+func (e *wasmEngine) needsTransportRecovery() bool {
+	if e.lb.State() != ipn.Running {
+		return true
 	}
+	ht := e.lb.HealthTracker()
+	if ht == nil {
+		return false
+	}
+	hs := ht.CurrentState()
+	if hs == nil {
+		return false
+	}
+	for _, code := range []health.WarnableCode{
+		tsconst.HealthWarnableNotInMapPoll,
+		tsconst.HealthWarnableNoDERPConnection,
+		tsconst.HealthWarnableDERPTimedOut,
+		tsconst.HealthWarnableMapResponseTimeout,
+		tsconst.HealthWarnableNetworkStatus,
+	} {
+		if _, ok := hs.Warnings[code]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *wasmEngine) refreshNetwork(reason string, forceReset bool) (string, error) {
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+
+	select {
+	case <-e.stopCh:
+		raw, _ := json.Marshal(wasmRefreshResult{})
+		return string(raw), nil
+	default:
+	}
+
+	prefs := e.lb.Prefs()
+	wantRunning := prefs.Valid() && prefs.WantRunning()
 	ctrlURL := ""
-	if p := e.lb.Prefs(); p.Valid() {
-		ctrlURL = normalizeControlURL(p.ControlURL())
+	if prefs.Valid() {
+		ctrlURL = normalizeControlURL(prefs.ControlURL())
 	}
-	changed := e.udpListener.refreshLocalInterfaces(ctrlURL)
-	if e.netMon != nil && (changed || reason == "online") {
+
+	changed := false
+	hasIP := true
+	if e.udpListener != nil {
+		changed, hasIP = e.udpListener.refreshLocalInterfaces(ctrlURL)
+	} else if reason == "offline" {
+		hasIP = false
+	}
+
+	if e.netMon != nil && (changed || forceReset || reason == "online" || reason == "offline") {
 		e.netMon.InjectEvent()
 	}
-	if e.magicSock != nil {
+
+	resetRan := false
+	curState := e.lb.State()
+	canReset := wantRunning && curState != ipn.NeedsLogin && curState != ipn.Stopped && reason != "offline" && hasIP
+	cooldownElapsed := time.Since(e.lastResetAt) >= 2500*time.Millisecond
+	shouldReset := canReset && (changed || (forceReset && cooldownElapsed) || (reason == "settle" && e.needsTransportRecovery() && cooldownElapsed))
+
+	if shouldReset {
+		log.Printf("[tsproxy-wasm] refreshNetwork(%s): resetting UDP, DERP, and control connections (ipChanged=%v, force=%v)", reason, changed, forceReset)
+		e.lastResetAt = time.Now()
+		e.notifyMu.Lock()
+		e.reconnectingUntil = time.Now().Add(10 * time.Second)
+		e.notifyMu.Unlock()
+
+		if err := e.lb.DebugRebind(); err != nil {
+			log.Printf("[tsproxy-wasm] refreshNetwork(%s): DebugRebind error: %v", reason, err)
+		}
+		if err := e.lb.DebugBreakDERPConns(); err != nil {
+			log.Printf("[tsproxy-wasm] refreshNetwork(%s): DebugBreakDERPConns error: %v", reason, err)
+		}
+		if err := e.lb.Start(ipn.Options{}); err != nil {
+			log.Printf("[tsproxy-wasm] refreshNetwork(%s): Start restart error: %v", reason, err)
+		}
+		if e.magicSock != nil {
+			e.magicSock.ReSTUN(reason)
+		}
+		e.triggerStatusPush()
+		resetRan = true
+	} else if reason != "poll" && reason != "offline" && e.magicSock != nil && hasIP {
 		e.magicSock.ReSTUN(reason)
 	}
+
+	raw, err := json.Marshal(wasmRefreshResult{
+		Changed:  changed,
+		HasIP:    hasIP,
+		ResetRan: resetRan,
+		Healthy:  !e.needsTransportRecovery(),
+	})
+	return string(raw), err
 }
 
 func (e *wasmEngine) pingPeer(peerID string) (string, error) {

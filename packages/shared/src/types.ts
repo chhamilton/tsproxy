@@ -259,6 +259,7 @@ export type AdminRpcRequest =
   | { reqId: string; method: "engine.setPrefs"; params: Partial<TailscalePrefs> }
   | { reqId: string; method: "engine.setLabel"; params: { label: string } }
   | { reqId: string; method: "engine.ping"; params: { peerId: string } }
+  | { reqId: string; method: "engine.refreshNetwork"; params?: { reason?: string; forceReset?: boolean } }
   | { reqId: string; method: "engine.revokeClient"; params: { clientId: string } }
   | { reqId: string; method: "engine.revokeAllClients" }
   | { reqId: string; method: "engine.createInvite" }

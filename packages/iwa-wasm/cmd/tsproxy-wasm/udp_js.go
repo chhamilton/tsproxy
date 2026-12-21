@@ -57,14 +57,20 @@ func extractProbeHost(rawURL string) string {
 	return trimmed
 }
 
-func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) bool {
+func (l *jsPacketListener) hasLocalIPs() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return len(l.localIPs) > 0
+}
+
+func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) (changed bool, hasIP bool) {
 	extra := js.Global().Get("Array").New()
 	if host := extractProbeHost(controlURL); host != "" {
 		extra.Call("push", host)
 	}
 	res, err := awaitJSPromise(context.Background(), l.bridge.Call("probeLocalIps", extra))
 	if err != nil || res.Type() != js.TypeObject {
-		return false
+		return false, l.hasLocalIPs()
 	}
 
 	n := res.Length()
@@ -79,7 +85,7 @@ func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) bool {
 	}
 
 	l.mu.Lock()
-	changed := len(parsed) != len(l.localIPs)
+	changed = len(parsed) != len(l.localIPs)
 	if !changed {
 		for i := range parsed {
 			if parsed[i] != l.localIPs[i] {
@@ -90,7 +96,7 @@ func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) bool {
 	}
 	l.localIPs = parsed
 	l.mu.Unlock()
-	return changed
+	return changed, len(parsed) > 0
 }
 
 func (l *jsPacketListener) getInterfaces() ([]netmon.Interface, error) {

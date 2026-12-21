@@ -94,6 +94,7 @@ export type AdminRpcBody =
   | { method: "engine.setPrefs"; params: Extract<AdminRpcRequest, { method: "engine.setPrefs" }>["params"] }
   | { method: "engine.setLabel"; params: { label: string } }
   | { method: "engine.ping"; params: { peerId: string } }
+  | { method: "engine.refreshNetwork"; params?: { reason?: string; forceReset?: boolean } }
   | { method: "engine.revokeClient"; params: { clientId: string } }
   | { method: "engine.revokeAllClients" }
   | { method: "engine.createInvite" }

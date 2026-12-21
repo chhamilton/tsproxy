@@ -12,6 +12,10 @@ import {
 } from "@tsproxy/shared";
 import { CorpRelayV4Server } from "../net/corp-relay-v4.js";
 import { ModeAwareDialer } from "../net/mode-dialer.js";
+import {
+  NetworkRecoveryScheduler,
+  NetworkRefreshResult,
+} from "../net/network-recovery.js";
 import { DirectTcpDialer, Socks5Server } from "../net/socks5.js";
 import { DirectSocketsUdpBridge } from "../net/udp-bridge.js";
 import { WasmTailscaleDialer } from "../net/wasm-dialer.js";
@@ -21,6 +25,7 @@ import { IwaStateStore } from "../storage/state.js";
 type WorkerInbound =
   | { type: "init"; clockSab: SharedArrayBuffer | null; extensionId: string }
   | { type: "rpc"; req: AdminRpcRequest }
+  | { type: "network-event"; reason: string }
   | { type: "shutdown" };
 
 interface WasmSnapshotPayload {
@@ -57,10 +62,48 @@ let socksBindError: string | null = null;
 let wasmError: string | null = null;
 let udpProbeError: string | null = null;
 let wasmRuntimeLoadPromise: Promise<void> | null = null;
-let onlineListenerAttached = false;
+let networkListenersAttached = false;
 let engineGen = 0;
 let wasmReadyPromise: Promise<void> | null = null;
 let inviteExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let lastSeenWakeJumps = 0;
+let lastHeartbeatIntervalWall = Date.now();
+
+const networkRecovery = new NetworkRecoveryScheduler({
+  refresh: async (reason, forceReset): Promise<NetworkRefreshResult | null> => {
+    const eng = wasmEngine;
+    if (!eng?.refreshNetwork) {
+      return null;
+    }
+    try {
+      const raw = await eng.refreshNetwork(reason, forceReset);
+      if (typeof raw !== "string" || !raw) {
+        return null;
+      }
+      return JSON.parse(raw) as NetworkRefreshResult;
+    } catch {
+      return null;
+    }
+  },
+  isRunning: () => Boolean(wasmEngine && latestWasmSnapshot?.backendState === "Running"),
+});
+
+function attachNetworkListenersOnce(): void {
+  if (networkListenersAttached || typeof self.addEventListener !== "function") {
+    return;
+  }
+  networkListenersAttached = true;
+  self.addEventListener("online", () => {
+    networkRecovery.triggerRecovery("online");
+  });
+  self.addEventListener("offline", () => {
+    networkRecovery.notifyOffline();
+  });
+  self.navigator?.connection?.addEventListener("change", () => {
+    networkRecovery.triggerRecovery("connection-change");
+  });
+}
 
 function combinedErrorMessage(): string | null {
   const parts = [
@@ -222,12 +265,7 @@ function ensureWasmRuntimeLoaded(): Promise<void> {
         throw new Error("WASM runtime started without registering __tsproxyCreateEngine");
       }
 
-      if (!onlineListenerAttached && typeof self.addEventListener === "function") {
-        onlineListenerAttached = true;
-        self.addEventListener("online", () => {
-          wasmEngine?.refreshNetwork?.();
-        });
-      }
+      attachNetworkListenersOnce();
     })();
   }
   return wasmRuntimeLoadPromise;
@@ -423,8 +461,29 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   postInbound({ type: "ANNOUNCE", status: buildStatus() });
 
   wasmReadyPromise = startWasmEngineInstance(st.prefs);
+  networkRecovery.start();
 
-  setInterval(() => {
+  lastHeartbeatIntervalWall = Date.now();
+  if (clockSab) {
+    lastSeenWakeJumps = Atomics.load(new Int32Array(clockSab, 0, 4), 3);
+  }
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+  }
+  heartbeatTimer = setInterval(() => {
+    const nowWall = Date.now();
+    let wakeJump = nowWall - lastHeartbeatIntervalWall > 15_000;
+    lastHeartbeatIntervalWall = nowWall;
+    if (clockSab) {
+      const wakeCount = Atomics.load(new Int32Array(clockSab, 0, 4), 3);
+      if (wakeCount !== lastSeenWakeJumps) {
+        lastSeenWakeJumps = wakeCount;
+        wakeJump = true;
+      }
+    }
+    if (wakeJump) {
+      networkRecovery.triggerRecovery("wake-jump");
+    }
     broadcastAll();
   }, 5000);
 }
@@ -497,6 +556,14 @@ async function handleRpc(req: AdminRpcRequest): Promise<void> {
         const eng = await requireEngine();
         const raw = await eng.ping(req.params.peerId);
         result = JSON.parse(raw) as unknown;
+        break;
+      }
+      case "engine.refreshNetwork": {
+        await requireEngine();
+        result = await networkRecovery.triggerImmediate(
+          req.params?.reason ?? "rpc",
+          req.params?.forceReset ?? true
+        );
         break;
       }
       case "engine.revokeClient": {
@@ -610,6 +677,11 @@ async function handleRpc(req: AdminRpcRequest): Promise<void> {
 }
 
 async function handleShutdown(): Promise<void> {
+  networkRecovery.stop();
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
   if (inviteExpiryTimer !== null) {
     clearTimeout(inviteExpiryTimer);
     inviteExpiryTimer = null;
@@ -630,6 +702,12 @@ self.onmessage = (ev: MessageEvent<WorkerInbound>) => {
     void handleInit(msg);
   } else if (msg.type === "rpc") {
     void handleRpc(msg.req);
+  } else if (msg.type === "network-event") {
+    if (msg.reason === "offline") {
+      networkRecovery.notifyOffline();
+    } else {
+      networkRecovery.triggerRecovery(msg.reason);
+    }
   } else if (msg.type === "shutdown") {
     void handleShutdown();
   }
