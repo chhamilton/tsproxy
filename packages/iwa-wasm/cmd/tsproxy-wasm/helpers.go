@@ -9,8 +9,115 @@ import (
 	"slices"
 	"strings"
 
+	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tsconst"
 )
+
+type wasmPrefsInput struct {
+	ControlURL   string  `json:"controlUrl"`
+	Hostname     string  `json:"hostname"`
+	ExitNodeID   *string `json:"exitNodeId"`
+	AllowLan     bool    `json:"allowLan"`
+	AcceptDns    bool    `json:"acceptDns"`
+	AcceptRoutes bool    `json:"acceptRoutes"`
+}
+
+type wasmPeerInfo struct {
+	ID             string   `json:"id"`
+	HostName       string   `json:"hostName"`
+	DNSName        string   `json:"dnsName"`
+	TailscaleIPs   []string `json:"tailscaleIps"`
+	OS             string   `json:"os"`
+	Online         bool     `json:"online"`
+	ExitNodeOption bool     `json:"exitNodeOption"`
+	ExitNodeActive bool     `json:"exitNodeActive"`
+	PrimaryRoutes  []string `json:"primaryRoutes"`
+	Tags           []string `json:"tags,omitempty"`
+	CurAddr        string   `json:"curAddr,omitempty"`
+	Relay          string   `json:"relay,omitempty"`
+	Protocol       string   `json:"protocol,omitempty"`
+	PQCapable      bool     `json:"pqCapable,omitempty"`
+}
+
+func toIpnPrefs(in wasmPrefsInput) *ipn.Prefs {
+	p := ipn.NewPrefs()
+	p.ControlURL = normalizeControlURL(in.ControlURL)
+	p.Hostname = strings.TrimSpace(in.Hostname)
+	p.WantRunning = true
+	p.RouteAll = in.AcceptRoutes
+	p.CorpDNS = in.AcceptDns
+	p.ExitNodeAllowLANAccess = in.AllowLan
+	if in.ExitNodeID != nil {
+		p.ExitNodeID = tailcfg.StableNodeID(strings.TrimSpace(*in.ExitNodeID))
+	}
+	return p
+}
+
+func convertPeerStatus(p *ipnstate.PeerStatus, pqCapable bool) wasmPeerInfo {
+	ips := make([]string, 0, len(p.TailscaleIPs))
+	for _, addr := range p.TailscaleIPs {
+		ips = append(ips, addr.String())
+	}
+
+	routes := make([]string, 0)
+	if p.PrimaryRoutes != nil {
+		for _, r := range p.PrimaryRoutes.All() {
+			if r.Bits() == 0 {
+				continue // Exclude 0.0.0.0/0 and ::/0 default exit routes from subnet list.
+			}
+			routes = append(routes, r.String())
+		}
+	}
+
+	var tags []string
+	if p.Tags != nil && p.Tags.Len() > 0 {
+		tags = make([]string, 0, p.Tags.Len())
+		for _, t := range p.Tags.All() {
+			tags = append(tags, t)
+		}
+	}
+
+	return wasmPeerInfo{
+		ID:             string(p.ID),
+		HostName:       p.HostName,
+		DNSName:        strings.TrimSuffix(p.DNSName, "."),
+		TailscaleIPs:   ips,
+		OS:             p.OS,
+		Online:         p.Online,
+		ExitNodeOption: p.ExitNodeOption,
+		ExitNodeActive: p.ExitNode,
+		PrimaryRoutes:  routes,
+		Tags:           tags,
+		CurAddr:        p.CurAddr,
+		Relay:          p.Relay,
+		Protocol:       cmp.Or(p.Protocol, p.LastProtocol),
+		PQCapable:      pqCapable,
+	}
+}
+
+func hasTransportRecoveryWarning(state ipn.State, hs *health.State) bool {
+	if state != ipn.Running {
+		return true
+	}
+	if hs == nil {
+		return false
+	}
+	for _, code := range []health.WarnableCode{
+		tsconst.HealthWarnableNotInMapPoll,
+		tsconst.HealthWarnableNoDERPConnection,
+		tsconst.HealthWarnableDERPTimedOut,
+		tsconst.HealthWarnableMapResponseTimeout,
+		tsconst.HealthWarnableNetworkStatus,
+	} {
+		if _, ok := hs.Warnings[code]; ok {
+			return true
+		}
+	}
+	return false
+}
 
 func normalizeControlURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)

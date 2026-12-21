@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DIR_CLIENT_TO_SERVER,
   DIR_SERVER_TO_CLIENT,
   computeHandshakeMac,
+  computePairHandshakeMac,
+  decryptJsonFrame,
   defaultTailscalePrefs,
   deriveSessionKeys,
   encryptJsonFrame,
@@ -198,6 +201,7 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     transport.start();
     const ws = MockWebSocket.instances[0]!;
     const { s2cKey } = await completeAuthHandshake(ws, rec);
+    await waitForCondition(() => transport.isConnected(), "initial connect for keepalive");
 
     let seq = 0;
     for (let i = 0; i < 4; i++) {
@@ -416,5 +420,323 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     expect(onPairCredentials).not.toHaveBeenCalled();
     expect(ws3.closedWith).toEqual([{ code: 4003, reason: "Invalid pair credentials" }]);
     t3.stop();
+  });
+
+  it("completes v2 pairing handshake, invokes onPairCredentials, and sends monotonic encrypted control.ping frames", async () => {
+    const pairSecret = randomBytes(32);
+    const rec: ImportedEngineRecord = {
+      id: "remote-pair-ok",
+      clientId: "",
+      port: 61240,
+      secret: toBase64Url(pairSecret),
+      label: "Host Profile",
+      addedAt: Date.now(),
+      pendingInviteSeq: 7,
+      pendingInviteExpiresAt: Date.now() + 60_000,
+    };
+    const onPairCredentials = vi.fn(async () => {});
+    const onAuthError = vi.fn();
+    const transport = new RemoteWsTransport(
+      rec,
+      {
+        getProfileLabel: () => "Secondary A",
+        onPairCredentials,
+        onStatusUpdate: vi.fn(),
+        onAuthError,
+        onDisconnected: vi.fn(),
+      },
+      { keepAliveIntervalMs: 1000, staleTimeoutMs: 10_000 }
+    );
+
+    transport.start();
+    const ws = MockWebSocket.instances[0]!;
+    const serverNonce = randomBytes(32);
+    ws.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: rec.id,
+        serverNonce: toBase64Url(serverNonce),
+      })
+    );
+    await waitForCondition(() => ws.sent.length >= 1, "pair message sent");
+
+    const pairMsg = JSON.parse(String(ws.sent[0])) as {
+      type: string;
+      instanceId: string;
+      inviteSeq: number;
+      expiresAt: number;
+      label: string;
+      clientNonce: string;
+      mac: string;
+    };
+    expect(pairMsg.type).toBe("pair");
+    expect(pairMsg.instanceId).toBe(rec.id);
+    expect(pairMsg.inviteSeq).toBe(7);
+    expect(pairMsg.expiresAt).toBe(rec.pendingInviteExpiresAt);
+    expect(pairMsg.label).toBe("Secondary A");
+
+    const clientNonce = fromBase64Url(pairMsg.clientNonce);
+    const expectedClientMac = await computePairHandshakeMac(
+      pairSecret,
+      "tsproxy-v2-pair-client",
+      clientNonce,
+      serverNonce,
+      rec.id,
+      pairMsg.inviteSeq,
+      pairMsg.expiresAt
+    );
+    expect(pairMsg.mac).toBe(toBase64Url(expectedClientMac));
+
+    const serverMac = await computePairHandshakeMac(
+      pairSecret,
+      "tsproxy-v2-pair-server",
+      clientNonce,
+      serverNonce,
+      rec.id,
+      pairMsg.inviteSeq,
+      pairMsg.expiresAt
+    );
+    ws.emitMessage(JSON.stringify({ type: "auth_ok", serverMac: toBase64Url(serverMac) }));
+    await flushMicrotasks();
+
+    const { c2sKey, s2cKey } = await deriveSessionKeys(pairSecret, clientNonce, serverNonce);
+    const issuedClientSecret = toBase64Url(randomBytes(32));
+    const credFrame = await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, 0, {
+      type: "pair.credentials",
+      clientId: "cid-new",
+      clientSecret: issuedClientSecret,
+    });
+    ws.emitMessage(
+      credFrame.buffer.slice(credFrame.byteOffset, credFrame.byteOffset + credFrame.byteLength) as ArrayBuffer
+    );
+    await waitForCondition(() => transport.isConnected(), "pairing complete");
+
+    expect(onAuthError).not.toHaveBeenCalled();
+    expect(onPairCredentials).toHaveBeenCalledWith(rec.id, "cid-new", issuedClientSecret);
+
+    // Trigger two keepalive ticks and verify seq 0 and seq 1 decrypt strictly in order
+    await vi.advanceTimersByTimeAsync(2000);
+    await waitForCondition(() => ws.sent.length >= 3, "two encrypted control.ping frames sent");
+
+    const ping0 = await decryptJsonFrame<{ type: string; ts: number }>(
+      c2sKey,
+      DIR_CLIENT_TO_SERVER,
+      0,
+      ws.sent[1] as Uint8Array
+    );
+    const ping1 = await decryptJsonFrame<{ type: string; ts: number }>(
+      c2sKey,
+      DIR_CLIENT_TO_SERVER,
+      1,
+      ws.sent[2] as Uint8Array
+    );
+    expect(ping0.type).toBe("control.ping");
+    expect(ping1.type).toBe("control.ping");
+    transport.stop();
+  });
+
+  it("rejects expired invites before opening a WebSocket and halts reconnect on handshake 4003 failures", async () => {
+    // 1. Expired local invite
+    const expiredRec: ImportedEngineRecord = {
+      id: "remote-expired",
+      clientId: "",
+      port: 61241,
+      secret: toBase64Url(randomBytes(32)),
+      label: "Host",
+      addedAt: Date.now() - 10_000,
+      pendingInviteSeq: 2,
+      pendingInviteExpiresAt: Date.now() - 1,
+    };
+    const expiredAuthError = vi.fn();
+    const expiredTransport = new RemoteWsTransport(expiredRec, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onAuthError: expiredAuthError,
+      onDisconnected: vi.fn(),
+    });
+    expiredTransport.start();
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(expiredAuthError).toHaveBeenCalledWith(
+      expiredRec.id,
+      expect.stringContaining("expired")
+    );
+
+    // 2. Mismatched instanceId in hello closes 4003 and does not reconnect
+    const rec2 = makeRecord();
+    const authErr2 = vi.fn();
+    const t2 = new RemoteWsTransport(rec2, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onAuthError: authErr2,
+      onDisconnected: vi.fn(),
+    });
+    t2.start();
+    const ws2 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws2.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: "wrong-engine",
+        serverNonce: toBase64Url(randomBytes(32)),
+      })
+    );
+    await flushMicrotasks();
+    expect(ws2.closedWith).toEqual([
+      { code: 4003, reason: "Port occupied by unexpected engine instance" },
+    ]);
+    expect(authErr2).toHaveBeenCalledWith(rec2.id, "Port occupied by unexpected engine instance");
+    const countAfterHelloMismatch = MockWebSocket.instances.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(MockWebSocket.instances).toHaveLength(countAfterHelloMismatch);
+
+    // 3. Mismatched serverMac in auth_ok closes 4003 and does not reconnect
+    const rec3 = makeRecord();
+    const authErr3 = vi.fn();
+    const t3 = new RemoteWsTransport(rec3, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onAuthError: authErr3,
+      onDisconnected: vi.fn(),
+    });
+    t3.start();
+    const ws3 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws3.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: rec3.id,
+        serverNonce: toBase64Url(randomBytes(32)),
+      })
+    );
+    await waitForCondition(() => ws3.sent.length >= 1, "auth frame for bad serverMac");
+    ws3.emitMessage(JSON.stringify({ type: "auth_ok", serverMac: toBase64Url(randomBytes(32)) }));
+    await waitForCondition(() => ws3.closedWith.length > 0, "bad serverMac close");
+    expect(ws3.closedWith).toEqual([{ code: 4003, reason: "Server identity check failed" }]);
+    expect(authErr3).toHaveBeenCalledWith(rec3.id, "Server identity check failed");
+    const countAfterBadMac = MockWebSocket.instances.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(MockWebSocket.instances).toHaveLength(countAfterBadMac);
+
+    // 4. Non-pair.credentials frame while awaitingCredentials closes 4003
+    const pairSecret = randomBytes(32);
+    const rec4: ImportedEngineRecord = {
+      id: "remote-pair-wrong-frame",
+      clientId: "",
+      port: 61242,
+      secret: toBase64Url(pairSecret),
+      label: "Host",
+      addedAt: Date.now(),
+      pendingInviteSeq: 5,
+      pendingInviteExpiresAt: Date.now() + 60_000,
+    };
+    const onPairCredentials = vi.fn(async () => {});
+    const t4 = new RemoteWsTransport(rec4, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials,
+      onStatusUpdate: vi.fn(),
+      onAuthError: vi.fn(),
+      onDisconnected: vi.fn(),
+    });
+    t4.start();
+    const ws4 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    const serverNonce = randomBytes(32);
+    ws4.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: rec4.id,
+        serverNonce: toBase64Url(serverNonce),
+      })
+    );
+    await waitForCondition(() => ws4.sent.length >= 1, "pair frame sent");
+    const pairJson = JSON.parse(String(ws4.sent[0])) as { clientNonce: string };
+    const clientNonce = fromBase64Url(pairJson.clientNonce);
+    const serverMac = await computePairHandshakeMac(
+      pairSecret,
+      "tsproxy-v2-pair-server",
+      clientNonce,
+      serverNonce,
+      rec4.id,
+      rec4.pendingInviteSeq!,
+      rec4.pendingInviteExpiresAt!
+    );
+    ws4.emitMessage(JSON.stringify({ type: "auth_ok", serverMac: toBase64Url(serverMac) }));
+    await flushMicrotasks();
+    const { s2cKey } = await deriveSessionKeys(pairSecret, clientNonce, serverNonce);
+    const wrongFrame = await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, 0, {
+      type: "control.pong",
+      ts: Date.now(),
+    });
+    ws4.emitMessage(
+      wrongFrame.buffer.slice(wrongFrame.byteOffset, wrongFrame.byteOffset + wrongFrame.byteLength) as ArrayBuffer
+    );
+    await flushMicrotasks();
+    expect(onPairCredentials).not.toHaveBeenCalled();
+    expect(ws4.closedWith).toEqual([{ code: 4003, reason: "Expected pair credentials" }]);
+    const countAfterWrongFrame = MockWebSocket.instances.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(MockWebSocket.instances).toHaveLength(countAfterWrongFrame);
+  });
+
+  it("reconnectForLabelUpdate refreshes profile label without onDisconnected, and transient close escalates backoff", async () => {
+    const rec = makeRecord();
+    let label = "Old Label";
+    const onDisconnected = vi.fn();
+    const transport = new RemoteWsTransport(rec, {
+      getProfileLabel: () => label,
+      onPairCredentials: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onAuthError: vi.fn(),
+      onDisconnected,
+    });
+
+    transport.start();
+    const ws1 = MockWebSocket.instances[0]!;
+    await completeAuthHandshake(ws1, rec);
+    await waitForCondition(() => transport.isConnected(), "initial connect");
+
+    label = "Renamed Profile";
+    transport.reconnectForLabelUpdate();
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(ws1.closedWith).toEqual([{ code: 1000, reason: "Label updated" }]);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    const ws2 = MockWebSocket.instances[1]!;
+    await completeAuthHandshake(ws2, rec);
+    const authJson2 = JSON.parse(String(ws2.sent[0])) as { label: string };
+    expect(authJson2.label).toBe("Renamed Profile");
+    expect(onDisconnected).not.toHaveBeenCalled();
+
+    // Transient 1006 close escalates backoff: 1000ms -> 2000ms -> 4000ms
+    ws2.onclose?.({ code: 1006, reason: "Abnormal" } as CloseEvent);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(MockWebSocket.instances).toHaveLength(3);
+
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.onclose?.({ code: 1006, reason: "Abnormal" } as CloseEvent);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(MockWebSocket.instances).toHaveLength(4);
+
+    const ws4 = MockWebSocket.instances[3]!;
+    ws4.onclose?.({ code: 1006, reason: "Abnormal" } as CloseEvent);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(MockWebSocket.instances).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(MockWebSocket.instances).toHaveLength(5);
+
+    // Permanent 4003 halts reconnect permanently
+    const ws5 = MockWebSocket.instances[4]!;
+    ws5.onclose?.({ code: 4003, reason: "Revoked" } as CloseEvent);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(MockWebSocket.instances).toHaveLength(5);
+    transport.stop();
   });
 });

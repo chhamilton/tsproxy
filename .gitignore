@@ -28,5 +28,6 @@ e2e/node_modules/
 *.wasm
 *.wasm.gz
 coverage/
+coverage.out
 .vite/
 external/

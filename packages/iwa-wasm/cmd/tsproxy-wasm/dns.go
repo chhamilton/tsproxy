@@ -39,11 +39,44 @@ func newUserDialResolver(
 	}
 }
 
+type tcpDialFunc func(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
+
+type resolveHostDeps struct {
+	netMap      *netmap.NetworkMap
+	hasExitNode bool
+	queryDNS    func(ctx context.Context, name string, qtype dnsmessage.Type) ([]byte, error)
+	hasDNSRoute func(fqdn dnsname.FQDN) bool
+	dialExitTCP tcpDialFunc
+}
+
 func resolveHostIPs(
 	ctx context.Context,
 	lb *ipnlocal.LocalBackend,
 	sys *tsd.System,
 	ns *netstack.Impl,
+	network string,
+	host string,
+) ([]netip.Addr, error) {
+	deps := resolveHostDeps{
+		netMap:      lb.NetMapWithPeers(),
+		hasExitNode: !lb.Prefs().ExitNodeID().IsZero(),
+		queryDNS: func(qCtx context.Context, name string, qtype dnsmessage.Type) ([]byte, error) {
+			raw, _, err := lb.QueryDNS(qCtx, name, qtype)
+			return raw, err
+		},
+		hasDNSRoute: func(fqdn dnsname.FQDN) bool {
+			return hasConfiguredDNSRoute(sys, fqdn)
+		},
+		dialExitTCP: func(dCtx context.Context, addr netip.AddrPort) (net.Conn, error) {
+			return ns.DialContextTCP(dCtx, addr)
+		},
+	}
+	return resolveHostIPsWithDeps(ctx, deps, network, host)
+}
+
+func resolveHostIPsWithDeps(
+	ctx context.Context,
+	deps resolveHostDeps,
 	network string,
 	host string,
 ) ([]netip.Addr, error) {
@@ -68,7 +101,7 @@ func resolveHostIPs(
 		return []netip.Addr{ip}, nil
 	}
 
-	candidates, err := buildSearchCandidates(host, searchDomainsFromNetmap(lb.NetMapWithPeers()))
+	candidates, err := buildSearchCandidates(host, searchDomainsFromNetmap(deps.netMap))
 	if err != nil {
 		return nil, &net.DNSError{Err: err.Error(), Name: host, IsNotFound: true}
 	}
@@ -79,14 +112,14 @@ func resolveHostIPs(
 			return nil, err
 		}
 
-		ips, qErr := queryCandidateDNS(ctx, lb, family, fqdn)
+		ips, qErr := queryCandidateDNSWithFn(ctx, deps.queryDNS, family, fqdn)
 		if len(ips) > 0 {
 			return ips, nil
 		}
 
-		routed := hasConfiguredDNSRoute(sys, fqdn)
-		if !routed && !lb.Prefs().ExitNodeID().IsZero() {
-			exitIPs, exitErr := queryViaExitNodeTCP(ctx, ns, fqdn, family)
+		routed := deps.hasDNSRoute(fqdn)
+		if !routed && deps.hasExitNode {
+			exitIPs, exitErr := queryViaExitNodeTCP(ctx, deps.dialExitTCP, fqdn, family)
 			if len(exitIPs) > 0 {
 				return exitIPs, nil
 			}
@@ -197,9 +230,9 @@ func resolveDualStack(
 	return nil, v6Err
 }
 
-func queryCandidateDNS(
+func queryCandidateDNSWithFn(
 	ctx context.Context,
-	lb *ipnlocal.LocalBackend,
+	queryDNS func(ctx context.Context, name string, qtype dnsmessage.Type) ([]byte, error),
 	family string,
 	fqdn dnsname.FQDN,
 ) ([]netip.Addr, error) {
@@ -208,14 +241,14 @@ func queryCandidateDNS(
 		ctx,
 		family,
 		func(qCtx context.Context) ([]netip.Addr, error) {
-			raw, _, err := lb.QueryDNS(qCtx, name, dnsmessage.TypeA)
+			raw, err := queryDNS(qCtx, name, dnsmessage.TypeA)
 			if err != nil {
 				return nil, err
 			}
 			return extractIPsFromDNSResponse(raw, dnsmessage.TypeA)
 		},
 		func(qCtx context.Context) ([]netip.Addr, error) {
-			raw, _, err := lb.QueryDNS(qCtx, name, dnsmessage.TypeAAAA)
+			raw, err := queryDNS(qCtx, name, dnsmessage.TypeAAAA)
 			if err != nil {
 				return nil, err
 			}
@@ -226,7 +259,7 @@ func queryCandidateDNS(
 
 func queryViaExitNodeTCP(
 	ctx context.Context,
-	ns *netstack.Impl,
+	dialTCP tcpDialFunc,
 	fqdn dnsname.FQDN,
 	family string,
 ) ([]netip.Addr, error) {
@@ -240,10 +273,10 @@ func queryViaExitNodeTCP(
 			ctx,
 			family,
 			func(qCtx context.Context) ([]netip.Addr, error) {
-				return querySingleTCPDNS(qCtx, ns, resolverAddr, fqdn, dnsmessage.TypeA)
+				return querySingleTCPDNS(qCtx, dialTCP, resolverAddr, fqdn, dnsmessage.TypeA)
 			},
 			func(qCtx context.Context) ([]netip.Addr, error) {
-				return querySingleTCPDNS(qCtx, ns, resolverAddr, fqdn, dnsmessage.TypeAAAA)
+				return querySingleTCPDNS(qCtx, dialTCP, resolverAddr, fqdn, dnsmessage.TypeAAAA)
 			},
 		)
 		if len(ips) > 0 {
@@ -258,7 +291,7 @@ func queryViaExitNodeTCP(
 
 func querySingleTCPDNS(
 	ctx context.Context,
-	ns *netstack.Impl,
+	dialTCP tcpDialFunc,
 	resolverAddr netip.AddrPort,
 	fqdn dnsname.FQDN,
 	qtype dnsmessage.Type,
@@ -287,7 +320,7 @@ func querySingleTCPDNS(
 	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	conn, err := ns.DialContextTCP(dialCtx, resolverAddr)
+	conn, err := dialTCP(dialCtx, resolverAddr)
 	if err != nil {
 		return nil, err
 	}

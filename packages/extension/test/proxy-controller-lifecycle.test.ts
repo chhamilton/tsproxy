@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AdminPortInbound, EngineStatus, defaultTailscalePrefs } from "@tsproxy/shared";
+import {
+  AdminPortInbound,
+  EngineStatus,
+  computeHandshakeMac,
+  defaultTailscalePrefs,
+  fromBase64Url,
+  randomBytes,
+  toBase64Url,
+} from "@tsproxy/shared";
+import { FAIL_CLOSED_NOTIF_ID } from "../src/background/fail-closed-manager.js";
 import { KEEPALIVE_ALARM_NAME, ProxyController } from "../src/background/proxy-controller.js";
 
 const TEST_IWA_ORIGIN = "isolated-app://testbundleid";
@@ -35,6 +44,7 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
   const storageSession = new Map<string, unknown>();
   const onConnectListeners: Array<(port: chrome.runtime.Port) => void> = [];
   const onRemovedListeners: Array<(windowId: number) => void> = [];
+  const onNotificationBtnListeners: Array<(notifId: string, btnIdx: number) => void> = [];
   const alarmsCreate = vi.fn(async () => {});
   const alarmsClear = vi.fn(async () => true);
   const windowsCreate = vi.fn(async () => ({ id: 200 } as chrome.windows.Window));
@@ -113,7 +123,11 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
     notifications: {
       create: vi.fn(),
       clear: vi.fn(),
-      onButtonClicked: { addListener: vi.fn() },
+      onButtonClicked: {
+        addListener: vi.fn((fn: (notifId: string, btnIdx: number) => void) => {
+          onNotificationBtnListeners.push(fn);
+        }),
+      },
     },
     action: {
       setIcon: vi.fn(async () => {}),
@@ -164,16 +178,23 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
     };
   }
 
+  function emitNotificationClick(notifId: string, btnIdx: number) {
+    for (const fn of onNotificationBtnListeners) fn(notifId, btnIdx);
+  }
+
   return {
     chromeMock,
+    storageLocal,
     alarmsCreate,
     alarmsClear,
     windowsCreate,
     connectLocalIwa,
+    emitNotificationClick,
   };
 }
 
 const realSetImmediate = globalThis.setImmediate;
+const realSetTimeout = globalThis.setTimeout;
 
 async function flush(rounds = 12) {
   for (let i = 0; i < rounds; i++) {
@@ -184,6 +205,7 @@ async function flush(rounds = 12) {
 describe("ProxyController lifecycle hardening", () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
   const originalConfig = (globalThis as { __TSPROXY_CONFIG__?: unknown }).__TSPROXY_CONFIG__;
+  const originalWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -208,6 +230,11 @@ describe("ProxyController lifecycle hardening", () => {
       delete (globalThis as { __TSPROXY_CONFIG__?: unknown }).__TSPROXY_CONFIG__;
     } else {
       (globalThis as { __TSPROXY_CONFIG__?: unknown }).__TSPROXY_CONFIG__ = originalConfig;
+    }
+    if (originalWebSocket === undefined) {
+      delete (globalThis as { WebSocket?: unknown }).WebSocket;
+    } else {
+      (globalThis as { WebSocket?: unknown }).WebSocket = originalWebSocket;
     }
   });
 
@@ -416,5 +443,287 @@ describe("ProxyController lifecycle hardening", () => {
     expect(env.chromeMock.tabs.create).toHaveBeenCalledWith({
       url: "http://127.0.0.1:8080/register/xyz",
     });
+  });
+
+  it("handles fail-closed notification buttons and ignores unrelated notification IDs", async () => {
+    const env = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa = env.connectLocalIwa();
+    iwa.emit({ type: "ANNOUNCE", status: makeStatus() });
+    await flush();
+    await controller.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+
+    // Trigger fail-closed via Error transition
+    iwa.emit({ type: "STATUS_UPDATE", status: makeStatus({ backendState: "Error" }) });
+    await flush();
+    expect(controller.getSnapshot().failClosedAlert?.active).toBe(true);
+
+    // Unrelated notification ID is ignored
+    env.emitNotificationClick("other-notification", 1);
+    await flush();
+    expect(controller.getSnapshot().failClosedAlert?.active).toBe(true);
+    expect(env.windowsCreate).not.toHaveBeenCalled();
+
+    // Button 0 triggers launchOrFocusIwa (relaunch)
+    env.emitNotificationClick(FAIL_CLOSED_NOTIF_ID, 0);
+    await flush();
+    expect(env.chromeMock.windows.update).toHaveBeenCalledWith(50, {
+      focused: true,
+      state: "normal",
+    });
+
+    // Button 1 switches proxy mode to default and clears fail-closed alert
+    env.emitNotificationClick(FAIL_CLOSED_NOTIF_ID, 1);
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("default");
+    expect(controller.getSnapshot().failClosedAlert?.active).toBeFalsy();
+  });
+
+  it("triggers engine.refreshNetwork when watchdog ping succeeds after a sleep gap", async () => {
+    const env = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa = env.connectLocalIwa();
+    iwa.emit({ type: "ANNOUNCE", status: makeStatus() });
+    await flush();
+
+    // Acknowledge initial proxy.syncMode RPC so its 10s timeout does not trigger a liveness probe at t=10s
+    const syncReq = iwa.posted.find(
+      (m) =>
+        typeof m === "object" &&
+        m !== null &&
+        (m as { req?: { method?: string } }).req?.method === "proxy.syncMode"
+    ) as { req: { reqId: string } } | undefined;
+    expect(syncReq).toBeDefined();
+    iwa.emit({ type: "RPC_RESPONSE", reqId: syncReq!.req.reqId, ok: true, result: { ok: true } });
+    await flush();
+
+    await vi.advanceTimersByTimeAsync(16_000);
+    const alarmPromise = controller.handleHealthAlarm();
+    await flush();
+
+    const pingReq = iwa.posted.find(
+      (m) =>
+        typeof m === "object" &&
+        m !== null &&
+        (m as { req?: { method?: string } }).req?.method === "control.ping"
+    ) as { req: { reqId: string } } | undefined;
+    expect(pingReq).toBeDefined();
+
+    iwa.emit({
+      type: "RPC_RESPONSE",
+      reqId: pingReq!.req.reqId,
+      ok: true,
+      result: { ts: Date.now() },
+    });
+    await alarmPromise;
+    await flush(30);
+
+    const refreshReq = iwa.posted.find(
+      (m) =>
+        typeof m === "object" &&
+        m !== null &&
+        (m as { req?: { method?: string } }).req?.method === "engine.refreshNetwork"
+    ) as { req: { params: { reason: string; forceReset: boolean } } } | undefined;
+    expect(refreshReq?.req.params).toEqual({
+      reason: "extension-wake",
+      forceReset: true,
+    });
+  });
+
+  it("clears localEngineDesiredRunning, localEngineId, and health alarm on launch timeout (not installed)", async () => {
+    const env = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa = env.connectLocalIwa();
+    iwa.emit({ type: "ANNOUNCE", status: makeStatus({ instanceId: "local-inst-9" }) });
+    await flush();
+    expect(controller.getSnapshot().engines.some((e) => e.id === "local-inst-9")).toBe(true);
+
+    // Drop port cleanly, then launch a new window that never connects
+    iwa.emit({ type: "SHUTTING_DOWN" });
+    iwa.emitDisconnect();
+    await flush();
+    env.alarmsClear.mockClear();
+
+    await controller.handleCommand({ type: "engine.launchLocal" });
+    await vi.advanceTimersByTimeAsync(4500);
+    await flush();
+
+    const snap = controller.getSnapshot();
+    expect(snap.localIwaLaunchState).toBe("not_installed");
+    expect(env.alarmsClear).toHaveBeenCalledWith(KEEPALIVE_ALARM_NAME);
+    const saved = env.storageLocal.get("tsproxyConfig") as {
+      localEngineDesiredRunning: boolean;
+      localEngineId: string | null;
+    };
+    expect(saved.localEngineDesiredRunning).toBe(false);
+    expect(saved.localEngineId).toBeNull();
+  });
+
+  it("engine.setProfileLabel persists label and reconnects remote WS transports without fail-closed", async () => {
+    const wsInstances: FakeWs[] = [];
+    class FakeWs {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = FakeWs.OPEN;
+      binaryType = "arraybuffer";
+      sent: Array<string | Uint8Array> = [];
+      closedWith: Array<{ code?: number; reason?: string }> = [];
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      constructor(public readonly url: string) {
+        wsInstances.push(this);
+      }
+      send(data: string | Uint8Array) {
+        this.sent.push(data);
+      }
+      close(code?: number, reason?: string) {
+        if (this.readyState === FakeWs.CLOSED) return;
+        this.readyState = FakeWs.CLOSED;
+        this.closedWith.push({ code, reason });
+        queueMicrotask(() => this.onclose?.({ code: code ?? 1000, reason: reason ?? "" } as CloseEvent));
+      }
+      emitMessage(data: string | ArrayBuffer) {
+        this.onmessage?.({ data } as MessageEvent);
+      }
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWs;
+
+    const secret = randomBytes(32);
+    const remoteRec = {
+      id: "rem-1",
+      clientId: "cid-1",
+      port: 61250,
+      secret: toBase64Url(secret),
+      label: "Host",
+      addedAt: Date.now(),
+    };
+    const env = createControllerEnv({
+      proxyMode: "default",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: null,
+      localEngineId: null,
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: false,
+      profileLabel: "Before Rename",
+      remoteEngines: { "rem-1": remoteRec },
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    // Complete initial WS handshake using real WebCrypto polled with real setTimeout
+    const ws1 = wsInstances[0]!;
+    const serverNonce = randomBytes(32);
+    ws1.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: remoteRec.id,
+        serverNonce: toBase64Url(serverNonce),
+      })
+    );
+    const waitReal = async (pred: () => boolean, label: string) => {
+      for (let i = 0; i < 2000; i++) {
+        if (pred()) return;
+        await new Promise<void>((r) => realSetTimeout(r, 1));
+      }
+      throw new Error(`timeout waiting for ${label}`);
+    };
+    await waitReal(() => ws1.sent.length >= 1, "auth frame sent");
+    const auth1 = JSON.parse(String(ws1.sent[0])) as { clientNonce: string; label: string };
+    expect(auth1.label).toBe("Before Rename");
+    const serverMac = await computeHandshakeMac(
+      fromBase64Url(remoteRec.secret),
+      "tsproxy-v1-server-auth",
+      fromBase64Url(auth1.clientNonce),
+      serverNonce,
+      remoteRec.id,
+      remoteRec.clientId
+    );
+    ws1.emitMessage(JSON.stringify({ type: "auth_ok", serverMac: toBase64Url(serverMac) }));
+    await waitReal(
+      () => controller.getSnapshot().engines.some((e) => e.id === "rem-1" && e.connected),
+      "remote engine connected"
+    );
+
+    await controller.handleCommand({ type: "engine.setProfileLabel", label: "After Rename" });
+    await flush();
+
+    expect(controller.getSnapshot().profileLabel).toBe("After Rename");
+    expect((env.storageLocal.get("tsproxyConfig") as { profileLabel: string }).profileLabel).toBe(
+      "After Rename"
+    );
+    expect(ws1.closedWith).toEqual([{ code: 1000, reason: "Label updated" }]);
+    expect(wsInstances).toHaveLength(2);
+    expect(controller.getSnapshot().failClosedAlert?.active).toBeFalsy();
+  });
+
+  it("stops auto-restarting after maxAttempts and restores persisted tunnel mode via init()", async () => {
+    // 1. Exhaust AutoRestartPolicy (3 attempts)
+    const env1 = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env1.chromeMock;
+    const c1 = new ProxyController();
+    await c1.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const iwa = env1.connectLocalIwa(80 + attempt);
+      iwa.emit({ type: "ANNOUNCE", status: makeStatus() });
+      await flush();
+      iwa.emitDisconnect();
+      // Grace window (2500ms) + max backoff (10_000ms)
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flush();
+    }
+    expect(env1.windowsCreate).toHaveBeenCalledTimes(3);
+    expect(c1.getSnapshot().lastError).toContain("Local IWA stopped unexpectedly multiple times");
+
+    // 2. init() with persisted tailnet mode + desired local engine asserts fail-closed at 3s and restarts at 4s + 1.5s
+    const env2 = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    (globalThis as { chrome?: unknown }).chrome = env2.chromeMock;
+    const c2 = new ProxyController();
+    await c2.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    expect(c2.getSnapshot().failClosedAlert?.active).toBeFalsy();
+    await vi.advanceTimersByTimeAsync(3000);
+    await flush();
+    expect(c2.getSnapshot().failClosedAlert?.active).toBe(true);
+    expect(env2.windowsCreate).not.toHaveBeenCalled();
+
+    // 4000ms init timer schedules auto-restart with 1500ms backoff
+    await vi.advanceTimersByTimeAsync(2500);
+    await flush();
+    expect(env2.windowsCreate).toHaveBeenCalledTimes(1);
   });
 });

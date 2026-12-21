@@ -55,15 +55,30 @@ function createMockChrome() {
     },
   };
 
-  function connectMockPort(windowId = 42): MockPort {
+  function connectMockPort(
+    windowIdOrOpts:
+      | number
+      | { windowId?: number; origin?: string | null; omitSender?: boolean; name?: string } = 42
+  ): MockPort {
+    const opts =
+      typeof windowIdOrOpts === "number" ? { windowId: windowIdOrOpts } : windowIdOrOpts;
+    const windowId = opts.windowId ?? 42;
+    const origin = opts.origin === undefined ? TEST_IWA_ORIGIN : opts.origin;
+    const name = opts.name ?? "tsproxy-admin";
+    const sender = opts.omitSender
+      ? undefined
+      : {
+          ...(origin !== null ? { origin } : {}),
+          tab: { windowId },
+        };
     const msgListeners: Array<(msg: unknown) => void> = [];
     const discListeners: Array<() => void> = [];
     const mock: MockPort = {
       posted: [],
       disconnectCalls: 0,
       port: {
-        name: "tsproxy-admin",
-        sender: { origin: TEST_IWA_ORIGIN, tab: { windowId } },
+        name,
+        sender,
         onMessage: {
           addListener(fn: (msg: unknown) => void) {
             msgListeners.push(fn);
@@ -420,5 +435,123 @@ describe("LocalPortTransport liveness and crash recovery", () => {
     expect(env.chromeMock.windows.remove).toHaveBeenCalledWith(123);
     expect(res.ok).toBe(true);
     expect(env.windowsCreated).toHaveLength(1);
+  });
+
+  it("rejects and disconnects external ports with spoofed origin, missing sender, or wrong name", () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected,
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+
+    const badOrigin = env.connectMockPort({ origin: "https://evil.example" });
+    const missingOrigin = env.connectMockPort({ origin: null });
+    const missingSender = env.connectMockPort({ omitSender: true });
+    const badName = env.connectMockPort({ name: "other-port" });
+
+    expect(badOrigin.disconnectCalls).toBe(1);
+    expect(missingOrigin.disconnectCalls).toBe(1);
+    expect(missingSender.disconnectCalls).toBe(1);
+    expect(badName.disconnectCalls).toBe(1);
+    expect(transport.isConnected()).toBe(false);
+    expect(onDisconnected).not.toHaveBeenCalled();
+  });
+
+  it("replaces a previous valid port cleanly on reconnect without firing onDisconnected", () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onDisconnected = vi.fn();
+
+    const transport = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected,
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+
+    const port1 = env.connectMockPort(10);
+    const port2 = env.connectMockPort(20);
+
+    expect(port1.disconnectCalls).toBe(1);
+    expect(port2.disconnectCalls).toBe(0);
+    expect(transport.isConnected()).toBe(true);
+    expect(transport.getWindowId()).toBe(20);
+    expect(onDisconnected).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates concurrent launches, times out blank windows, and handles windows.create errors", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onLaunchStateChange = vi.fn();
+    const onLaunchNotInstalled = vi.fn();
+
+    const transport = new LocalPortTransport(
+      TEST_IWA_ORIGIN,
+      {
+        onAnnounce: vi.fn(),
+        onStatusUpdate: vi.fn(),
+        onDisconnected: vi.fn(),
+        onLaunchStateChange,
+        onLaunchNotInstalled,
+      },
+      { launchVerifyTimeoutMs: 500 }
+    );
+
+    const first = await transport.launchOrFocusIwa();
+    const second = await transport.launchOrFocusIwa();
+    expect(first).toEqual({ ok: true, windowId: 100 });
+    expect(second).toEqual({ ok: true, windowId: 100 });
+    expect(env.windowsCreated).toHaveLength(1);
+    expect(onLaunchStateChange).toHaveBeenCalledWith("launching");
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(env.windowsRemoved).toEqual([100]);
+    expect(transport.getLaunchState()).toBe("not_installed");
+    expect(onLaunchStateChange).toHaveBeenCalledWith("not_installed");
+    expect(onLaunchNotInstalled).toHaveBeenCalledTimes(1);
+
+    // windows.create throwing also marks not_installed cleanly (reset from prior not_installed state first)
+    transport.clearLaunchState();
+    onLaunchNotInstalled.mockClear();
+    onLaunchStateChange.mockClear();
+    env.chromeMock.windows.create.mockRejectedValueOnce(new Error("IWA missing"));
+    const failed = await transport.launchOrFocusIwa();
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toContain("IWA missing");
+    expect(onLaunchStateChange).toHaveBeenCalledWith("not_installed");
+    expect(onLaunchNotInstalled).toHaveBeenCalledTimes(1);
+  });
+
+  it("minimizeIwa updates window state, tracks wasLastWindowMinimized, and handles missing/failing windows", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const transport = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+
+    // No tracked window
+    expect(await transport.minimizeIwa()).toBe(false);
+    expect(transport.wasLastWindowMinimized()).toBe(false);
+
+    env.connectMockPort(33);
+    expect(await transport.minimizeIwa()).toBe(true);
+    expect(env.chromeMock.windows.update).toHaveBeenCalledWith(33, { state: "minimized" });
+    expect(transport.wasLastWindowMinimized()).toBe(true);
+
+    // Rejection returns false
+    env.chromeMock.windows.update.mockRejectedValueOnce(new Error("window gone"));
+    expect(await transport.minimizeIwa()).toBe(false);
   });
 });

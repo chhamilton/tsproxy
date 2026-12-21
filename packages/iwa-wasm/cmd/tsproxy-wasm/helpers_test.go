@@ -5,7 +5,12 @@ import (
 	"slices"
 	"testing"
 
+	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tsconst"
+	"tailscale.com/types/views"
 )
 
 func TestValidateDialTarget(t *testing.T) {
@@ -144,5 +149,117 @@ func TestDiffSortedLocalIPs(t *testing.T) {
 	third, changed := diffSortedLocalIPs(first, []netip.Addr{v6, v4New})
 	if !changed || !slices.Equal(third, []netip.Addr{v4New, v6}) {
 		t.Fatalf("swap got (%v, %v)", third, changed)
+	}
+}
+
+func TestToIpnPrefs(t *testing.T) {
+	exitID := "  nExit123  "
+	p := toIpnPrefs(wasmPrefsInput{
+		ControlURL:   "  https://controlplane.tailscale.com/ ",
+		Hostname:     "  chromebook-iwa  ",
+		ExitNodeID:   &exitID,
+		AllowLan:     true,
+		AcceptDns:    false,
+		AcceptRoutes: true,
+	})
+	if p.ControlURL != ipn.DefaultControlURL {
+		t.Fatalf("ControlURL got %q, want %q", p.ControlURL, ipn.DefaultControlURL)
+	}
+	if p.Hostname != "chromebook-iwa" {
+		t.Fatalf("Hostname got %q", p.Hostname)
+	}
+	if !p.WantRunning || !p.RouteAll || p.CorpDNS || !p.ExitNodeAllowLANAccess {
+		t.Fatalf("unexpected bool prefs: WantRunning=%v RouteAll=%v CorpDNS=%v AllowLAN=%v", p.WantRunning, p.RouteAll, p.CorpDNS, p.ExitNodeAllowLANAccess)
+	}
+	if p.ExitNodeID != tailcfg.StableNodeID("nExit123") {
+		t.Fatalf("ExitNodeID got %q", p.ExitNodeID)
+	}
+
+	pNil := toIpnPrefs(wasmPrefsInput{
+		ControlURL: "https://hs.example.org",
+		Hostname:   "node",
+		ExitNodeID: nil,
+	})
+	if pNil.ControlURL != "https://hs.example.org" || pNil.ExitNodeID != "" {
+		t.Fatalf("nil exit node prefs got ControlURL=%q ExitNodeID=%q", pNil.ControlURL, pNil.ExitNodeID)
+	}
+}
+
+func TestConvertPeerStatus(t *testing.T) {
+	routes := views.SliceOf([]netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/0"),
+		netip.MustParsePrefix("::/0"),
+		netip.MustParsePrefix("192.168.10.0/24"),
+	})
+	tags := views.SliceOf([]string{"tag:server", "tag:prod"})
+	got := convertPeerStatus(&ipnstate.PeerStatus{
+		ID:             tailcfg.StableNodeID("n1"),
+		HostName:       "raw-host",
+		DNSName:        "nas.tail-test.ts.net.",
+		TailscaleIPs:   []netip.Addr{netip.MustParseAddr("100.64.0.5")},
+		OS:             "linux",
+		Online:         true,
+		ExitNodeOption: true,
+		ExitNode:       false,
+		PrimaryRoutes:  &routes,
+		Tags:           &tags,
+		CurAddr:        "198.51.100.10:41641",
+		Relay:          "nyc",
+		LastProtocol:   "wireguard",
+	}, true)
+
+	if got.DNSName != "nas.tail-test.ts.net" {
+		t.Fatalf("DNSName got %q", got.DNSName)
+	}
+	if !slices.Equal(got.PrimaryRoutes, []string{"192.168.10.0/24"}) {
+		t.Fatalf("PrimaryRoutes got %v", got.PrimaryRoutes)
+	}
+	if !slices.Equal(got.Tags, []string{"tag:server", "tag:prod"}) {
+		t.Fatalf("Tags got %v", got.Tags)
+	}
+	if got.Protocol != "wireguard" || !got.PQCapable {
+		t.Fatalf("Protocol=%q PQCapable=%v", got.Protocol, got.PQCapable)
+	}
+
+	// Explicit Protocol wins over LastProtocol; nil routes/tags yield empty slices
+	minimal := convertPeerStatus(&ipnstate.PeerStatus{
+		ID:           tailcfg.StableNodeID("n2"),
+		Protocol:     "wg-v2",
+		LastProtocol: "old",
+	}, false)
+	if minimal.Protocol != "wg-v2" || len(minimal.PrimaryRoutes) != 0 || minimal.Tags != nil {
+		t.Fatalf("minimal got %+v", minimal)
+	}
+}
+
+func TestHasTransportRecoveryWarning(t *testing.T) {
+	if !hasTransportRecoveryWarning(ipn.Stopped, nil) {
+		t.Fatal("expected Stopped state to trigger recovery")
+	}
+	if hasTransportRecoveryWarning(ipn.Running, nil) {
+		t.Fatal("expected Running with nil health state to be healthy")
+	}
+	unrelated := &health.State{
+		Warnings: map[health.WarnableCode]health.UnhealthyState{
+			tsconst.HealthWarnableIsUsingUnstableVersion: {},
+		},
+	}
+	if hasTransportRecoveryWarning(ipn.Running, unrelated) {
+		t.Fatal("expected unrelated warning not to trigger recovery")
+	}
+
+	for _, code := range []health.WarnableCode{
+		tsconst.HealthWarnableNotInMapPoll,
+		tsconst.HealthWarnableNoDERPConnection,
+		tsconst.HealthWarnableDERPTimedOut,
+		tsconst.HealthWarnableMapResponseTimeout,
+		tsconst.HealthWarnableNetworkStatus,
+	} {
+		hs := &health.State{
+			Warnings: map[health.WarnableCode]health.UnhealthyState{code: {}},
+		}
+		if !hasTransportRecoveryWarning(ipn.Running, hs) {
+			t.Errorf("expected %s to trigger recovery", code)
+		}
 	}
 }

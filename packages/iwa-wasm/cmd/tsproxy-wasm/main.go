@@ -22,12 +22,10 @@ import (
 	"time"
 
 	"tailscale.com/control/controlclient"
-	"tailscale.com/health"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal"
-	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/tsdial"
@@ -125,32 +123,6 @@ func makePromise(f func() (any, error)) js.Value {
 	})
 	defer handler.Release() // Promise executor runs synchronously before New() returns.
 	return js.Global().Get("Promise").New(handler)
-}
-
-type wasmPrefsInput struct {
-	ControlURL   string  `json:"controlUrl"`
-	Hostname     string  `json:"hostname"`
-	ExitNodeID   *string `json:"exitNodeId"`
-	AllowLan     bool    `json:"allowLan"`
-	AcceptDns    bool    `json:"acceptDns"`
-	AcceptRoutes bool    `json:"acceptRoutes"`
-}
-
-type wasmPeerInfo struct {
-	ID             string   `json:"id"`
-	HostName       string   `json:"hostName"`
-	DNSName        string   `json:"dnsName"`
-	TailscaleIPs   []string `json:"tailscaleIps"`
-	OS             string   `json:"os"`
-	Online         bool     `json:"online"`
-	ExitNodeOption bool     `json:"exitNodeOption"`
-	ExitNodeActive bool     `json:"exitNodeActive"`
-	PrimaryRoutes  []string `json:"primaryRoutes"`
-	Tags           []string `json:"tags,omitempty"`
-	CurAddr        string   `json:"curAddr,omitempty"`
-	Relay          string   `json:"relay,omitempty"`
-	Protocol       string   `json:"protocol,omitempty"`
-	PQCapable      bool     `json:"pqCapable,omitempty"`
 }
 
 type wasmExitNodeRef struct {
@@ -601,20 +573,6 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	return out, nil
 }
 
-func toIpnPrefs(in wasmPrefsInput) *ipn.Prefs {
-	p := ipn.NewPrefs()
-	p.ControlURL = normalizeControlURL(in.ControlURL)
-	p.Hostname = strings.TrimSpace(in.Hostname)
-	p.WantRunning = true
-	p.RouteAll = in.AcceptRoutes
-	p.CorpDNS = in.AcceptDns
-	p.ExitNodeAllowLANAccess = in.AllowLan
-	if in.ExitNodeID != nil {
-		p.ExitNodeID = tailcfg.StableNodeID(strings.TrimSpace(*in.ExitNodeID))
-	}
-	return p
-}
-
 func (e *wasmEngine) applyPrefs(in wasmPrefsInput) error {
 	nextControl := normalizeControlURL(in.ControlURL)
 	curPrefs := e.lb.Prefs()
@@ -932,72 +890,12 @@ func (e *wasmEngine) buildSnapshot() wasmSnapshot {
 	}
 }
 
-func convertPeerStatus(p *ipnstate.PeerStatus, pqCapable bool) wasmPeerInfo {
-	ips := make([]string, 0, len(p.TailscaleIPs))
-	for _, addr := range p.TailscaleIPs {
-		ips = append(ips, addr.String())
-	}
-
-	routes := make([]string, 0)
-	if p.PrimaryRoutes != nil {
-		for _, r := range p.PrimaryRoutes.All() {
-			if r.Bits() == 0 {
-				continue // Exclude 0.0.0.0/0 and ::/0 default exit routes from subnet list.
-			}
-			routes = append(routes, r.String())
-		}
-	}
-
-	var tags []string
-	if p.Tags != nil && p.Tags.Len() > 0 {
-		tags = make([]string, 0, p.Tags.Len())
-		for _, t := range p.Tags.All() {
-			tags = append(tags, t)
-		}
-	}
-
-	return wasmPeerInfo{
-		ID:             string(p.ID),
-		HostName:       p.HostName,
-		DNSName:        strings.TrimSuffix(p.DNSName, "."),
-		TailscaleIPs:   ips,
-		OS:             p.OS,
-		Online:         p.Online,
-		ExitNodeOption: p.ExitNodeOption,
-		ExitNodeActive: p.ExitNode,
-		PrimaryRoutes:  routes,
-		Tags:           tags,
-		CurAddr:        p.CurAddr,
-		Relay:          p.Relay,
-		Protocol:       cmp.Or(p.Protocol, p.LastProtocol),
-		PQCapable:      pqCapable,
-	}
-}
-
 func (e *wasmEngine) needsTransportRecovery() bool {
-	if e.lb.State() != ipn.Running {
-		return true
-	}
 	ht := e.lb.HealthTracker()
 	if ht == nil {
-		return false
+		return hasTransportRecoveryWarning(e.lb.State(), nil)
 	}
-	hs := ht.CurrentState()
-	if hs == nil {
-		return false
-	}
-	for _, code := range []health.WarnableCode{
-		tsconst.HealthWarnableNotInMapPoll,
-		tsconst.HealthWarnableNoDERPConnection,
-		tsconst.HealthWarnableDERPTimedOut,
-		tsconst.HealthWarnableMapResponseTimeout,
-		tsconst.HealthWarnableNetworkStatus,
-	} {
-		if _, ok := hs.Warnings[code]; ok {
-			return true
-		}
-	}
-	return false
+	return hasTransportRecoveryWarning(e.lb.State(), ht.CurrentState())
 }
 
 func (e *wasmEngine) refreshNetwork(reason string, forceReset bool) (string, error) {

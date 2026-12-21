@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EngineStatus, defaultTailscalePrefs } from "@tsproxy/shared";
 import { createInitialPreflight } from "../src/background/preflight.js";
 import { App } from "../src/popup/App.js";
+import { NodeCopyControls } from "../src/popup/components/NodeCopyControls.js";
+import { SettingsTab } from "../src/popup/components/SettingsTab.js";
 import { SharingTab } from "../src/popup/components/SharingTab.js";
 import { StatusTab } from "../src/popup/components/StatusTab.js";
 import { openOrCopyChromeUrl, writeClipboardText } from "../src/popup/utils.js";
@@ -524,5 +526,346 @@ describe("Popup utilities and Preact components", () => {
     await setQuery("pq");
     expect(container.textContent).toContain("nas-alpha");
     expect(container.textContent).not.toContain("web-beta");
+  });
+
+  it("SettingsTab handles theme, fail-safe, recheck, prefs normalization, and two-step logout", async () => {
+    vi.useFakeTimers();
+    const onNotice = vi.fn();
+    const onError = vi.fn();
+    const onOpenInstallGuide = vi.fn();
+    const localAdmin: ManagedEngineView = {
+      id: "local-1",
+      label: "Local IWA",
+      role: "admin",
+      connected: true,
+      authError: null,
+      status: makeStatus({
+        appVersion: "0.4.0",
+        prefs: {
+          ...defaultTailscalePrefs(),
+          controlUrl: "https://controlplane.tailscale.com/",
+          hostname: "my-chromebook",
+          directUdp: true,
+        },
+      }),
+    };
+    const snap = makeSnapshot({ engines: [localAdmin] });
+    const mock = installChromeMock(snap);
+
+    render(
+      <SettingsTab
+        snapshot={snap}
+        localAdminEngine={localAdmin}
+        onOpenInstallGuide={onOpenInstallGuide}
+        onNotice={onNotice}
+        onError={onError}
+      />,
+      container
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    await flush();
+
+    // Version mismatch warning
+    expect(container.textContent).toContain("IWA v0.4.0 (mismatch)");
+
+    // Appearance theme toggle
+    const themeBtns = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Theme"] button')];
+    themeBtns.find((b) => b.textContent?.trim() === "Dark")!.click();
+    await flush();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(localStorage.getItem("tsproxy-theme")).toBe("dark");
+    expect(mock.commands).toContainEqual({ type: "ui.setTheme", theme: "dark" });
+
+    // Fail-safe radio toggle
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[name="failsafe"]')];
+    radios[1]!.click();
+    radios[1]!.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+    expect(mock.commands).toContainEqual({ type: "proxy.setFailSafeMode", mode: "fail_open" });
+
+    // Preflight re-check
+    const recheckBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Re-check"
+    )!;
+    recheckBtn.click();
+    await flush();
+    expect(mock.commands).toContainEqual({ type: "preflight.recheck" });
+
+    // Save node prefs (default controlUrl normalized to "", hostname trimmed, directUdp toggled)
+    const prefsForm = container.querySelector<HTMLFormElement>("form.card")!;
+    const textInputs = [...prefsForm.querySelectorAll<HTMLInputElement>('input[type="text"]')];
+    textInputs[0]!.value = "My Personal Engine";
+    textInputs[0]!.dispatchEvent(new Event("input", { bubbles: true }));
+    textInputs[1]!.value = "  my-box  ";
+    textInputs[1]!.dispatchEvent(new Event("input", { bubbles: true }));
+    const directUdpCheckbox = [...prefsForm.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].at(-1)!;
+    directUdpCheckbox.checked = false;
+    directUdpCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(20);
+    await flush();
+
+    prefsForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.advanceTimersByTimeAsync(20);
+    await flush();
+    expect(mock.commands).toContainEqual({
+      type: "engine.adminRpc",
+      req: { method: "engine.setLabel", params: { label: "My Personal Engine" } },
+    });
+    expect(mock.commands).toContainEqual({
+      type: "engine.adminRpc",
+      req: {
+        method: "engine.setPrefs",
+        params: {
+          controlUrl: "",
+          hostname: "my-box",
+          acceptDns: true,
+          acceptRoutes: true,
+          allowLan: true,
+          directUdp: false,
+        },
+      },
+    });
+    expect(onNotice).toHaveBeenCalledWith("Saved node preferences.");
+
+    // Two-step logout: resets after 4s if unconfirmed
+    const logoutBtn = () =>
+      [...prefsForm.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        /Log Out/.test(b.textContent ?? "")
+      )!;
+    expect(logoutBtn().textContent?.trim()).toBe("Log Out");
+    logoutBtn().click();
+    await flush();
+    expect(logoutBtn().textContent?.trim()).toBe("Confirm Log Out");
+    expect(mock.commands.some((c) => c.type === "engine.adminRpc" && c.req.method === "engine.logout")).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    await flush();
+    expect(logoutBtn().textContent?.trim()).toBe("Log Out");
+
+    // Click twice to confirm logout
+    logoutBtn().click();
+    await flush();
+    logoutBtn().click();
+    await flush();
+    expect(mock.commands).toContainEqual({
+      type: "engine.adminRpc",
+      req: { method: "engine.logout" },
+    });
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("SettingsTab validates SSH relay port, rolls back toggle on RPC error, and shows disconnected fallback", async () => {
+    const onNotice = vi.fn();
+    const onError = vi.fn();
+    let rejectToggle = true;
+
+    const localAdmin: ManagedEngineView = {
+      id: "local-1",
+      label: "Local IWA",
+      role: "admin",
+      connected: true,
+      authError: null,
+      status: makeStatus({
+        sshRelayConfig: { enabled: false, port: 65020 },
+        sshRelayDiag: {
+          enabled: false,
+          listening: false,
+          port: 65020,
+          activeSessions: 0,
+          totalSessions: 0,
+          lastRoute: null,
+          lastReject: null,
+          lastError: null,
+        },
+      }),
+    };
+    const snap = makeSnapshot({ engines: [localAdmin] });
+    const mock = installChromeMock(snap);
+    const origSendMessage = (globalThis.chrome as { runtime: { sendMessage: typeof chrome.runtime.sendMessage } }).runtime.sendMessage;
+    (globalThis.chrome as { runtime: { sendMessage: ReturnType<typeof vi.fn> } }).runtime.sendMessage = vi.fn(
+      async (raw: PopupCommand) => {
+        mock.commands.push(raw);
+        if (
+          raw.type === "engine.adminRpc" &&
+          raw.req.method === "sshRelay.setConfig" &&
+          "enabled" in raw.req.params &&
+          rejectToggle
+        ) {
+          return { ok: false, error: "bind denied" };
+        }
+        if (raw.type === "engine.adminRpc" && raw.req.method === "sshRelay.setConfig") {
+          return {
+            ok: true,
+            data: {
+              config: { enabled: false, port: raw.req.params.port ?? 65020 },
+              diag: {
+                enabled: false,
+                listening: false,
+                port: raw.req.params.port ?? 65020,
+                activeSessions: 0,
+                totalSessions: 0,
+                lastRoute: null,
+                lastReject: null,
+                lastError: null,
+              },
+            },
+          };
+        }
+        return origSendMessage(raw);
+      }
+    );
+
+    render(
+      <SettingsTab
+        snapshot={snap}
+        localAdminEngine={localAdmin}
+        onOpenInstallGuide={vi.fn()}
+        onNotice={onNotice}
+        onError={onError}
+      />,
+      container
+    );
+    await flush();
+
+    // Toggle SSH relay -> RPC fails -> checkbox rolls back and error reported
+    const relayCheckbox = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((el) =>
+      el.parentElement?.textContent?.includes("Corp Relay v4")
+    )!;
+    expect(relayCheckbox.checked).toBe(false);
+    relayCheckbox.checked = true;
+    relayCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+    expect(onError).toHaveBeenCalledWith("bind denied");
+    expect(relayCheckbox.checked).toBe(false);
+    rejectToggle = false;
+
+    // Also flush state commit after toggling port editor open
+    const changePortBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Change port"
+    )!;
+    changePortBtn.click();
+    await flushEffects();
+
+    const portInput = container.querySelector<HTMLInputElement>('input[aria-label="SSH Relay Port"]')!;
+    const portForm = portInput.closest("form")!;
+    const countBeforeInvalid = mock.commands.length;
+
+    portInput.value = "80";
+    portInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushEffects();
+    portForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushEffects();
+    portInput.value = "70000";
+    portInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushEffects();
+    portForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushEffects();
+    expect(mock.commands).toHaveLength(countBeforeInvalid);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("SSH relay port must be an integer"));
+
+    // Valid port 65022 dispatches sshRelay.setConfig and closes editor
+    portInput.value = "65022";
+    portInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushEffects();
+    portForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushEffects();
+    expect(mock.commands).toContainEqual({
+      type: "engine.adminRpc",
+      req: { method: "sshRelay.setConfig", params: { port: 65022 } },
+    });
+    expect(container.querySelector('input[aria-label="SSH Relay Port"]')).toBeNull();
+    expect(onNotice).toHaveBeenCalledWith("SSH relay port saved (127.0.0.1:65022).");
+
+    // Disconnected fallback card
+    const offlineSnap = makeSnapshot({
+      engines: [
+        {
+          id: "local-1",
+          label: "Local IWA",
+          role: "admin",
+          connected: false,
+          authError: null,
+          status: null,
+        },
+      ],
+    });
+    render(
+      <SettingsTab
+        snapshot={offlineSnap}
+        localAdminEngine={offlineSnap.engines[0]}
+        onOpenInstallGuide={vi.fn()}
+        onNotice={onNotice}
+        onError={onError}
+      />,
+      container
+    );
+    await flush();
+    expect(container.textContent).toContain("Launch the same-profile IWA to configure Control Server URL");
+  });
+
+  it("NodeCopyControls copies primary addresses and expands/copies from multi-address menu", async () => {
+    const onCopy = vi.fn();
+    const onToggleExpand = vi.fn();
+    const node = {
+      hostName: "raw-host",
+      dnsName: "nas.tail.ts.net",
+      tailscaleIps: ["100.64.0.10", "fd7a:115c:a1e0::10"],
+    };
+
+    render(
+      <NodeCopyControls
+        nodeKey="p1"
+        nodeName="nas"
+        node={node}
+        expanded={false}
+        onToggleExpand={onToggleExpand}
+        copiedId={null}
+        onCopy={onCopy}
+      />,
+      container
+    );
+
+    const ipBtn = container.querySelector<HTMLButtonElement>(".copy-btn-ip")!;
+    const hostBtn = container.querySelector<HTMLButtonElement>(".copy-btn-host")!;
+    const moreBtn = container.querySelector<HTMLButtonElement>(".copy-more-btn")!;
+
+    ipBtn.click();
+    expect(onCopy).toHaveBeenLastCalledWith("p1:inline:ipv4:100.64.0.10", "100.64.0.10", "100.64.0.10");
+
+    hostBtn.click();
+    expect(onCopy).toHaveBeenLastCalledWith(
+      "p1:inline:fqdn:nas.tail.ts.net",
+      "nas.tail.ts.net",
+      "nas.tail.ts.net"
+    );
+
+    moreBtn.click();
+    expect(onToggleExpand).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".copy-menu")).toBeNull();
+
+    // Expanded state shows all addresses including IPv6 and marks copied row
+    render(
+      <NodeCopyControls
+        nodeKey="p1"
+        nodeName="nas"
+        node={node}
+        expanded={true}
+        onToggleExpand={onToggleExpand}
+        copiedId="p1:menu:ipv6:fd7a:115c:a1e0::10"
+        onCopy={onCopy}
+      />,
+      container
+    );
+    const menuRows = [...container.querySelectorAll<HTMLButtonElement>(".copy-menu-row")];
+    expect(menuRows.length).toBeGreaterThanOrEqual(3);
+    const v6Row = menuRows.find((r) => r.textContent?.includes("fd7a:115c:a1e0::10"))!;
+    expect(v6Row.className).toContain("copied");
+    expect(v6Row.textContent).toContain("Copied");
+    v6Row.click();
+    expect(onCopy).toHaveBeenLastCalledWith(
+      "p1:menu:ipv6:fd7a:115c:a1e0::10",
+      "fd7a:115c:a1e0::10",
+      "fd7a:115c:a1e0::10"
+    );
   });
 });

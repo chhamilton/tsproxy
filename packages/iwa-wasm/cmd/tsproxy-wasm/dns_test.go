@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -254,5 +257,234 @@ func TestSearchDomainsFromNetmap(t *testing.T) {
 	want := []dnsname.FQDN{"corp.example.", "tail-test.ts.net."}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func makePipeTCPDNSServer(t *testing.T, handler func(q dnsmessage.Question) ([]byte, bool)) tcpDialFunc {
+	t.Helper()
+	return func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+		clientConn, serverConn := net.Pipe()
+		go func() {
+			defer serverConn.Close()
+			var lenBuf [2]byte
+			if _, err := io.ReadFull(serverConn, lenBuf[:]); err != nil {
+				return
+			}
+			qLen := binary.BigEndian.Uint16(lenBuf[:])
+			qBuf := make([]byte, qLen)
+			if _, err := io.ReadFull(serverConn, qBuf); err != nil {
+				return
+			}
+			var parser dnsmessage.Parser
+			if _, err := parser.Start(qBuf); err != nil {
+				return
+			}
+			q, err := parser.Question()
+			if err != nil {
+				return
+			}
+			resp, rawFrame := handler(q)
+			if rawFrame {
+				_, _ = serverConn.Write(resp)
+				return
+			}
+			frame := make([]byte, 2+len(resp))
+			binary.BigEndian.PutUint16(frame[:2], uint16(len(resp)))
+			copy(frame[2:], resp)
+			_, _ = serverConn.Write(frame)
+		}()
+		return clientConn, nil
+	}
+}
+
+func TestQuerySingleTCPDNS(t *testing.T) {
+	resolver := netip.MustParseAddrPort("1.1.1.1:53")
+	fqdn := dnsname.FQDN("app.example.")
+
+	// 1. Valid A round-trip
+	dialA := makePipeTCPDNSServer(t, func(q dnsmessage.Question) ([]byte, bool) {
+		if q.Type != dnsmessage.TypeA || q.Name.String() != "app.example." {
+			t.Errorf("unexpected question: %+v", q)
+		}
+		return buildTestDNSResponse(t, dnsmessage.RCodeSuccess, "app.example.", dnsmessage.TypeA, func(b *dnsmessage.Builder) error {
+			n, _ := dnsmessage.NewName("app.example.")
+			return b.AResource(dnsmessage.ResourceHeader{Name: n, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{203, 0, 113, 5}})
+		}), false
+	})
+	ips, err := querySingleTCPDNS(context.Background(), dialA, resolver, fqdn, dnsmessage.TypeA)
+	if err != nil || !slices.Equal(ips, []netip.Addr{netip.MustParseAddr("203.0.113.5")}) {
+		t.Fatalf("valid A got (%v, %v)", ips, err)
+	}
+
+	// 2. Valid AAAA round-trip
+	dialAAAA := makePipeTCPDNSServer(t, func(q dnsmessage.Question) ([]byte, bool) {
+		return buildTestDNSResponse(t, dnsmessage.RCodeSuccess, "app.example.", dnsmessage.TypeAAAA, func(b *dnsmessage.Builder) error {
+			n, _ := dnsmessage.NewName("app.example.")
+			return b.AAAAResource(dnsmessage.ResourceHeader{Name: n, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AAAAResource{AAAA: netip.MustParseAddr("2001:db8::5").As16()})
+		}), false
+	})
+	ips, err = querySingleTCPDNS(context.Background(), dialAAAA, resolver, fqdn, dnsmessage.TypeAAAA)
+	if err != nil || !slices.Equal(ips, []netip.Addr{netip.MustParseAddr("2001:db8::5")}) {
+		t.Fatalf("valid AAAA got (%v, %v)", ips, err)
+	}
+
+	// 3. Zero-length TCP DNS response error
+	dialZero := makePipeTCPDNSServer(t, func(dnsmessage.Question) ([]byte, bool) {
+		return []byte{0x00, 0x00}, true
+	})
+	if _, err := querySingleTCPDNS(context.Background(), dialZero, resolver, fqdn, dnsmessage.TypeA); err == nil {
+		t.Fatal("expected error for zero-length TCP DNS response")
+	}
+
+	// 4. Truncated EOF response error
+	dialEOF := makePipeTCPDNSServer(t, func(dnsmessage.Question) ([]byte, bool) {
+		return []byte{0x00, 0x20, 0x01, 0x02}, true
+	})
+	if _, err := querySingleTCPDNS(context.Background(), dialEOF, resolver, fqdn, dnsmessage.TypeA); err == nil {
+		t.Fatal("expected error for truncated TCP DNS response")
+	}
+
+	// 5. SERVFAIL response error
+	dialSF := makePipeTCPDNSServer(t, func(dnsmessage.Question) ([]byte, bool) {
+		return buildTestDNSResponse(t, dnsmessage.RCodeServerFailure, "app.example.", dnsmessage.TypeA, nil), false
+	})
+	if _, err := querySingleTCPDNS(context.Background(), dialSF, resolver, fqdn, dnsmessage.TypeA); err == nil {
+		t.Fatal("expected error for SERVFAIL")
+	}
+
+	// 6. Dial error propagation
+	dialErr := errors.New("tcp dial refused")
+	_, err = querySingleTCPDNS(context.Background(), func(context.Context, netip.AddrPort) (net.Conn, error) {
+		return nil, dialErr
+	}, resolver, fqdn, dnsmessage.TypeA)
+	if !errors.Is(err, dialErr) {
+		t.Fatalf("expected %v, got %v", dialErr, err)
+	}
+}
+
+func TestQueryViaExitNodeTCP(t *testing.T) {
+	fqdn := dnsname.FQDN("public.example.")
+	var dialed []string
+
+	// Fallback from 1.1.1.1:53 failure to 8.8.8.8:53 success
+	fallbackDial := func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+		dialed = append(dialed, addr.String())
+		if addr.Addr().String() == "1.1.1.1" {
+			return nil, errors.New("primary unreachable")
+		}
+		return makePipeTCPDNSServer(t, func(q dnsmessage.Question) ([]byte, bool) {
+			return buildTestDNSResponse(t, dnsmessage.RCodeSuccess, "public.example.", q.Type, func(b *dnsmessage.Builder) error {
+				if q.Type != dnsmessage.TypeA {
+					return nil
+				}
+				n, _ := dnsmessage.NewName("public.example.")
+				return b.AResource(dnsmessage.ResourceHeader{Name: n, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{198, 51, 100, 9}})
+			}), false
+		})(ctx, addr)
+	}
+	ips, err := queryViaExitNodeTCP(context.Background(), fallbackDial, fqdn, "ip4")
+	if err != nil || !slices.Equal(ips, []netip.Addr{netip.MustParseAddr("198.51.100.9")}) {
+		t.Fatalf("fallback got (%v, %v)", ips, err)
+	}
+	if !slices.Contains(dialed, "1.1.1.1:53") || !slices.Contains(dialed, "8.8.8.8:53") {
+		t.Fatalf("expected both resolvers dialed, got %v", dialed)
+	}
+
+	// Both fail -> returns error
+	bothFail := func(context.Context, netip.AddrPort) (net.Conn, error) {
+		return nil, errors.New("exit down")
+	}
+	if _, err := queryViaExitNodeTCP(context.Background(), bothFail, fqdn, "ip4"); err == nil {
+		t.Fatal("expected error when both exit resolvers fail")
+	}
+}
+
+func TestResolveHostIPsWithDeps(t *testing.T) {
+	// Empty host returns IsNotFound
+	_, err := resolveHostIPsWithDeps(context.Background(), resolveHostDeps{}, "tcp", "   ")
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+		t.Fatalf("empty host got %v", err)
+	}
+
+	// Literal IPv4 / bracketed IPv6 / IPv4-mapped / family mismatch
+	ips, err := resolveHostIPsWithDeps(context.Background(), resolveHostDeps{}, "tcp4", "::ffff:100.64.0.7")
+	if err != nil || !slices.Equal(ips, []netip.Addr{netip.MustParseAddr("100.64.0.7")}) {
+		t.Fatalf("mapped v4 got (%v, %v)", ips, err)
+	}
+	ips, err = resolveHostIPsWithDeps(context.Background(), resolveHostDeps{}, "tcp6", "[fd7a:115c:a1e0::7]")
+	if err != nil || !slices.Equal(ips, []netip.Addr{netip.MustParseAddr("fd7a:115c:a1e0::7")}) {
+		t.Fatalf("bracketed v6 got (%v, %v)", ips, err)
+	}
+	if _, err := resolveHostIPsWithDeps(context.Background(), resolveHostDeps{}, "tcp4", "fd7a:115c:a1e0::7"); err == nil {
+		t.Fatal("expected family mismatch for tcp4 with v6 literal")
+	}
+	if _, err := resolveHostIPsWithDeps(context.Background(), resolveHostDeps{}, "tcp6", "100.64.0.7"); err == nil {
+		t.Fatal("expected family mismatch for tcp6 with v4 literal")
+	}
+
+	// Multi-candidate search domain resolution after NXDOMAIN
+	nm := &netmap.NetworkMap{
+		DNS: tailcfg.DNSConfig{Domains: []string{"tail-test.ts.net", "corp.example"}},
+	}
+	var queried []string
+	deps := resolveHostDeps{
+		netMap: nm,
+		queryDNS: func(_ context.Context, name string, qtype dnsmessage.Type) ([]byte, error) {
+			if qtype == dnsmessage.TypeA {
+				queried = append(queried, name)
+			}
+			if name == "app.corp.example" && qtype == dnsmessage.TypeA {
+				return buildTestDNSResponse(t, dnsmessage.RCodeSuccess, "app.corp.example.", dnsmessage.TypeA, func(b *dnsmessage.Builder) error {
+					n, _ := dnsmessage.NewName("app.corp.example.")
+					return b.AResource(dnsmessage.ResourceHeader{Name: n, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{10, 20, 30, 40}})
+				}), nil
+			}
+			return buildTestDNSResponse(t, dnsmessage.RCodeNameError, name+".", qtype, nil), nil
+		},
+		hasDNSRoute: func(dnsname.FQDN) bool { return true },
+	}
+	ips, err = resolveHostIPsWithDeps(context.Background(), deps, "tcp4", "app")
+	if err != nil || !slices.Equal(ips, []netip.Addr{netip.MustParseAddr("10.20.30.40")}) {
+		t.Fatalf("search domain resolution got (%v, %v)", ips, err)
+	}
+	if !slices.Equal(queried, []string{"app.tail-test.ts.net", "app.corp.example"}) {
+		t.Fatalf("unexpected query order: %v", queried)
+	}
+
+	// Exit-node TCP fallback when unrouted vs suppressed when hasDNSRoute is true
+	exitDialCalls := 0
+	exitDeps := resolveHostDeps{
+		hasExitNode: true,
+		queryDNS: func(_ context.Context, name string, qtype dnsmessage.Type) ([]byte, error) {
+			return buildTestDNSResponse(t, dnsmessage.RCodeNameError, name+".", qtype, nil), nil
+		},
+		hasDNSRoute: func(dnsname.FQDN) bool { return false },
+		dialExitTCP: func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+			exitDialCalls++
+			return makePipeTCPDNSServer(t, func(q dnsmessage.Question) ([]byte, bool) {
+				return buildTestDNSResponse(t, dnsmessage.RCodeSuccess, "ext.example.", q.Type, func(b *dnsmessage.Builder) error {
+					n, _ := dnsmessage.NewName("ext.example.")
+					return b.AResource(dnsmessage.ResourceHeader{Name: n, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{93, 184, 216, 34}})
+				}), false
+			})(ctx, addr)
+		},
+	}
+	ips, err = resolveHostIPsWithDeps(context.Background(), exitDeps, "tcp4", "ext.example")
+	if err != nil || exitDialCalls == 0 || !slices.Equal(ips, []netip.Addr{netip.MustParseAddr("93.184.216.34")}) {
+		t.Fatalf("unrouted exit fallback got ips=%v calls=%d err=%v", ips, exitDialCalls, err)
+	}
+
+	exitDialCalls = 0
+	exitDeps.hasDNSRoute = func(dnsname.FQDN) bool { return true }
+	if _, err := resolveHostIPsWithDeps(context.Background(), exitDeps, "tcp4", "ext.example"); err == nil || exitDialCalls != 0 {
+		t.Fatalf("routed domain should skip exit fallback: calls=%d err=%v", exitDialCalls, err)
+	}
+
+	// Canceled context propagates immediately
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := resolveHostIPsWithDeps(canceledCtx, exitDeps, "tcp4", "ext.example"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
