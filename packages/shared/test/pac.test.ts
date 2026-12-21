@@ -5,6 +5,7 @@ import {
   DEFAULT_CONTROL_URL,
   EngineStatus,
   defaultTailscalePrefs,
+  formatCountdown,
   getNodeShortName,
   getNodeTailnetName,
   isAllowedBrowseUrl,
@@ -437,5 +438,13 @@ describe("CIDR overlap & PAC routing", () => {
     const pac = generatePacScript({ mode: "tailnet", activeEngine: eng });
     expect(evalPac(pac, "router-west")).toBe("SOCKS5 127.0.0.1:41001");
     expect(evalPac(pac, "gatewaybox")).toBe("DIRECT");
+  });
+
+  it("formats countdown timers cleanly", () => {
+    expect(formatCountdown(0)).toBe("0:00");
+    expect(formatCountdown(-5000)).toBe("0:00");
+    expect(formatCountdown(1)).toBe("0:01");
+    expect(formatCountdown(65_000)).toBe("1:05");
+    expect(formatCountdown(300_000)).toBe("5:00");
   });
 });

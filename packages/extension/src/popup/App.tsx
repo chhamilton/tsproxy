@@ -6,6 +6,7 @@ import { SettingsTab } from "./components/SettingsTab.js";
 import { SharingTab } from "./components/SharingTab.js";
 import { StatusTab } from "./components/StatusTab.js";
 import { sendCommand } from "./rpc.js";
+import { openOrCopyChromeUrl } from "./utils.js";
 
 type TabId = "status" | "sharing" | "settings";
 
@@ -143,18 +144,8 @@ export function App() {
     setTab(nextTab);
   };
 
-  const openOrCopyChromeUrl = async (url: string, label: string) => {
-    try {
-      await chrome.tabs.create({ url });
-    } catch {
-      try {
-        await navigator.clipboard.writeText(url);
-        flashNotice(`Copied ${label} (${url})`);
-      } catch (err) {
-        setErrorMsg((err as Error).message);
-      }
-    }
-  };
+  const openChromeUrl = (url: string, label: string) =>
+    openOrCopyChromeUrl(url, `${label} (${url})`, flashNotice, setErrorMsg);
 
   const handleRecheckPreflight = async () => {
     setErrorMsg(null);
@@ -236,7 +227,7 @@ export function App() {
             <button
               type="button"
               class="btn btn-sm"
-              onClick={() => void openOrCopyChromeUrl("chrome://policy", "chrome://policy")}
+              onClick={() => void openChromeUrl("chrome://policy", "chrome://policy")}
             >
               Open Policy
             </button>
@@ -255,7 +246,7 @@ export function App() {
             <button
               type="button"
               class="btn btn-sm"
-              onClick={() => void openOrCopyChromeUrl("chrome://extensions", "chrome://extensions")}
+              onClick={() => void openChromeUrl("chrome://extensions", "chrome://extensions")}
             >
               Open Extensions
             </button>

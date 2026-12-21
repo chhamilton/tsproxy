@@ -1,5 +1,6 @@
 import { ExtensionStateSnapshot } from "../../shared-types.js";
 import { sendCommand } from "../rpc.js";
+import { openOrCopyChromeUrl, writeClipboardText } from "../utils.js";
 
 interface InstallGuideProps {
   snapshot: ExtensionStateSnapshot;
@@ -13,22 +14,18 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
   const wasNotInstalled = snapshot.localIwaLaunchState === "not_installed";
 
   const copyText = (val: string, desc: string) => {
-    void navigator.clipboard
-      .writeText(val)
+    void writeClipboardText(val)
       .then(() => onNotice(`Copied ${desc}`))
       .catch((err) => onError((err as Error).message));
   };
 
-  const openOrCopyChromeUrl = async (url: string, label: string) => {
-    try {
-      await chrome.tabs.create({ url });
-    } catch {
-      copyText(url, `${label} (paste in a new tab)`);
-    }
-  };
-
   const handleOpenIwaDev = async () => {
-    await openOrCopyChromeUrl("chrome://iwa-dev", "chrome://iwa-dev");
+    await openOrCopyChromeUrl(
+      "chrome://iwa-dev",
+      "chrome://iwa-dev (paste in a new tab)",
+      onNotice,
+      onError
+    );
   };
 
   const handleTryLaunch = async () => {
@@ -75,7 +72,14 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
             <button
               type="button"
               class="btn btn-sm"
-              onClick={() => void openOrCopyChromeUrl("chrome://flags", "chrome://flags")}
+              onClick={() =>
+                void openOrCopyChromeUrl(
+                  "chrome://flags",
+                  "chrome://flags (paste in a new tab)",
+                  onNotice,
+                  onError
+                )
+              }
             >
               Open chrome://flags
             </button>
@@ -186,7 +190,14 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
             <button
               type="button"
               class="btn btn-sm"
-              onClick={() => void openOrCopyChromeUrl("chrome://policy", "chrome://policy")}
+              onClick={() =>
+                void openOrCopyChromeUrl(
+                  "chrome://policy",
+                  "chrome://policy (paste in a new tab)",
+                  onNotice,
+                  onError
+                )
+              }
             >
               Open Policy
             </button>

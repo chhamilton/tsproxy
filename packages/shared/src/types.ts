@@ -81,6 +81,13 @@ export function resolveControlUrl(raw?: string | null): string {
   return normalizeControlUrlPref(raw) || DEFAULT_CONTROL_URL;
 }
 
+export function formatCountdown(remainingMs: number): string {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
 export function isValidControlUrl(raw?: string | null): boolean {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return true;

@@ -20,19 +20,41 @@ import {
 } from "@tsproxy/shared";
 import { BufferedStreamReader } from "./buffered-reader.js";
 import { withTimeout } from "./net-utils.js";
+import {
+  MAX_HTTP_HEADER_BYTES,
+  MAX_WS_PAYLOAD_BYTES,
+  WS_OPCODE_BINARY,
+  WS_OPCODE_CLOSE,
+  WS_OPCODE_CONT,
+  WS_OPCODE_PING,
+  WS_OPCODE_PONG,
+  WS_OPCODE_TEXT,
+  WsFrameDecodeResult,
+  computeWebSocketAccept,
+  createWriteQueue,
+  encodeWsCloseFrame,
+  encodeWsFrame,
+  parseHttpRequestHead,
+  readNextWsMessage,
+  tryDecodeWsClientFrame,
+  validateWsUpgradeHeaders,
+} from "./ws-framing.js";
 
-const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_HTTP_HEADER_BYTES = 16 * 1024;
+export {
+  WS_OPCODE_BINARY,
+  WS_OPCODE_CLOSE,
+  WS_OPCODE_CONT,
+  WS_OPCODE_PING,
+  WS_OPCODE_PONG,
+  WS_OPCODE_TEXT,
+  computeWebSocketAccept,
+  encodeWsCloseFrame,
+  encodeWsFrame,
+  tryDecodeWsClientFrame,
+};
+export type { WsFrameDecodeResult };
+
 const MAX_PRE_AUTH_WS_BYTES = 16 * 1024;
-const MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
-const WS_MAX_HEADER_OVERHEAD = 14;
-
-export const WS_OPCODE_CONT = 0x0;
-export const WS_OPCODE_TEXT = 0x1;
-export const WS_OPCODE_BINARY = 0x2;
-export const WS_OPCODE_CLOSE = 0x8;
-export const WS_OPCODE_PING = 0x9;
-export const WS_OPCODE_PONG = 0xa;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -47,41 +69,14 @@ export function parseHttpUpgradeRequest(
   expectedHost: string,
   expectedOrigin: string
 ): HttpUpgradeParseResult {
-  const limit = Math.min(buf.length, MAX_HTTP_HEADER_BYTES);
-  let headerEnd = -1;
-  for (let i = 0; i <= limit - 4; i++) {
-    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
-      headerEnd = i;
-      break;
-    }
+  const head = parseHttpRequestHead(buf, MAX_HTTP_HEADER_BYTES);
+  if (head.status !== "ok") {
+    return head;
   }
-  if (headerEnd === -1) {
-    if (buf.length >= MAX_HTTP_HEADER_BYTES) {
-      return { status: "reject", httpStatus: 431, reason: "HTTP headers too large" };
-    }
-    return { status: "need_more" };
-  }
+  const { method, target, headers, bytesConsumed } = head;
 
-  const headerText = textDecoder.decode(buf.subarray(0, headerEnd));
-  const lines = headerText.split("\r\n");
-  if (lines.length === 0) {
-    return { status: "reject", httpStatus: 400, reason: "Empty HTTP request" };
-  }
-  const reqParts = lines[0]!.split(" ");
-  if (reqParts.length !== 3 || reqParts[0] !== "GET" || reqParts[1] !== "/ws" || reqParts[2] !== "HTTP/1.1") {
+  if (method !== "GET" || target !== "/ws") {
     return { status: "reject", httpStatus: 404, reason: "Only GET /ws HTTP/1.1 is permitted" };
-  }
-
-  const headers = new Map<string, string>();
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    const colon = line.indexOf(":");
-    if (colon <= 0) {
-      return { status: "reject", httpStatus: 400, reason: "Malformed HTTP header line" };
-    }
-    const name = line.slice(0, colon).trim().toLowerCase();
-    const val = line.slice(colon + 1).trim();
-    headers.set(name, val);
   }
 
   const host = headers.get("host");
@@ -94,170 +89,15 @@ export function parseHttpUpgradeRequest(
     return { status: "reject", httpStatus: 403, reason: `Forbidden Origin: ${origin ?? "<missing>"}` };
   }
 
-  const upgrade = headers.get("upgrade")?.toLowerCase();
-  const connTokens = (headers.get("connection") ?? "")
-    .toLowerCase()
-    .split(",")
-    .map((s) => s.trim());
-  if (upgrade !== "websocket" || !connTokens.includes("upgrade")) {
-    return { status: "reject", httpStatus: 400, reason: "Missing WebSocket upgrade headers" };
-  }
-
-  if (headers.get("sec-websocket-version") !== "13") {
-    return { status: "reject", httpStatus: 400, reason: "Unsupported Sec-WebSocket-Version" };
-  }
-
-  const wsKey = headers.get("sec-websocket-key");
-  if (!wsKey || !/^[A-Za-z0-9+/]{22}==$/.test(wsKey)) {
-    return { status: "reject", httpStatus: 400, reason: "Invalid Sec-WebSocket-Key" };
+  const wsCheck = validateWsUpgradeHeaders(headers);
+  if (!wsCheck.ok) {
+    return { status: "reject", httpStatus: 400, reason: wsCheck.reason };
   }
 
   return {
     status: "ok",
-    secWebSocketKey: wsKey,
-    bytesConsumed: headerEnd + 4,
-  };
-}
-
-export async function computeWebSocketAccept(secWebSocketKey: string): Promise<string> {
-  const input = textEncoder.encode(secWebSocketKey + WS_MAGIC_GUID);
-  const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-1", input));
-  let binary = "";
-  for (let i = 0; i < digest.length; i++) {
-    binary += String.fromCharCode(digest[i]!);
-  }
-  return btoa(binary);
-}
-
-export function encodeWsFrame(opcode: number, payload: Uint8Array): Uint8Array {
-  const len = payload.length;
-  let headerLen = 2;
-  if (len >= 126 && len <= 0xffff) {
-    headerLen = 4;
-  } else if (len > 0xffff) {
-    headerLen = 10;
-  }
-
-  const out = new Uint8Array(headerLen + len);
-  out[0] = 0x80 | (opcode & 0x0f);
-  if (len < 126) {
-    out[1] = len;
-  } else if (len <= 0xffff) {
-    out[1] = 126;
-    new DataView(out.buffer).setUint16(2, len, false);
-  } else {
-    out[1] = 127;
-    const view = new DataView(out.buffer);
-    view.setUint32(2, 0, false);
-    view.setUint32(6, len, false);
-  }
-  out.set(payload, headerLen);
-  return out;
-}
-
-function truncateUtf8(input: string, maxBytes: number): Uint8Array {
-  const clean = input.replace(/[\r\n]+/g, " ").trim();
-  const chunks: Uint8Array[] = [];
-  let used = 0;
-  for (const ch of clean) {
-    const encoded = textEncoder.encode(ch);
-    if (used + encoded.byteLength > maxBytes) {
-      break;
-    }
-    chunks.push(encoded);
-    used += encoded.byteLength;
-  }
-  const out = new Uint8Array(used);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
-}
-
-export function encodeWsCloseFrame(code: number, reason = ""): Uint8Array {
-  // RFC 6455 §5.5: control frame payload must be <= 125 bytes (2-byte code + <= 123-byte reason).
-  const reasonBytes = truncateUtf8(reason, 123);
-  const payload = new Uint8Array(2 + reasonBytes.byteLength);
-  new DataView(payload.buffer).setUint16(0, code, false);
-  payload.set(reasonBytes, 2);
-  return encodeWsFrame(WS_OPCODE_CLOSE, payload);
-}
-
-export type WsFrameDecodeResult =
-  | { status: "need_more" }
-  | { status: "error"; reason: string }
-  | {
-      status: "ok";
-      frame: { fin: boolean; opcode: number; payload: Uint8Array };
-      bytesConsumed: number;
-    };
-
-export function tryDecodeWsClientFrame(
-  buf: Uint8Array,
-  maxPayloadBytes = MAX_WS_PAYLOAD_BYTES
-): WsFrameDecodeResult {
-  if (buf.length < 2) return { status: "need_more" };
-  const b0 = buf[0]!;
-  const b1 = buf[1]!;
-  if ((b0 & 0x70) !== 0) {
-    return { status: "error", reason: "Reserved WebSocket bits must be zero" };
-  }
-  const fin = (b0 & 0x80) !== 0;
-  const opcode = b0 & 0x0f;
-  const masked = (b1 & 0x80) !== 0;
-  if (!masked) {
-    return { status: "error", reason: "RFC 6455 client frames must be masked" };
-  }
-
-  let payloadLen = b1 & 0x7f;
-  let offset = 2;
-  if (payloadLen === 126) {
-    if (buf.length < 4) return { status: "need_more" };
-    payloadLen = new DataView(buf.buffer, buf.byteOffset + 2, 2).getUint16(0, false);
-    offset = 4;
-  } else if (payloadLen === 127) {
-    if (buf.length < 10) return { status: "need_more" };
-    const view = new DataView(buf.buffer, buf.byteOffset + 2, 8);
-    const high = view.getUint32(0, false);
-    const low = view.getUint32(4, false);
-    if (high !== 0 || low > maxPayloadBytes) {
-      return { status: "error", reason: "WebSocket frame exceeds max allowed size" };
-    }
-    payloadLen = low;
-    offset = 10;
-  }
-
-  if ((opcode & 0x08) !== 0) {
-    if (!fin) {
-      return { status: "error", reason: "Control frames must not be fragmented" };
-    }
-    if (payloadLen > 125) {
-      return { status: "error", reason: "Control frame payload exceeds 125 bytes" };
-    }
-  }
-
-  if (payloadLen > maxPayloadBytes) {
-    return { status: "error", reason: "WebSocket frame exceeds max allowed size" };
-  }
-
-  const totalLen = offset + 4 + payloadLen;
-  if (buf.length < totalLen) {
-    return { status: "need_more" };
-  }
-
-  const maskKey = buf.subarray(offset, offset + 4);
-  const maskedData = buf.subarray(offset + 4, totalLen);
-  const payload = new Uint8Array(payloadLen);
-  for (let i = 0; i < payloadLen; i++) {
-    payload[i] = maskedData[i]! ^ maskKey[i & 3]!;
-  }
-
-  return {
-    status: "ok",
-    frame: { fin, opcode, payload },
-    bytesConsumed: totalLen,
+    secWebSocketKey: wsCheck.secWebSocketKey,
+    bytesConsumed,
   };
 }
 
@@ -499,14 +339,7 @@ export class ReadonlyWsServer {
     let authenticatedClientId: string | null = null;
 
     // Serialize all socket writes per connection to keep seq ordering strict
-    let writeQueue: Promise<void> = Promise.resolve();
-    const enqueueWrite = (bytes: Uint8Array): Promise<void> => {
-      writeQueue = writeQueue.then(async () => {
-        if (!writer) return;
-        await writer.write(bytes);
-      });
-      return writeQueue;
-    };
+    let enqueueWrite: (bytes: Uint8Array) => Promise<void> = async () => {};
 
     const deadline = Date.now() + this.handshakeTimeoutMs;
     try {
@@ -517,6 +350,7 @@ export class ReadonlyWsServer {
       );
       buffered = new BufferedStreamReader(opened.readable.getReader());
       writer = opened.writable.getWriter();
+      enqueueWrite = createWriteQueue(writer).write;
 
       const expectedHost = `127.0.0.1:${this.port}`;
       const expectedOrigin = `chrome-extension://${this.expectedExtensionId}`;
@@ -568,92 +402,18 @@ export class ReadonlyWsServer {
       };
       await enqueueWrite(encodeWsFrame(WS_OPCODE_TEXT, textEncoder.encode(JSON.stringify(helloMsg))));
 
-      // Helper to read next complete unfragmented WS message
-      const readNextWsFrame = async (
+      const readNextWsFrame = (
         deadlineAtMs?: number,
         maxPayloadBytes = MAX_WS_PAYLOAD_BYTES
-      ): Promise<{ opcode: number; payload: Uint8Array } | null> => {
-        let fragmentedOpcode: number | null = null;
-        const fragments: Uint8Array[] = [];
-        let totalFragBytes = 0;
-
-        while (true) {
-          const decoded = tryDecodeWsClientFrame(buffered!.peek(), maxPayloadBytes);
-          if (decoded.status === "need_more") {
-            let gotMore: boolean;
-            try {
-              gotMore = await buffered!.fillMore(
-                maxPayloadBytes + WS_MAX_HEADER_OVERHEAD,
-                deadlineAtMs
-              );
-            } catch (err) {
-              const msg = (err as Error)?.message || "";
-              if (msg.startsWith("Buffered stream exceeded")) {
-                await enqueueWrite(encodeWsCloseFrame(1009, "Message too large"));
-                return null;
-              }
-              throw err;
-            }
-            if (!gotMore) {
-              return null;
-            }
-            continue;
-          }
-          if (decoded.status === "error") {
-            await enqueueWrite(encodeWsCloseFrame(1002, decoded.reason));
-            return null;
-          }
-          buffered!.consume(decoded.bytesConsumed);
-          const { fin, opcode, payload } = decoded.frame;
-
-          if (opcode === WS_OPCODE_CLOSE) {
-            await enqueueWrite(encodeWsCloseFrame(1000, "bye"));
-            return null;
-          }
-          if (opcode === WS_OPCODE_PING) {
-            await enqueueWrite(encodeWsFrame(WS_OPCODE_PONG, payload));
-            continue;
-          }
-          if (opcode === WS_OPCODE_PONG) {
-            continue;
-          }
-
-          if (opcode === WS_OPCODE_CONT) {
-            if (fragmentedOpcode === null) {
-              await enqueueWrite(encodeWsCloseFrame(1002, "Unexpected continuation frame"));
-              return null;
-            }
-            totalFragBytes += payload.length;
-            if (totalFragBytes > maxPayloadBytes) {
-              await enqueueWrite(encodeWsCloseFrame(1009, "Fragmented message too large"));
-              return null;
-            }
-            fragments.push(payload);
-            if (fin) {
-              const merged = new Uint8Array(totalFragBytes);
-              let off = 0;
-              for (const f of fragments) {
-                merged.set(f, off);
-                off += f.length;
-              }
-              return { opcode: fragmentedOpcode, payload: merged };
-            }
-            continue;
-          }
-
-          if (fragmentedOpcode !== null) {
-            await enqueueWrite(encodeWsCloseFrame(1002, "Interleaved frame during fragmentation"));
-            return null;
-          }
-
-          if (fin) {
-            return { opcode, payload };
-          }
-          fragmentedOpcode = opcode;
-          fragments.push(payload);
-          totalFragBytes = payload.length;
-        }
-      };
+      ): Promise<{ opcode: number; payload: Uint8Array } | null> =>
+        readNextWsMessage({
+          buffered: buffered!,
+          sendFrame: enqueueWrite,
+          sendClose: (code, reason) => enqueueWrite(encodeWsCloseFrame(code, reason)),
+          maxPayloadBytes,
+          deadlineAtMs,
+          closeReason: "bye",
+        });
 
       // 3. Receive & verify Auth frame
       const recordReject = (reason: string) => {

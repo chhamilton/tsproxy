@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BufferedStreamReader } from "../src/net/buffered-reader.js";
+import {
+  BufferedStreamReader,
+  pumpBufferedToWritable,
+  pumpReadableToWritable,
+} from "../src/net/buffered-reader.js";
 import { isLoopbackHost, isSelfLoopTarget, withTimeout } from "../src/net/net-utils.js";
 
 describe("net-utils", () => {
@@ -121,5 +125,108 @@ describe("BufferedStreamReader deadlines and cancelAndRelease", () => {
     ctrl!.enqueue(new Uint8Array(7));
     await expect(buffered.fillMore(16)).rejects.toThrow("Buffered stream exceeded 16 bytes");
     await buffered.cancelAndRelease();
+  });
+
+  it("handles consume, nextChunk, pumpBufferedToWritable, and pumpReadableToWritable EOF/error paths", async () => {
+    const src1 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([1, 2, 3, 4, 5]));
+        c.enqueue(new Uint8Array([6, 7]));
+        c.close();
+      },
+    });
+    const b1 = new BufferedStreamReader(src1.getReader());
+    expect(await b1.fillMore()).toBe(true);
+    b1.consume(2);
+    expect([...b1.peek()]).toEqual([3, 4, 5]);
+    b1.consume(0);
+    expect([...b1.peek()]).toEqual([3, 4, 5]);
+    b1.consume(1);
+    expect([...(await b1.nextChunk())!]).toEqual([4, 5]);
+    expect([...(await b1.nextChunk())!]).toEqual([6, 7]);
+    expect(await b1.nextChunk()).toBeNull();
+
+    // Over-consume empties pending cleanly
+    const src2 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([10, 11]));
+        c.enqueue(new Uint8Array([12]));
+        c.close();
+      },
+    });
+    const b2 = new BufferedStreamReader(src2.getReader());
+    await b2.fillMore();
+    b2.consume(99);
+    expect(b2.peek().length).toBe(0);
+    expect(await b2.fillMore()).toBe(true);
+    const outChunks: number[] = [];
+    let closed = false;
+    await pumpBufferedToWritable(
+      b2,
+      new WritableStream<Uint8Array>({
+        write(chunk) {
+          outChunks.push(...chunk);
+        },
+        close() {
+          closed = true;
+        },
+      })
+    );
+    expect(outChunks).toEqual([12]);
+    expect(closed).toBe(true);
+
+    // pumpBufferedToWritable aborts writable on reader error
+    let aborted = false;
+    const errStream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        c.error(new Error("boom"));
+      },
+    });
+    await pumpBufferedToWritable(
+      new BufferedStreamReader(errStream.getReader()),
+      new WritableStream<Uint8Array>({
+        abort() {
+          aborted = true;
+        },
+      })
+    );
+    expect(aborted).toBe(true);
+
+    // pumpReadableToWritable normal EOF and error abort
+    const copied: number[] = [];
+    let dstClosed = false;
+    await pumpReadableToWritable(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array([8, 9]));
+          c.close();
+        },
+      }),
+      new WritableStream<Uint8Array>({
+        write(chunk) {
+          copied.push(...chunk);
+        },
+        close() {
+          dstClosed = true;
+        },
+      })
+    );
+    expect(copied).toEqual([8, 9]);
+    expect(dstClosed).toBe(true);
+
+    let dstAborted = false;
+    await pumpReadableToWritable(
+      new ReadableStream<Uint8Array>({
+        pull(c) {
+          c.error(new Error("read-fail"));
+        },
+      }),
+      new WritableStream<Uint8Array>({
+        abort() {
+          dstAborted = true;
+        },
+      })
+    );
+    expect(dstAborted).toBe(true);
   });
 });

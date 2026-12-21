@@ -16,6 +16,7 @@ import {
   ThemePreference,
 } from "../../shared-types.js";
 import { sendCommand } from "../rpc.js";
+import { openOrCopyChromeUrl, writeClipboardText } from "../utils.js";
 
 interface SettingsTabProps {
   snapshot: ExtensionStateSnapshot;
@@ -114,16 +115,13 @@ export function SettingsTab({
   };
 
   const copyStr = (val: string, desc: string) => {
-    void navigator.clipboard.writeText(val).then(() => onNotice(`Copied ${desc}`));
+    void writeClipboardText(val)
+      .then(() => onNotice(`Copied ${desc}`))
+      .catch((err) => onError((err as Error).message));
   };
 
-  const openOrCopyChromeUrl = async (url: string, desc: string) => {
-    try {
-      await chrome.tabs.create({ url });
-    } catch {
-      copyStr(url, desc);
-    }
-  };
+  const openChromeUrl = (url: string, desc: string) =>
+    openOrCopyChromeUrl(url, desc, onNotice, onError);
 
   const handleThemeChange = async (theme: ThemePreference) => {
     document.documentElement.dataset.theme = theme;
@@ -348,7 +346,7 @@ export function SettingsTab({
                 Extensions cannot query enterprise IWA policy — verify in{" "}
                 <span
                   class="mono copyable"
-                  onClick={() => void openOrCopyChromeUrl("chrome://policy", "chrome://policy")}
+                  onClick={() => void openChromeUrl("chrome://policy", "chrome://policy")}
                 >
                   chrome://policy
                 </span>
@@ -652,7 +650,7 @@ export function SettingsTab({
           Chrome extensions cannot silently install IWAs. For first-time setup in this profile, open{" "}
           <span
             class="mono copyable"
-            onClick={() => void openOrCopyChromeUrl("chrome://iwa-dev", "chrome://iwa-dev")}
+            onClick={() => void openChromeUrl("chrome://iwa-dev", "chrome://iwa-dev")}
           >
             chrome://iwa-dev
           </span>

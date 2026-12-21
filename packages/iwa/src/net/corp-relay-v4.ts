@@ -11,24 +11,26 @@ import { BufferedStreamReader } from "./buffered-reader.js";
 import { withTimeout } from "./net-utils.js";
 import { BidirectionalStream, SocksDialer } from "./socks5.js";
 import {
+  MAX_HTTP_HEADER_BYTES,
+  MAX_WS_PAYLOAD_BYTES,
   WS_OPCODE_BINARY,
-  WS_OPCODE_CLOSE,
-  WS_OPCODE_CONT,
-  WS_OPCODE_PING,
-  WS_OPCODE_PONG,
   computeWebSocketAccept,
+  createWriteQueue,
   encodeWsCloseFrame,
   encodeWsFrame,
-  tryDecodeWsClientFrame,
-} from "./ws-server.js";
+  parseHttpRequestHead,
+  readNextWsMessage,
+  truncateCloseReason,
+  validateWsUpgradeHeaders,
+} from "./ws-framing.js";
+
+export { truncateCloseReason };
 
 export const CORP_RELAY_TAG_CONNECT_SUCCESS = 1;
 export const CORP_RELAY_TAG_DATA = 4;
 export const CORP_RELAY_TAG_ACK = 7;
 export const CORP_RELAY_MAX_DATA_CHUNK = 16 * 1024;
 
-const MAX_HTTP_HEADER_BYTES = 16 * 1024;
-const MAX_ASSEMBLED_WS_BYTES = 4 * 1024 * 1024;
 const XSSI_PREFIX = ")]}'\n";
 
 const textEncoder = new TextEncoder();
@@ -105,21 +107,6 @@ export function decodeCorpV4ClientPacket(
   return { status: "ok", packet: { kind: "unknown", tag } };
 }
 
-export function truncateCloseReason(reason: string, maxUtf8Bytes = 120): string {
-  const clean = reason.replace(/[\r\n]+/g, " ").trim();
-  let used = 0;
-  let out = "";
-  for (const ch of clean) {
-    const chLen = textEncoder.encode(ch).byteLength;
-    if (used + chLen > maxUtf8Bytes) {
-      break;
-    }
-    out += ch;
-    used += chLen;
-  }
-  return out;
-}
-
 export type CorpRelayHttpParseResult =
   | { status: "need_more" }
   | { status: "reject"; httpStatus: number; reason: string; origin?: string }
@@ -141,44 +128,11 @@ export function parseCorpRelayHttpRequest(
   allowedHosts: readonly string[],
   allowedOrigins: readonly string[]
 ): CorpRelayHttpParseResult {
-  const limit = Math.min(buf.length, MAX_HTTP_HEADER_BYTES);
-  let headerEnd = -1;
-  for (let i = 0; i <= limit - 4; i++) {
-    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
-      headerEnd = i;
-      break;
-    }
+  const head = parseHttpRequestHead(buf, MAX_HTTP_HEADER_BYTES);
+  if (head.status !== "ok") {
+    return head;
   }
-  if (headerEnd === -1) {
-    if (buf.length >= MAX_HTTP_HEADER_BYTES) {
-      return { status: "reject", httpStatus: 431, reason: "HTTP headers too large" };
-    }
-    return { status: "need_more" };
-  }
-
-  const headerText = textDecoder.decode(buf.subarray(0, headerEnd));
-  const lines = headerText.split("\r\n");
-  if (lines.length === 0) {
-    return { status: "reject", httpStatus: 400, reason: "Empty HTTP request" };
-  }
-  const reqParts = lines[0]!.split(" ");
-  if (reqParts.length !== 3 || reqParts[2] !== "HTTP/1.1") {
-    return { status: "reject", httpStatus: 400, reason: "Invalid HTTP/1.1 request line" };
-  }
-  const method = reqParts[0]!;
-  const rawTarget = reqParts[1]!;
-
-  const headers = new Map<string, string>();
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    const colon = line.indexOf(":");
-    if (colon <= 0) {
-      return { status: "reject", httpStatus: 400, reason: "Malformed HTTP header line" };
-    }
-    const name = line.slice(0, colon).trim().toLowerCase();
-    const val = line.slice(colon + 1).trim();
-    headers.set(name, val);
-  }
+  const { method, target: rawTarget, headers, bytesConsumed } = head;
 
   const hostHdr = headers.get("host");
   if (!hostHdr || !allowedHosts.includes(hostHdr)) {
@@ -205,7 +159,6 @@ export function parseCorpRelayHttpRequest(
     return { status: "reject", httpStatus: 400, reason: "Malformed request target", origin };
   }
 
-  const bytesConsumed = headerEnd + 4;
   const pathname = url.pathname;
 
   if (pathname === "/endpoint" || pathname === "/cookie") {
@@ -254,33 +207,16 @@ export function parseCorpRelayHttpRequest(
     };
   }
 
-  const upgrade = headers.get("upgrade")?.toLowerCase();
-  const connTokens = (headers.get("connection") ?? "")
-    .toLowerCase()
-    .split(",")
-    .map((s) => s.trim());
-  if (upgrade !== "websocket" || !connTokens.includes("upgrade")) {
+  const wsCheck = validateWsUpgradeHeaders(headers);
+  if (!wsCheck.ok) {
     return {
       status: "reject",
       httpStatus: 400,
-      reason: "Missing WebSocket upgrade headers",
+      reason: wsCheck.reason,
       origin,
     };
   }
-
-  if (headers.get("sec-websocket-version") !== "13") {
-    return {
-      status: "reject",
-      httpStatus: 400,
-      reason: "Unsupported Sec-WebSocket-Version",
-      origin,
-    };
-  }
-
-  const wsKey = headers.get("sec-websocket-key");
-  if (!wsKey || !/^[A-Za-z0-9+/]{22}==$/.test(wsKey)) {
-    return { status: "reject", httpStatus: 400, reason: "Invalid Sec-WebSocket-Key", origin };
-  }
+  const wsKey = wsCheck.secWebSocketKey;
 
   const protoTokens = (headers.get("sec-websocket-protocol") ?? "")
     .split(",")
@@ -795,16 +731,8 @@ export class CorpRelayV4Server {
         "",
       ].join("\r\n");
 
-      let sendQueue: Promise<void> = Promise.resolve();
-      const writerRef = clientWriter;
-      const sendFrame = (bytes: Uint8Array): Promise<void> => {
-        const next = sendQueue.then(
-          () => writerRef.write(bytes),
-          () => writerRef.write(bytes)
-        );
-        sendQueue = next.catch(() => {});
-        return next;
-      };
+      const writeQueue = createWriteQueue(clientWriter);
+      const sendFrame = writeQueue.write;
 
       await sendFrame(textEncoder.encode(upgradeResp));
 
@@ -841,96 +769,24 @@ export class CorpRelayV4Server {
       let clientDataReceived = 0n;
 
       const clientPump = (async () => {
-        let fragOpcode: number | null = null;
-        let fragParts: Uint8Array[] = [];
-        let fragLen = 0;
-
         try {
           while (true) {
-            const decoded = tryDecodeWsClientFrame(buffered!.peek());
-            if (decoded.status === "need_more") {
-              if (!(await buffered!.fillMore(MAX_ASSEMBLED_WS_BYTES + 16))) {
-                break;
-              }
-              continue;
-            }
-            if (decoded.status === "error") {
-              await sendCloseOnce(1002, decoded.reason);
+            const msg = await readNextWsMessage({
+              buffered: buffered!,
+              sendFrame,
+              sendClose: sendCloseOnce,
+              maxPayloadBytes: MAX_WS_PAYLOAD_BYTES,
+              closeReason: "Closed by client",
+            });
+            if (!msg) {
               break;
             }
-
-            buffered!.consume(decoded.bytesConsumed);
-            const { fin, opcode, payload } = decoded.frame;
-
-            if (opcode === WS_OPCODE_PING) {
-              await sendFrame(encodeWsFrame(WS_OPCODE_PONG, payload));
-              continue;
-            }
-            if (opcode === WS_OPCODE_PONG) {
-              continue;
-            }
-            if (opcode === WS_OPCODE_CLOSE) {
-              await sendCloseOnce(1000, "Closed by client");
-              break;
-            }
-
-            let fullPayload: Uint8Array | null = null;
-            let fullOpcode = opcode;
-
-            if (opcode === WS_OPCODE_CONT) {
-              if (fragOpcode === null) {
-                await sendCloseOnce(1002, "Unexpected continuation frame");
-                break;
-              }
-              fragLen += payload.byteLength;
-              if (fragLen > MAX_ASSEMBLED_WS_BYTES) {
-                await sendCloseOnce(1009, "Fragmented message too large");
-                break;
-              }
-              fragParts.push(payload);
-              if (fin) {
-                const merged = new Uint8Array(fragLen);
-                let off = 0;
-                for (const part of fragParts) {
-                  merged.set(part, off);
-                  off += part.byteLength;
-                }
-                fullPayload = merged;
-                fullOpcode = fragOpcode;
-                fragOpcode = null;
-                fragParts = [];
-                fragLen = 0;
-              }
-            } else if (!fin) {
-              if (fragOpcode !== null) {
-                await sendCloseOnce(1002, "Nested fragmented frame");
-                break;
-              }
-              fragOpcode = opcode;
-              fragParts = [payload];
-              fragLen = payload.byteLength;
-              if (fragLen > MAX_ASSEMBLED_WS_BYTES) {
-                await sendCloseOnce(1009, "Fragmented message too large");
-                break;
-              }
-            } else {
-              if (fragOpcode !== null) {
-                await sendCloseOnce(1002, "Interleaved frame during fragmentation");
-                break;
-              }
-              fullPayload = payload;
-            }
-
-            if (fullPayload === null) {
-              continue;
-            }
-
-            if (fullOpcode !== WS_OPCODE_BINARY) {
+            if (msg.opcode !== WS_OPCODE_BINARY) {
               await sendCloseOnce(1003, "Only binary Corp-v4 frames are accepted");
               break;
             }
 
-            const pktRes = decodeCorpV4ClientPacket(fullPayload);
+            const pktRes = decodeCorpV4ClientPacket(msg.payload);
             if (pktRes.status === "error") {
               await sendCloseOnce(1002, pktRes.reason);
               break;
@@ -989,7 +845,7 @@ export class CorpRelayV4Server {
       })();
 
       await Promise.race([clientPump, upstreamPump]);
-      await sendQueue;
+      await writeQueue.drain();
       await Promise.allSettled([closeUpstreamOnce(), closeClientOnce()]);
       await Promise.allSettled([clientPump, upstreamPump]);
     } catch {

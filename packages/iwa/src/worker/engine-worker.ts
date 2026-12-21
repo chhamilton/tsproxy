@@ -163,6 +163,7 @@ function buildStatus(): EngineStatus {
     wasmError,
     socksBindError,
   });
+  const socksStats = socksServer?.getStats();
 
   return {
     instanceId: st.instanceId,
@@ -189,12 +190,12 @@ function buildStatus(): EngineStatus {
     errorMessage: combinedErrorMessage(),
     clockStats: readClockStats(),
     wsDiag: wsServer?.getDiagnostics(),
-    socksDiag: socksServer
+    socksDiag: socksStats
       ? {
-          totalConnections: socksServer.getStats().totalConnections,
-          activeConnections: socksServer.getStats().activeConnections,
-          lastError: socksServer.getStats().lastError,
-          lastErrorAt: socksServer.getStats().lastErrorAt,
+          totalConnections: socksStats.totalConnections,
+          activeConnections: socksStats.activeConnections,
+          lastError: socksStats.lastError,
+          lastErrorAt: socksStats.lastErrorAt,
         }
       : undefined,
     udpDiag: buildUdpDiag(),

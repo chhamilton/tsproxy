@@ -86,23 +86,8 @@ export interface ExtensionStateSnapshot {
   lastError: string | null;
 }
 
-export type AdminRpcBody =
-  | { method: "engine.up" }
-  | { method: "engine.down" }
-  | { method: "engine.login"; params?: { authKey?: string } }
-  | { method: "engine.logout" }
-  | { method: "engine.setPrefs"; params: Extract<AdminRpcRequest, { method: "engine.setPrefs" }>["params"] }
-  | { method: "engine.setLabel"; params: { label: string } }
-  | { method: "engine.ping"; params: { peerId: string } }
-  | { method: "engine.refreshNetwork"; params?: { reason?: string; forceReset?: boolean } }
-  | { method: "engine.revokeClient"; params: { clientId: string } }
-  | { method: "engine.revokeAllClients" }
-  | { method: "engine.createInvite" }
-  | { method: "engine.getStatus" }
-  | { method: "engine.minimize" }
-  | { method: "sshRelay.setConfig"; params: Extract<AdminRpcRequest, { method: "sshRelay.setConfig" }>["params"] }
-  | { method: "proxy.syncMode"; params: Extract<AdminRpcRequest, { method: "proxy.syncMode" }>["params"] }
-  | { method: "control.ping" };
+type OmitReqId<T> = T extends { reqId: string } ? Omit<T, "reqId"> : never;
+export type AdminRpcBody = OmitReqId<AdminRpcRequest>;
 
 export type PopupCommand =
   | { type: "popup.getState" }

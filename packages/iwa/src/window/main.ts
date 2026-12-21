@@ -4,6 +4,7 @@ import {
   AdminPortOutbound,
   AdminRpcRequest,
   EngineStatus,
+  formatCountdown,
 } from "@tsproxy/shared";
 
 let trustedPolicy: TrustedTypePolicyLike | null = null;
@@ -237,13 +238,6 @@ const pendingWindowRpcs = new Map<
   string,
   { resolve: (result: unknown) => void; reject: (err: Error) => void }
 >();
-
-function formatCountdown(remainingMs: number): string {
-  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
-}
 
 function getActiveInvite(): ActiveInviteStatus | null {
   const inv = latestStatus?.pendingInvite ?? null;

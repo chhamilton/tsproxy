@@ -6,36 +6,8 @@ import {
 } from "@tsproxy/shared";
 import { AdminRpcBody, LocalIwaLaunchState, ManagedEngineView } from "../../shared-types.js";
 import { sendCommand } from "../rpc.js";
+import { writeClipboardText } from "../utils.js";
 import { NodeCopyControls } from "./NodeCopyControls.js";
-
-async function writeClipboardText(val: string): Promise<void> {
-  let clipboardErr: unknown = null;
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(val);
-      return;
-    } catch (err) {
-      clipboardErr = err;
-    }
-  }
-  const textarea = document.createElement("textarea");
-  textarea.value = val;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.top = "-9999px";
-  textarea.style.left = "-9999px";
-  document.body.appendChild(textarea);
-  textarea.select();
-  let ok = false;
-  try {
-    ok = document.execCommand("copy");
-  } finally {
-    document.body.removeChild(textarea);
-  }
-  if (!ok) {
-    throw clipboardErr instanceof Error ? clipboardErr : new Error("Clipboard copy failed");
-  }
-}
 
 interface StatusTabProps {
   engine: ManagedEngineView | undefined;

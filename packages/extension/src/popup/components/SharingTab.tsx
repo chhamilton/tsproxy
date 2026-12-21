@@ -1,14 +1,8 @@
-import { ActiveInviteStatus } from "@tsproxy/shared";
+import { ActiveInviteStatus, formatCountdown } from "@tsproxy/shared";
 import { useEffect, useState } from "preact/hooks";
 import { ExtensionStateSnapshot, ManagedEngineView } from "../../shared-types.js";
 import { sendCommand } from "../rpc.js";
-
-function formatCountdown(remainingMs: number): string {
-  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${secs.toString().padStart(2, "0")}`;
-}
+import { writeClipboardText } from "../utils.js";
 
 interface SharingTabProps {
   snapshot: ExtensionStateSnapshot;
@@ -50,9 +44,13 @@ export function SharingTab({
 
   const handleCopyInvite = () => {
     if (!activeInvite) return;
-    void navigator.clipboard.writeText(activeInvite.uri).then(() => {
-      onNotice("Copied single-use client key. Paste it into another profile's extension.");
-    });
+    void writeClipboardText(activeInvite.uri)
+      .then(() => {
+        onNotice("Copied single-use client key. Paste it into another profile's extension.");
+      })
+      .catch((err) => {
+        onError((err as Error).message);
+      });
   };
 
   const handleGenerateAndCopy = async () => {
@@ -62,7 +60,7 @@ export function SharingTab({
         type: "engine.adminRpc",
         req: { method: "engine.createInvite" },
       });
-      await navigator.clipboard.writeText(res.invite.uri).catch(() => {});
+      await writeClipboardText(res.invite.uri).catch(() => {});
       setNowMs(Date.now());
       onNotice("Generated and copied 5-minute single-use key.");
     } catch (err) {

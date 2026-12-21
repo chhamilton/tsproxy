@@ -306,8 +306,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	ns.ProcessSubnets = true
 
 	dialer.UseNetstackForIP = func(ip netip.Addr) bool {
-		u := ip.Unmap()
-		return !u.IsLoopback() && !u.IsUnspecified()
+		return !isBlockedDialIP(ip)
 	}
 	dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 		c, err := ns.DialContextTCP(ctx, dst)
@@ -614,14 +613,6 @@ func toIpnPrefs(in wasmPrefsInput) *ipn.Prefs {
 		p.ExitNodeID = tailcfg.StableNodeID(strings.TrimSpace(*in.ExitNodeID))
 	}
 	return p
-}
-
-func normalizeControlURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(strings.TrimRight(trimmed, "/"), ipn.DefaultControlURL) {
-		return ipn.DefaultControlURL
-	}
-	return trimmed
 }
 
 func (e *wasmEngine) applyPrefs(in wasmPrefsInput) error {
@@ -941,23 +932,6 @@ func (e *wasmEngine) buildSnapshot() wasmSnapshot {
 	}
 }
 
-func tailnetNodeLabel(dnsName, hostName, magicSuffix, id string) string {
-	dns := strings.TrimSuffix(strings.TrimSpace(dnsName), ".")
-	sfx := strings.TrimSuffix(strings.TrimSpace(magicSuffix), ".")
-	if dns != "" {
-		if sfx != "" && strings.HasSuffix(strings.ToLower(dns), "."+strings.ToLower(sfx)) {
-			return dns[:len(dns)-len(sfx)-1]
-		}
-		if sfx == "" {
-			if i := strings.IndexByte(dns, '.'); i > 0 {
-				return dns[:i]
-			}
-		}
-		return dns
-	}
-	return cmp.Or(strings.TrimSpace(hostName), id)
-}
-
 func convertPeerStatus(p *ipnstate.PeerStatus, pqCapable bool) wasmPeerInfo {
 	ips := make([]string, 0, len(p.TailscaleIPs))
 	for _, addr := range p.TailscaleIPs {
@@ -1163,29 +1137,9 @@ func (e *wasmEngine) pingPeer(peerID string) (string, error) {
 }
 
 func (e *wasmEngine) dial(host string, port int) (uint64, error) {
-	if port <= 0 || port > 65535 {
-		return 0, fmt.Errorf("invalid port %d", port)
-	}
-
-	cleanHost := strings.TrimRight(strings.TrimSpace(host), ".")
-	cleanHost = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(cleanHost, "["), "]"))
-	cleanHost = strings.TrimRight(cleanHost, ".")
-	if cleanHost == "" {
-		return 0, errors.New("not allowed: empty host")
-	}
-	lowerHost := strings.ToLower(cleanHost)
-	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
-		return 0, errors.New("not allowed: loopback target blocked")
-	}
-	addrHost := cleanHost
-	if idx := strings.IndexByte(addrHost, '%'); idx >= 0 {
-		addrHost = addrHost[:idx]
-	}
-	if ip, err := netip.ParseAddr(addrHost); err == nil {
-		u := ip.Unmap()
-		if u.IsLoopback() || u.IsUnspecified() {
-			return 0, errors.New("not allowed: loopback or unspecified IP target blocked")
-		}
+	cleanHost, err := validateDialTarget(host, port)
+	if err != nil {
+		return 0, err
 	}
 
 	if st := e.lb.State(); st != ipn.Running {

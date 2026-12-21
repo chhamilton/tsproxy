@@ -9,9 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -47,17 +45,6 @@ func (l *jsPacketListener) registerInterfaces() {
 	netmon.RegisterInterfaceGetter(l.getInterfaces)
 }
 
-func extractProbeHost(rawURL string) string {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return ""
-	}
-	if u, err := url.Parse(trimmed); err == nil && u.Hostname() != "" {
-		return u.Hostname()
-	}
-	return trimmed
-}
-
 func (l *jsPacketListener) hasLocalIPs() bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -84,21 +71,11 @@ func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) (changed bo
 		}
 		parsed = append(parsed, ip.Unmap())
 	}
-	slices.SortFunc(parsed, netip.Addr.Compare)
-
 	l.mu.Lock()
-	changed = len(parsed) != len(l.localIPs)
-	if !changed {
-		for i := range parsed {
-			if parsed[i] != l.localIPs[i] {
-				changed = true
-				break
-			}
-		}
-	}
-	l.localIPs = parsed
+	sorted, changed := diffSortedLocalIPs(l.localIPs, parsed)
+	l.localIPs = sorted
 	l.mu.Unlock()
-	return changed, len(parsed) > 0
+	return changed, len(sorted) > 0
 }
 
 func (l *jsPacketListener) getInterfaces() ([]netmon.Interface, error) {
