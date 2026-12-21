@@ -10,8 +10,12 @@ export default defineConfig({
       '@tsproxy/shared': path.resolve(__dirname, 'packages/shared/src/index.ts'),
     },
   },
+  esbuild: {
+    jsx: 'automatic',
+    jsxImportSource: 'preact',
+  },
   test: {
-    include: ['packages/*/test/**/*.test.ts'],
+    include: ['packages/*/test/**/*.test.{ts,tsx}'],
     environment: 'node',
   },
 });

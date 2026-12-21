@@ -1,11 +1,8 @@
 import {
-  CombinedConflict,
   EngineStatus,
   FailSafeMode,
   ProxyMode,
-  analyzeCombinedRoutes,
   decodeRendezvousUri,
-  generatePacScript,
   isAllowedBrowseUrl,
 } from "@tsproxy/shared";
 import {
@@ -18,37 +15,13 @@ import {
   ThemePreference,
 } from "../shared-types.js";
 import { AutoRestartPolicy } from "./auto-restart.js";
+import { FAIL_CLOSED_NOTIF_ID, FailClosedManager } from "./fail-closed-manager.js";
 import { LocalPortTransport } from "./local-port-transport.js";
 import { createInitialPreflight, probeEnvironmentPreflight } from "./preflight.js";
+import { ProxyApplier } from "./proxy-applier.js";
 import { RemoteWsTransport } from "./remote-ws-transport.js";
 
-const FAIL_CLOSED_NOTIF_ID = "tsproxy-fail-closed";
-const FAIL_OPEN_NOTIF_ID = "tsproxy-fail-open";
 export const KEEPALIVE_ALARM_NAME = "tsproxy-health-check";
-
-function proxySet(details: chrome.types.ChromeSettingSetDetails): Promise<void> {
-  return new Promise((resolve, reject) => {
-    chrome.proxy.settings.set(details, () => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else {
-        resolve();
-      }
-    });
-  });
-}
-
-function proxyClear(details: chrome.types.ChromeSettingClearDetails): Promise<void> {
-  return new Promise((resolve, reject) => {
-    chrome.proxy.settings.clear(details, () => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else {
-        resolve();
-      }
-    });
-  });
-}
 
 interface PersistedExtensionConfig {
   proxyMode: ProxyMode;
@@ -76,16 +49,14 @@ const DEFAULT_CONFIG: PersistedExtensionConfig = {
 
 export class ProxyController {
   private config: PersistedExtensionConfig = { ...DEFAULT_CONFIG, remoteEngines: {} };
-  private failClosedAlert: FailClosedAlert | null = null;
+  private readonly failClosed = new FailClosedManager();
+  private readonly proxyApplier = new ProxyApplier();
   private preflight: EnvironmentPreflight = createInitialPreflight();
-  private combinedConflicts: CombinedConflict[] = [];
   private lastError: string | null = null;
   private pendingTailnetAutoSwitch = false;
   private pendingOpenLoginUrl = false;
   private lastOpenedBrowseUrl: string | null = null;
   private lastSyncedModeKey: string | null = null;
-  private lastAppliedProxyKey: string | null = null;
-  private lastIndicatorKey: string | null = null;
   private popupPorts = new Set<chrome.runtime.Port>();
 
   private readonly autoRestartPolicy = new AutoRestartPolicy();
@@ -139,7 +110,7 @@ export class ProxyController {
     }
 
     if (sessionData.failClosedAlert) {
-      this.failClosedAlert = sessionData.failClosedAlert as FailClosedAlert;
+      this.failClosed.load(sessionData.failClosedAlert as FailClosedAlert);
     }
 
     for (const rec of Object.values(this.config.remoteEngines)) {
@@ -152,7 +123,7 @@ export class ProxyController {
     if (
       this.config.proxyMode !== "default" &&
       this.config.proxyMode !== "direct" &&
-      !this.failClosedAlert?.active
+      !this.failClosed.isActive()
     ) {
       if (!this.hasReadyRouteForCurrentMode()) {
         // Give local/remote engines a brief window on fresh SW wake before asserting fail-closed
@@ -162,7 +133,7 @@ export class ProxyController {
               this.config.proxyMode !== "default" &&
               this.config.proxyMode !== "direct" &&
               !this.hasReadyRouteForCurrentMode() &&
-              !this.failClosedAlert?.active
+              !this.failClosed.isActive()
             ) {
               void this.triggerFailSafe("Engine offline after browser/worker restart");
             }
@@ -202,9 +173,9 @@ export class ProxyController {
             this.config.proxyMode !== "default" &&
             this.preflight.proxyLevelOfControl !== "controlled_by_this_extension"
           ) {
-            this.lastAppliedProxyKey = null;
+            this.proxyApplier.invalidateProxyCache();
           }
-          return this.syncBlockedIndicator();
+          return this.proxyApplier.syncBlockedIndicator(this.preflight);
         })
         .then(() => this.broadcastState());
     };
@@ -231,7 +202,7 @@ export class ProxyController {
     });
     void this.readyPromise.then(async () => {
       await this.refreshPreflight();
-      await this.syncBlockedIndicator();
+      await this.proxyApplier.syncBlockedIndicator(this.preflight);
       await this.localTransport.checkLivenessIfStale();
       try {
         port.postMessage({ type: "STATE_SNAPSHOT", state: this.getSnapshot() });
@@ -248,7 +219,7 @@ export class ProxyController {
     switch (cmd.type) {
       case "popup.getState": {
         await this.refreshPreflight();
-        await this.syncBlockedIndicator();
+        await this.proxyApplier.syncBlockedIndicator(this.preflight);
         await this.localTransport.checkLivenessIfStale();
         return this.getSnapshot();
       }
@@ -260,7 +231,7 @@ export class ProxyController {
       }
       case "preflight.recheck": {
         await this.refreshPreflight();
-        await this.syncBlockedIndicator();
+        await this.proxyApplier.syncBlockedIndicator(this.preflight);
         this.broadcastState();
         return this.getSnapshot();
       }
@@ -405,19 +376,11 @@ export class ProxyController {
 
   private async handleNotificationButton(btnIdx: number): Promise<void> {
     await this.readyPromise;
-    const hasLocal = this.hasLocalEngineEntry();
-    if (hasLocal) {
-      if (btnIdx === 0) {
-        await this.localTransport.launchOrFocusIwa();
-      } else {
-        await this.setProxyMode("default");
-      }
+    const action = this.failClosed.resolveNotificationAction(btnIdx, this.hasLocalEngineEntry());
+    if (action === "relaunch") {
+      await this.localTransport.launchOrFocusIwa();
     } else {
-      if (btnIdx === 0) {
-        await this.setProxyMode("default");
-      } else {
-        await this.setProxyMode("direct");
-      }
+      await this.setProxyMode(action);
     }
   }
 
@@ -632,7 +595,7 @@ export class ProxyController {
     await this.saveConfig();
     void this.syncHealthAlarm();
 
-    if (this.failClosedAlert?.active && this.hasReadyRouteForCurrentMode()) {
+    if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
       await this.clearFailClosedAlert();
     }
 
@@ -667,7 +630,7 @@ export class ProxyController {
       this.lastOpenedBrowseUrl = null;
     }
 
-    if (this.failClosedAlert?.active && this.hasReadyRouteForCurrentMode()) {
+    if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
       await this.clearFailClosedAlert();
     }
 
@@ -677,7 +640,7 @@ export class ProxyController {
 
   private async handleRemoteStatusUpdate(_engineId: string, _status: EngineStatus): Promise<void> {
     await this.readyPromise;
-    if (this.failClosedAlert?.active && this.hasReadyRouteForCurrentMode()) {
+    if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
       await this.clearFailClosedAlert();
     }
     await this.reconcileActiveProxy();
@@ -722,7 +685,7 @@ export class ProxyController {
     await this.refreshPreflight();
     if (!this.preflight.canControlProxy) {
       this.lastError = this.preflight.proxyMessage;
-      await this.syncBlockedIndicator();
+      await this.proxyApplier.syncBlockedIndicator(this.preflight);
       this.broadcastState();
       return;
     }
@@ -786,7 +749,7 @@ export class ProxyController {
 
   private async reconcileActiveProxy(): Promise<void> {
     const mode = this.config.proxyMode;
-    if (mode === "default" || mode === "direct" || this.failClosedAlert?.active) {
+    if (mode === "default" || mode === "direct" || this.failClosed.isActive()) {
       return;
     }
 
@@ -833,194 +796,45 @@ export class ProxyController {
       await this.saveConfig();
       await this.clearFailClosedAlert();
       await this.applyEffectiveProxy(true);
-      chrome.notifications.create(FAIL_OPEN_NOTIF_ID, {
-        type: "basic",
-        iconUrl: "icons/icon-128.png",
-        title: "TsProxy: Reverted to Default Proxy",
-        message: `${reason}. Fail-open policy restored default browser proxy.`,
-      });
+      this.failClosed.notifyFailOpen(reason);
       return;
     }
 
-    this.failClosedAlert = {
-      active: true,
-      reason,
-      targetMode,
-      at: Date.now(),
-    };
-    await chrome.storage.session.set({ failClosedAlert: this.failClosedAlert });
-    await this.applyEffectiveProxy(true);
-
-    const hasLocal = this.hasLocalEngineEntry();
-    chrome.notifications.create(FAIL_CLOSED_NOTIF_ID, {
-      type: "basic",
-      iconUrl: "icons/icon-128.png",
-      title: "TsProxy: Tunnel Disconnected (Fail-Closed)",
-      message: `${reason}. Targeted traffic is blocked until you relaunch or switch proxy mode.`,
-      requireInteraction: true,
-      buttons: hasLocal
-        ? [{ title: "Relaunch Engine" }, { title: "Switch to Default" }]
-        : [{ title: "Switch to Default" }, { title: "Switch to Direct" }],
-    });
+    await this.failClosed.activate(reason, targetMode, this.hasLocalEngineEntry(), () =>
+      this.applyEffectiveProxy(true)
+    );
   }
 
   private async clearFailClosedAlert(): Promise<void> {
-    if (this.failClosedAlert) {
-      this.failClosedAlert = null;
-      await chrome.storage.session.remove(["failClosedAlert"]);
-      try {
-        chrome.notifications.clear(FAIL_CLOSED_NOTIF_ID);
-      } catch {
-        // Ignore
-      }
-    }
+    await this.failClosed.clear();
   }
 
   private async applyEffectiveProxy(force = false): Promise<void> {
-    const allEngines = this.getAllStatuses();
-    let attemptedProxySet = false;
-
-    try {
-      if (this.failClosedAlert?.active) {
-        const pac = generatePacScript({
-          mode: "fail_closed",
-          failClosedTargetMode: this.failClosedAlert.targetMode,
-          allEngines,
-        });
-        if (this.preflight.proxyApiAvailable && this.preflight.hasProxyPermission) {
-          const proxyKey = `pac:${pac}`;
-          if (force || proxyKey !== this.lastAppliedProxyKey) {
-            attemptedProxySet = true;
-            await proxySet({
-              value: { mode: "pac_script", pacScript: { data: pac } },
-              scope: "regular",
-            });
-            this.lastAppliedProxyKey = proxyKey;
-          }
-        }
-        await this.updateActionIndicator(
-          "alert",
-          "!",
-          "#dc2626",
-          `FAIL-CLOSED: ${this.failClosedAlert.reason}`,
-          force
-        );
-      } else {
-        const mode = this.config.proxyMode;
-        if (mode === "default") {
-          this.combinedConflicts = [];
-          if (this.preflight.proxyApiAvailable && this.preflight.hasProxyPermission) {
-            const proxyKey = "default";
-            if (force || proxyKey !== this.lastAppliedProxyKey) {
-              await proxyClear({ scope: "regular" });
-              this.lastAppliedProxyKey = proxyKey;
-            }
-          }
-          await this.updateActionIndicator(
-            "default",
-            "",
-            "#64748b",
-            "TsProxy: Default (System)",
-            force
-          );
-        } else if (mode === "direct") {
-          this.combinedConflicts = [];
-          const proxyKey = "direct";
-          if (force || proxyKey !== this.lastAppliedProxyKey) {
-            attemptedProxySet = true;
-            await proxySet({ value: { mode: "direct" }, scope: "regular" });
-            this.lastAppliedProxyKey = proxyKey;
-          }
-          await this.updateActionIndicator(
-            "direct",
-            "",
-            "#0ea5e9",
-            "TsProxy: Direct (No Proxy)",
-            force
-          );
-        } else if (mode === "tailnet") {
-          this.combinedConflicts = [];
-          const eng = this.getActiveEngineStatus();
-          if (eng && eng.socksPort) {
-            const pac = generatePacScript({ mode: "tailnet", activeEngine: eng });
-            const proxyKey = `pac:${pac}`;
-            if (force || proxyKey !== this.lastAppliedProxyKey) {
-              attemptedProxySet = true;
-              await proxySet({
-                value: { mode: "pac_script", pacScript: { data: pac } },
-                scope: "regular",
-              });
-              this.lastAppliedProxyKey = proxyKey;
-            }
-          }
-          await this.updateActionIndicator("tailnet", "", "#16a34a", "TsProxy: Tailnet Only", force);
-        } else if (mode === "combined") {
-          const running = this.getAllRunningEngines();
-          const analysis = analyzeCombinedRoutes(running);
-          this.combinedConflicts = analysis.conflicts;
-          if (running.length > 0) {
-            const pac = generatePacScript({ mode: "combined", allEngines: running });
-            const proxyKey = `pac:${pac}`;
-            if (force || proxyKey !== this.lastAppliedProxyKey) {
-              attemptedProxySet = true;
-              await proxySet({
-                value: { mode: "pac_script", pacScript: { data: pac } },
-                scope: "regular",
-              });
-              this.lastAppliedProxyKey = proxyKey;
-            }
-          }
-          await this.updateActionIndicator(
-            analysis.conflicts.length > 0 ? "combined-conflict" : "combined",
-            "",
-            "#6366f1",
-            analysis.conflicts.length > 0
-              ? `TsProxy: Combined (${running.length} engines, ${analysis.conflicts.length} conflict(s))`
-              : `TsProxy: Combined (${running.length} engines)`,
-            force
-          );
-        } else if (mode === "exit_node") {
-          this.combinedConflicts = [];
-          const eng = this.getActiveEngineStatus();
-          if (eng && eng.socksPort && eng.activeExitNode) {
-            const pac = generatePacScript({ mode: "exit_node", activeEngine: eng });
-            const proxyKey = `pac:${pac}`;
-            if (force || proxyKey !== this.lastAppliedProxyKey) {
-              attemptedProxySet = true;
-              await proxySet({
-                value: { mode: "pac_script", pacScript: { data: pac } },
-                scope: "regular",
-              });
-              this.lastAppliedProxyKey = proxyKey;
-            }
-          }
-          await this.updateActionIndicator(
-            "exit_node",
-            "",
-            "#c026d3",
-            `TsProxy: Exit Node (${eng?.activeExitNode?.label ?? "None"})`,
-            force
-          );
-        }
-      }
-    } catch (err) {
-      this.lastAppliedProxyKey = null;
-      this.lastIndicatorKey = null;
-      this.lastError = err instanceof Error ? err.message : String(err);
+    const res = await this.proxyApplier.apply({
+      mode: this.config.proxyMode,
+      failClosedAlert: this.failClosed.getAlert(),
+      preflight: this.preflight,
+      activeEngine: this.getActiveEngineStatus(),
+      allEngines: this.getAllStatuses(),
+      runningEngines: this.getAllRunningEngines(),
+      force,
+    });
+    if (res.error !== null) {
+      this.lastError = res.error;
       await this.refreshPreflight();
-      await this.syncBlockedIndicator();
+      await this.proxyApplier.syncBlockedIndicator(this.preflight);
       return;
     }
 
-    if (attemptedProxySet || force) {
+    if (res.attemptedProxySet || force) {
       await this.refreshPreflight();
       if (
-        attemptedProxySet &&
+        res.attemptedProxySet &&
         this.preflight.proxyLevelOfControl !== "controlled_by_this_extension"
       ) {
         this.lastError = this.preflight.proxyMessage;
       }
-      await this.syncBlockedIndicator();
+      await this.proxyApplier.syncBlockedIndicator(this.preflight);
     }
     this.syncModeToLocalIwa();
   }
@@ -1028,7 +842,7 @@ export class ProxyController {
   private syncModeToLocalIwa(force = false): void {
     if (!this.localTransport.isConnected()) return;
     const mode = this.config.proxyMode;
-    const failClosed = Boolean(this.failClosedAlert?.active);
+    const failClosed = this.failClosed.isActive();
     const key = `${mode}|${failClosed}`;
     if (!force && this.lastSyncedModeKey === key) return;
     this.lastSyncedModeKey = key;
@@ -1042,65 +856,6 @@ export class ProxyController {
           this.lastSyncedModeKey = null;
         }
       });
-  }
-
-  private async syncBlockedIndicator(): Promise<void> {
-    if (this.preflight.canControlProxy) {
-      return;
-    }
-    if (this.preflight.proxyStatus === "error") {
-      await this.updateActionIndicator(
-        "alert",
-        "LOCK",
-        "#dc2626",
-        `TsProxy: Proxy Blocked — ${this.preflight.proxyMessage}`
-      );
-    } else if (this.preflight.proxyLevelOfControl === "controlled_by_other_extensions") {
-      await this.updateActionIndicator(
-        "alert",
-        "OVR",
-        "#d97706",
-        `TsProxy: Proxy Overridden — ${this.preflight.proxyMessage}`
-      );
-    }
-  }
-
-  private async updateActionIndicator(
-    iconKey:
-      | "default"
-      | "direct"
-      | "tailnet"
-      | "combined"
-      | "combined-conflict"
-      | "exit_node"
-      | "alert",
-    text: string,
-    color: string,
-    title: string,
-    force = false
-  ): Promise<void> {
-    const key = `${iconKey}|${text}|${color}|${title}`;
-    if (!force && key === this.lastIndicatorKey) {
-      return;
-    }
-    this.lastIndicatorKey = key;
-    const tasks: Promise<unknown>[] = [
-      chrome.action.setIcon({
-        path: {
-          16: `icons/modes/${iconKey}-16.png`,
-          32: `icons/modes/${iconKey}-32.png`,
-        },
-      }),
-      chrome.action.setBadgeText({ text }),
-      chrome.action.setTitle({ title }),
-    ];
-    if (text !== "") {
-      tasks.push(
-        chrome.action.setBadgeBackgroundColor({ color }),
-        chrome.action.setBadgeTextColor({ color: "#ffffff" })
-      );
-    }
-    await Promise.allSettled(tasks);
   }
 
   private async refreshPreflight(): Promise<EnvironmentPreflight> {
@@ -1177,8 +932,8 @@ export class ProxyController {
       levelOfControl: this.preflight.proxyLevelOfControl,
       preflight: this.preflight,
       theme: this.config.theme,
-      combinedConflicts: this.combinedConflicts,
-      failClosedAlert: this.failClosedAlert,
+      combinedConflicts: this.proxyApplier.getCombinedConflicts(),
+      failClosedAlert: this.failClosed.getAlert(),
       engines: this.buildEngineViews(),
       lastError: this.lastError,
     };
