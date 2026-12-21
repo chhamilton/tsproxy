@@ -50,12 +50,13 @@ class MockWebSocket {
   }
 }
 
+const realDateNow = Date.now;
 const realSetImmediate = globalThis.setImmediate;
 const realSetTimeout = globalThis.setTimeout;
 
 async function waitForCondition(fn: () => boolean, label: string, timeoutMs = 2000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = realDateNow() + timeoutMs;
+  while (realDateNow() < deadline) {
     if (fn()) return;
     await new Promise<void>((r) => realSetTimeout(r, 1));
   }
@@ -167,7 +168,7 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
 
     // At 10s and 20s -> still within 25s stale window, sends pings
     await vi.advanceTimersByTimeAsync(20_000);
-    await flushMicrotasks();
+    await waitForCondition(() => ws1.sent.length === 3, "2 encrypted control.ping frames");
     expect(ws1.closedWith).toHaveLength(0);
     expect(ws1.sent.length).toBe(3); // auth JSON + 2 encrypted control.ping frames
 
@@ -186,12 +187,13 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
   it("stays connected while decrypted control.pong or status.update frames arrive", async () => {
     const rec = makeRecord();
     const onDisconnected = vi.fn();
+    const onStatusUpdate = vi.fn();
     const transport = new RemoteWsTransport(
       rec,
       {
         getProfileLabel: () => "Secondary",
         onPairCredentials: vi.fn(),
-        onStatusUpdate: vi.fn(),
+        onStatusUpdate,
         onAuthError: vi.fn(),
         onDisconnected,
       },
@@ -204,39 +206,49 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     await waitForCondition(() => transport.isConnected(), "initial connect for keepalive");
 
     let seq = 0;
+    let expectedUpdates = 0;
     for (let i = 0; i < 4; i++) {
       await vi.advanceTimersByTimeAsync(10_000);
-      const frame =
-        i % 2 === 0
-          ? await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, seq++, {
-              type: "control.pong",
-              ts: Date.now(),
-            })
-          : await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, seq++, {
-              type: "status.update",
-              status: {
-                instanceId: rec.id,
-                label: "Host",
-                appVersion: "0.4.1",
-                engineMode: "tailscale",
-                backendState: "Running",
-                controlUrl: "https://controlplane.tailscale.com",
-                magicDnsSuffix: "ts.net",
-                searchDomains: [],
-                derpHosts: [],
-                socksPort: 12345,
-                controlPort: rec.port,
-                selfNode: null,
-                peers: [],
-                acceptedSubnets: [],
-                activeExitNode: null,
-                prefs: defaultTailscalePrefs(),
-                browseToUrl: null,
-                errorMessage: null,
-              },
-            });
+      const isStatus = i % 2 !== 0;
+      const frame = isStatus
+        ? await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, seq++, {
+            type: "status.update",
+            status: {
+              instanceId: rec.id,
+              label: "Host",
+              appVersion: "0.4.1",
+              engineMode: "tailscale",
+              backendState: "Running",
+              controlUrl: "https://controlplane.tailscale.com",
+              magicDnsSuffix: "ts.net",
+              searchDomains: [],
+              derpHosts: [],
+              socksPort: 12345,
+              controlPort: rec.port,
+              selfNode: null,
+              peers: [],
+              acceptedSubnets: [],
+              activeExitNode: null,
+              prefs: defaultTailscalePrefs(),
+              browseToUrl: null,
+              errorMessage: null,
+            },
+          })
+        : await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, seq++, {
+            type: "control.pong",
+            ts: Date.now(),
+          });
       ws.emitMessage(frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) as ArrayBuffer);
-      await flushMicrotasks();
+      if (isStatus) {
+        expectedUpdates += 1;
+        await waitForCondition(
+          () => onStatusUpdate.mock.calls.length === expectedUpdates,
+          "status.update processed"
+        );
+      } else {
+        await new Promise<void>((r) => realSetTimeout(r, 25));
+        await flushMicrotasks();
+      }
     }
 
     expect(transport.isConnected()).toBe(true);
@@ -416,7 +428,7 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
         badCredFrame.byteOffset + badCredFrame.byteLength
       ) as ArrayBuffer
     );
-    await flushMicrotasks();
+    await waitForCondition(() => ws3.closedWith.length > 0, "invalid pair.credentials close");
     expect(onPairCredentials).not.toHaveBeenCalled();
     expect(ws3.closedWith).toEqual([{ code: 4003, reason: "Invalid pair credentials" }]);
     t3.stop();
@@ -674,7 +686,7 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     ws4.emitMessage(
       wrongFrame.buffer.slice(wrongFrame.byteOffset, wrongFrame.byteOffset + wrongFrame.byteLength) as ArrayBuffer
     );
-    await flushMicrotasks();
+    await waitForCondition(() => ws4.closedWith.length > 0, "expected pair credentials close");
     expect(onPairCredentials).not.toHaveBeenCalled();
     expect(ws4.closedWith).toEqual([{ code: 4003, reason: "Expected pair credentials" }]);
     const countAfterWrongFrame = MockWebSocket.instances.length;
@@ -707,6 +719,7 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
 
     const ws2 = MockWebSocket.instances[1]!;
     await completeAuthHandshake(ws2, rec);
+    await waitForCondition(() => transport.isConnected(), "reconnect auth complete");
     const authJson2 = JSON.parse(String(ws2.sent[0])) as { label: string };
     expect(authJson2.label).toBe("Renamed Profile");
     expect(onDisconnected).not.toHaveBeenCalled();

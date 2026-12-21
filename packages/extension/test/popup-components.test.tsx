@@ -371,6 +371,7 @@ describe("Popup utilities and Preact components", () => {
       />,
       container
     );
+    await vi.advanceTimersByTimeAsync(20);
     await flush();
     expect(container.textContent).toContain("expires in 1:00");
     expect(container.textContent).toContain("Work Profile");
@@ -392,6 +393,7 @@ describe("Popup utilities and Preact components", () => {
 
     // Advance past invite expiry -> flips to No active key
     await vi.advanceTimersByTimeAsync(61_000);
+    await vi.advanceTimersByTimeAsync(20);
     await flush();
     expect(container.textContent).toContain("No active key");
     expect(container.textContent).toContain("Generate & Copy Key");
@@ -634,18 +636,22 @@ describe("Popup utilities and Preact components", () => {
       )!;
     expect(logoutBtn().textContent?.trim()).toBe("Log Out");
     logoutBtn().click();
+    await vi.advanceTimersByTimeAsync(20);
     await flush();
     expect(logoutBtn().textContent?.trim()).toBe("Confirm Log Out");
     expect(mock.commands.some((c) => c.type === "engine.adminRpc" && c.req.method === "engine.logout")).toBe(false);
 
     await vi.advanceTimersByTimeAsync(4000);
+    await vi.advanceTimersByTimeAsync(20);
     await flush();
     expect(logoutBtn().textContent?.trim()).toBe("Log Out");
 
     // Click twice to confirm logout
     logoutBtn().click();
+    await vi.advanceTimersByTimeAsync(20);
     await flush();
     logoutBtn().click();
+    await vi.advanceTimersByTimeAsync(20);
     await flush();
     expect(mock.commands).toContainEqual({
       type: "engine.adminRpc",
