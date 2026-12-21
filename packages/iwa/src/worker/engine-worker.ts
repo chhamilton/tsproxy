@@ -374,6 +374,7 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
     }
     wasmEngine = handle;
     wasmError = null;
+    networkRecovery.start();
     broadcastAll();
   } catch (err) {
     if (gen !== engineGen) {

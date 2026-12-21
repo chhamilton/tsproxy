@@ -390,4 +390,25 @@ describe("DirectSocketsUdpBridge", () => {
       warnSpy.mockRestore();
     }
   });
+
+  it("bounds sock.close() in probeLocalIps when opened times out and close() never resolves", async () => {
+    vi.useFakeTimers();
+    const closeSpy = vi.fn(() => new Promise<void>(() => {}));
+    const factory = () =>
+      ({
+        opened: new Promise(() => {}),
+        closed: new Promise<void>(() => {}),
+        close: closeSpy,
+      }) as UdpSocketLike;
+    try {
+      const bridge = new DirectSocketsUdpBridge({ factory });
+      const probePromise = bridge.probeLocalIps();
+      await vi.advanceTimersByTimeAsync(2100);
+      const ips = await probePromise;
+      expect(ips).toEqual([]);
+      expect(closeSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

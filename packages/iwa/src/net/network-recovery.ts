@@ -29,7 +29,12 @@ export class NetworkRecoveryScheduler {
   private pendingReason: string | null = null;
   private activeSeq = 0;
   private inFlight = false;
-  private queued: { reason: string; forceReset: boolean } | null = null;
+  private currentReason: string | null = null;
+  private queued: {
+    reason: string;
+    forceReset: boolean;
+    waiters: Array<(res: NetworkRefreshResult | null) => void>;
+  } | null = null;
   private stopped = false;
 
   constructor(private readonly opts: NetworkRecoveryOptions) {
@@ -61,7 +66,7 @@ export class NetworkRecoveryScheduler {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    this.queued = null;
+    this.drainQueuedWaitersNull();
   }
 
   notifyOffline(): void {
@@ -122,31 +127,64 @@ export class NetworkRecoveryScheduler {
     this.clearSettleTimer();
   }
 
+  private drainQueuedWaitersNull(): void {
+    if (!this.queued) {
+      return;
+    }
+    const pending = this.queued.waiters;
+    this.queued = null;
+    for (const resolve of pending) {
+      resolve(null);
+    }
+  }
+
   private async runSerialized(
     reason: string,
     forceReset: boolean
   ): Promise<NetworkRefreshResult | null> {
     if (this.inFlight) {
-      this.queued = {
-        reason,
-        forceReset: forceReset || Boolean(this.queued?.forceReset),
-      };
-      return null;
+      if (reason === "offline" && !forceReset && this.currentReason === "offline" && !this.queued) {
+        return null;
+      }
+      return new Promise<NetworkRefreshResult | null>((resolve) => {
+        if (this.queued) {
+          this.queued.reason = reason;
+          this.queued.forceReset = forceReset || this.queued.forceReset;
+          this.queued.waiters.push(resolve);
+        } else {
+          this.queued = {
+            reason,
+            forceReset,
+            waiters: [resolve],
+          };
+        }
+      });
     }
 
     this.inFlight = true;
-    let lastResult: NetworkRefreshResult | null = null;
+    this.currentReason = reason;
+    let firstResult: NetworkRefreshResult | null = null;
     try {
-      lastResult = await this.opts.refresh(reason, forceReset);
+      firstResult = await this.opts.refresh(reason, forceReset);
       while (!this.stopped && this.queued) {
         const next = this.queued;
         this.queued = null;
-        lastResult = await this.opts.refresh(next.reason, next.forceReset);
+        this.currentReason = next.reason;
+        let nextResult: NetworkRefreshResult | null = null;
+        try {
+          nextResult = await this.opts.refresh(next.reason, next.forceReset);
+        } finally {
+          for (const resolve of next.waiters) {
+            resolve(nextResult);
+          }
+        }
       }
     } finally {
       this.inFlight = false;
+      this.currentReason = null;
+      this.drainQueuedWaitersNull();
     }
-    return lastResult;
+    return firstResult;
   }
 
   private async executeRecoverySequence(

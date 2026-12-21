@@ -57,6 +57,9 @@ export class ProxyController {
   private pendingOpenLoginUrl = false;
   private lastOpenedBrowseUrl: string | null = null;
   private lastSyncedModeKey: string | null = null;
+  private proxyApplyInFlight: Promise<void> | null = null;
+  private proxyApplyQueued = false;
+  private proxyApplyQueuedForce = false;
   private popupPorts = new Set<chrome.runtime.Port>();
 
   private readonly autoRestartPolicy = new AutoRestartPolicy();
@@ -491,10 +494,13 @@ export class ProxyController {
     await this.readyPromise;
     if (!this.localTransport.isConnected()) return;
     void this.localTransport
-      .sendRpc({
-        method: "engine.refreshNetwork",
-        params: { reason: "extension-wake", forceReset: true },
-      })
+      .sendRpc(
+        {
+          method: "engine.refreshNetwork",
+          params: { reason: "extension-wake", forceReset: true },
+        },
+        15_000
+      )
       .catch(() => {
         // Ignore transient wake RPC errors
       });
@@ -809,7 +815,34 @@ export class ProxyController {
     await this.failClosed.clear();
   }
 
-  private async applyEffectiveProxy(force = false): Promise<void> {
+  private applyEffectiveProxy(force = false): Promise<void> {
+    if (this.proxyApplyInFlight) {
+      this.proxyApplyQueued = true;
+      this.proxyApplyQueuedForce = this.proxyApplyQueuedForce || force;
+      return this.proxyApplyInFlight;
+    }
+
+    this.proxyApplyInFlight = (async () => {
+      let nextForce = force;
+      try {
+        while (true) {
+          this.proxyApplyQueued = false;
+          this.proxyApplyQueuedForce = false;
+          await this.applyEffectiveProxyOnce(nextForce);
+          if (!this.proxyApplyQueued) {
+            break;
+          }
+          nextForce = this.proxyApplyQueuedForce;
+        }
+      } finally {
+        this.proxyApplyInFlight = null;
+      }
+    })();
+
+    return this.proxyApplyInFlight;
+  }
+
+  private async applyEffectiveProxyOnce(force: boolean): Promise<void> {
     const res = await this.proxyApplier.apply({
       mode: this.config.proxyMode,
       failClosedAlert: this.failClosed.getAlert(),

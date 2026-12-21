@@ -150,7 +150,7 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
       return false;
     } finally {
       if (sock) {
-        await sock.close().catch(() => {});
+        await withTimeout(sock.close(), 500, "UDP probe close").catch(() => {});
       }
     }
   }
@@ -188,7 +188,7 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
           // Best-effort probe; unreachable targets (e.g. IPv6 off, air-gapped LAN) are ignored.
         } finally {
           if (sock) {
-            await sock.close().catch(() => {});
+            await withTimeout(sock.close(), 500, "UDP probe close").catch(() => {});
           }
         }
       })

@@ -202,4 +202,139 @@ describe("NetworkRecoveryScheduler", () => {
 
     scheduler.stop();
   });
+
+  it("triggerImmediate waits for an in-flight poll, returns the queued forced result, and skips settle when healthy", async () => {
+    const calls: { reason: string; forceReset: boolean }[] = [];
+    let releaseFirst!: (r: NetworkRefreshResult) => void;
+    let firstStarted = false;
+    const refresh = vi.fn((reason: string, forceReset: boolean) => {
+      calls.push({ reason, forceReset });
+      if (!firstStarted) {
+        firstStarted = true;
+        return new Promise<NetworkRefreshResult>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        changed: false,
+        hasIP: true,
+        resetRan: forceReset,
+        healthy: true,
+      });
+    });
+
+    const scheduler = new NetworkRecoveryScheduler({
+      refresh,
+      isRunning: () => true,
+      settleDelaysMs: [2500],
+      pollIntervalMs: 15_000,
+    });
+    scheduler.start();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(calls).toEqual([{ reason: "poll", forceReset: false }]);
+
+    const wakePromise = scheduler.triggerImmediate("e2e-wake", true);
+    let wakeResolved = false;
+    void wakePromise.then(() => {
+      wakeResolved = true;
+    });
+    await Promise.resolve();
+    expect(wakeResolved).toBe(false);
+
+    releaseFirst({ changed: false, hasIP: true, resetRan: false, healthy: true });
+    const res = await wakePromise;
+    expect(res).toEqual({
+      changed: false,
+      hasIP: true,
+      resetRan: true,
+      healthy: true,
+    });
+    expect(calls).toEqual([
+      { reason: "poll", forceReset: false },
+      { reason: "e2e-wake", forceReset: true },
+    ]);
+
+    // Healthy + resetRan=true -> no follow-up settle timer scheduled
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls).toHaveLength(2);
+    scheduler.stop();
+  });
+
+  it("coalesces multiple overlapping callers with OR-merged forceReset and resolves queued waiters on stop()", async () => {
+    const calls: { reason: string; forceReset: boolean }[] = [];
+    let release!: (r: NetworkRefreshResult) => void;
+    const refresh = vi.fn((reason: string, forceReset: boolean) => {
+      calls.push({ reason, forceReset });
+      if (calls.length === 1) {
+        return new Promise<NetworkRefreshResult>((resolve) => {
+          release = resolve;
+        });
+      }
+      return Promise.resolve({ changed: true, hasIP: true, resetRan: forceReset, healthy: true });
+    });
+
+    const scheduler = new NetworkRecoveryScheduler({
+      refresh,
+      isRunning: () => true,
+      pollIntervalMs: 0,
+    });
+
+    const p1 = scheduler.triggerImmediate("first", false);
+    const p2 = scheduler.triggerImmediate("second", true);
+    const p3 = scheduler.triggerImmediate("third", false);
+    release({ changed: false, hasIP: true, resetRan: false, healthy: true });
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1).toEqual({ changed: false, hasIP: true, resetRan: false, healthy: true });
+    expect(r2).toEqual({ changed: true, hasIP: true, resetRan: true, healthy: true });
+    expect(r3).toEqual({ changed: true, hasIP: true, resetRan: true, healthy: true });
+    expect(calls).toEqual([
+      { reason: "first", forceReset: false },
+      { reason: "third", forceReset: true },
+    ]);
+
+    // stop() while queued resolves pending waiter with null
+    const calls2: { reason: string; forceReset: boolean }[] = [];
+    let release2!: (r: NetworkRefreshResult) => void;
+    const s2 = new NetworkRecoveryScheduler({
+      refresh: (reason, forceReset) => {
+        calls2.push({ reason, forceReset });
+        return new Promise<NetworkRefreshResult>((resolve) => {
+          release2 = resolve;
+        });
+      },
+      isRunning: () => true,
+      pollIntervalMs: 0,
+    });
+    const active = s2.triggerImmediate("active", true);
+    const queued = s2.triggerImmediate("queued", true);
+    s2.stop();
+    expect(await queued).toBeNull();
+    release2({ changed: false, hasIP: true, resetRan: true, healthy: true });
+    await active;
+    expect(calls2).toEqual([{ reason: "active", forceReset: true }]);
+  });
+
+  it("deduplicates redundant notifyOffline() calls while offline refresh is already in flight", async () => {
+    const calls: { reason: string; forceReset: boolean }[] = [];
+    let release!: (r: NetworkRefreshResult) => void;
+    const scheduler = new NetworkRecoveryScheduler({
+      refresh: (reason, forceReset) => {
+        calls.push({ reason, forceReset });
+        return new Promise<NetworkRefreshResult>((resolve) => {
+          release = resolve;
+        });
+      },
+      isRunning: () => true,
+      pollIntervalMs: 0,
+    });
+
+    scheduler.notifyOffline();
+    scheduler.notifyOffline();
+    release({ changed: false, hasIP: false, resetRan: false, healthy: false });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(calls).toEqual([{ reason: "offline", forceReset: false }]);
+    scheduler.stop();
+  });
 });

@@ -1901,6 +1901,10 @@ async function runTests() {
 
     // 10C: Explicit engine.refreshNetwork forced reset RPC (wake-detected path)
     log("TEST 10C: Explicit engine.refreshNetwork forced reset RPC");
+    await adminRpc(p1Popup, {
+      method: "engine.refreshNetwork",
+      params: { reason: "e2e-restore-sync", forceReset: false },
+    });
     await new Promise((r) => setTimeout(r, 3_000));
     const refreshRes = await adminRpc(p1Popup, {
       method: "engine.refreshNetwork",

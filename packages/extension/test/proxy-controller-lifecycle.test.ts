@@ -726,4 +726,53 @@ describe("ProxyController lifecycle hardening", () => {
     await flush();
     expect(env2.windowsCreate).toHaveBeenCalledTimes(1);
   });
+
+  it("serializes overlapping applyEffectiveProxy calls so the latest mode wins", async () => {
+    const env = createControllerEnv();
+    const order: string[] = [];
+    let releaseFirstSet!: () => void;
+    let firstSetStarted = false;
+
+    env.chromeMock.proxy.settings.set = vi.fn((details: unknown, cb?: () => void) => {
+      const mode = (details as { value?: { mode?: string } }).value?.mode ?? "unknown";
+      order.push(`set:${mode}`);
+      if (!firstSetStarted) {
+        firstSetStarted = true;
+        releaseFirstSet = () => cb?.();
+        return;
+      }
+      cb?.();
+    });
+    env.chromeMock.proxy.settings.clear = vi.fn((_details: unknown, cb?: () => void) => {
+      order.push("clear");
+      cb?.();
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa = env.connectLocalIwa();
+    iwa.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Running" }) });
+    await flush();
+    order.length = 0;
+
+    // Start tailnet apply (blocks inside proxy.settings.set), then switch to default
+    const tailnetPromise = controller.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    expect(order).toEqual(["set:pac_script"]);
+
+    const defaultPromise = controller.handleCommand({ type: "proxy.setMode", mode: "default" });
+    await flush();
+    // Must not interleave clear before first set completes
+    expect(order).toEqual(["set:pac_script"]);
+
+    releaseFirstSet();
+    await Promise.all([tailnetPromise, defaultPromise]);
+    await flush();
+
+    expect(order).toEqual(["set:pac_script", "clear"]);
+    expect(controller.getSnapshot().proxyMode).toBe("default");
+  });
 });

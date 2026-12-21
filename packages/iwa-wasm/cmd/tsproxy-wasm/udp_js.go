@@ -56,7 +56,9 @@ func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) (changed bo
 	if host := extractProbeHost(controlURL); host != "" {
 		extra.Call("push", host)
 	}
-	res, err := awaitJSPromise(context.Background(), l.bridge.Call("probeLocalIps", extra))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := awaitJSPromise(ctx, l.bridge.Call("probeLocalIps", extra))
 	if err != nil || res.Type() != js.TypeObject {
 		return false, l.hasLocalIPs()
 	}
