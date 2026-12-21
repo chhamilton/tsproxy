@@ -65,23 +65,32 @@ function ipInCidrs(v4: number | null, v6: number[] | null, cidrs: readonly strin
   return false;
 }
 
-function isLoopbackHost(h: string, v4: number | null, v6: number[] | null): boolean {
+function isLoopbackParsed(h: string, v4: number | null, v6: number[] | null): boolean {
   if (h === "localhost" || h.endsWith(".localhost")) return true;
-  if (v4 !== null && ((v4 & 0xff000000) >>> 0) === 0x7f000000) return true;
-  if (
-    v6 !== null &&
-    v6[0] === 0 &&
-    v6[1] === 0 &&
-    v6[2] === 0 &&
-    v6[3] === 0 &&
-    v6[4] === 0 &&
-    v6[5] === 0 &&
-    v6[6] === 0 &&
-    v6[7] === 1
-  ) {
-    return true;
+  if (v4 !== null && (v4 === 0 || ((v4 & 0xff000000) >>> 0) === 0x7f000000)) return true;
+  if (v6 !== null) {
+    const leadZero =
+      v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0;
+    if (leadZero && v6[5] === 0 && v6[6] === 0 && (v6[7] === 0 || v6[7] === 1)) {
+      return true;
+    }
+    if (
+      leadZero &&
+      v6[5] === 0xffff &&
+      ((v6[6]! & 0xff00) === 0x7f00 || (v6[6] === 0 && v6[7] === 0))
+    ) {
+      return true;
+    }
   }
   return false;
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const h = normalizeHost(host);
+  if (!h) return false;
+  const v4 = parseIpv4(h);
+  const v6 = v4 === null ? parseIpv6(h) : null;
+  return isLoopbackParsed(h, v4, v6);
 }
 
 function matchDomainOrSub(host: string, domain: string): boolean {
@@ -140,7 +149,7 @@ export function decideTargetRoute(host: string, ctx: TargetRouteContext): Target
 
   const v4 = parseIpv4(h);
   const v6 = v4 === null ? parseIpv6(h) : null;
-  if (isLoopbackHost(h, v4, v6)) {
+  if (isLoopbackParsed(h, v4, v6)) {
     return { action: "block", reason: "Loopback target blocked" };
   }
 

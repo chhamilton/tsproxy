@@ -30,10 +30,12 @@ export interface RemoteTransportCallbacks {
 export interface RemoteWsTransportOptions {
   keepAliveIntervalMs?: number;
   staleTimeoutMs?: number;
+  handshakeTimeoutMs?: number;
 }
 
 const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_STALE_TIMEOUT_MS = 25_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 
 export class RemoteWsTransport {
   private ws: WebSocket | null = null;
@@ -46,9 +48,11 @@ export class RemoteWsTransport {
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1000;
   private readonly keepAliveIntervalMs: number;
   private readonly staleTimeoutMs: number;
+  private readonly handshakeTimeoutMs: number;
 
   constructor(
     private readonly record: ImportedEngineRecord,
@@ -57,6 +61,7 @@ export class RemoteWsTransport {
   ) {
     this.keepAliveIntervalMs = options?.keepAliveIntervalMs ?? DEFAULT_KEEP_ALIVE_INTERVAL_MS;
     this.staleTimeoutMs = options?.staleTimeoutMs ?? DEFAULT_STALE_TIMEOUT_MS;
+    this.handshakeTimeoutMs = options?.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
   }
 
   getRecord(): ImportedEngineRecord {
@@ -169,6 +174,10 @@ export class RemoteWsTransport {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
     }
+    if (this.handshakeTimer !== null) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -211,6 +220,17 @@ export class RemoteWsTransport {
     }
 
     this.ws = ws;
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (this.ws === ws && !this.connected && !this.stopped) {
+        try {
+          ws.close(4000, "Handshake timed out");
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }, this.handshakeTimeoutMs);
+
     const secretBytes = fromBase64Url(this.record.secret);
     const inviteSeq = isPairing ? this.record.pendingInviteSeq! : 0;
     const inviteExpiresAt = isPairing ? this.record.pendingInviteExpiresAt! : 0;
@@ -223,15 +243,20 @@ export class RemoteWsTransport {
     let clientSeq = 0;
     let expectedServerSeq = 0;
 
-    // Serialize async message processing so sequence numbers remain strictly ordered
+    // Serialize async message processing and outbound commands so sequence numbers stay strictly ordered.
     let msgQueue: Promise<void> = Promise.resolve();
+    let sendQueue: Promise<void> = Promise.resolve();
 
-    const sendEncryptedCommand = async (cmd: ReadonlyClientCommand): Promise<void> => {
-      if (!c2sKey || ws.readyState !== WebSocket.OPEN) return;
-      const seq = clientSeq;
-      clientSeq += 1;
-      const frame = await encryptJsonFrame(c2sKey, DIR_CLIENT_TO_SERVER, seq, cmd);
-      ws.send(frame);
+    const sendEncryptedCommand = (cmd: ReadonlyClientCommand): Promise<void> => {
+      const next = sendQueue.then(async () => {
+        if (!c2sKey || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        const seq = clientSeq;
+        clientSeq += 1;
+        const frame = await encryptJsonFrame(c2sKey, DIR_CLIENT_TO_SERVER, seq, cmd);
+        ws.send(frame);
+      });
+      sendQueue = next.catch(() => {});
+      return next;
     };
 
     ws.onmessage = (event: MessageEvent) => {
@@ -253,7 +278,26 @@ export class RemoteWsTransport {
                 this.callbacks.onAuthError(this.record.id, this.authError);
                 return;
               }
-              serverNonce = fromBase64Url(msg.serverNonce);
+              if (typeof msg.serverNonce !== "string") {
+                this.authError = "Invalid server nonce";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
+              try {
+                serverNonce = fromBase64Url(msg.serverNonce);
+              } catch {
+                this.authError = "Invalid server nonce";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
+              if (serverNonce.length !== 32) {
+                this.authError = "Invalid server nonce";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
               clientNonce = randomBytes(32);
               let authMsg: WsHandshakeMessage;
               if (isPairing) {
@@ -303,7 +347,27 @@ export class RemoteWsTransport {
                 ws.close(4003, "Unexpected handshake response");
                 return;
               }
-              const serverMac = fromBase64Url(msg.serverMac);
+              if (typeof msg.serverMac !== "string") {
+                this.authError = "Server identity check failed";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
+              let serverMac: Uint8Array;
+              try {
+                serverMac = fromBase64Url(msg.serverMac);
+              } catch {
+                this.authError = "Server identity check failed";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
+              if (serverMac.length !== 32) {
+                this.authError = "Server identity check failed";
+                ws.close(4003, this.authError);
+                this.callbacks.onAuthError(this.record.id, this.authError);
+                return;
+              }
               const valid = isPairing
                 ? await verifyPairHandshakeMac(
                     secretBytes,
@@ -339,6 +403,10 @@ export class RemoteWsTransport {
               handshakePhase = "session";
               this.lastInboundAt = Date.now();
               if (!isPairing) {
+                if (this.handshakeTimer !== null) {
+                  clearTimeout(this.handshakeTimer);
+                  this.handshakeTimer = null;
+                }
                 this.connected = true;
                 this.authError = null;
                 this.lastConnectError = null;
@@ -371,7 +439,28 @@ export class RemoteWsTransport {
                 ws.close(4003, "Expected pair credentials");
                 return;
               }
+              let decodedSecretLen = 0;
+              if (typeof ev.clientSecret === "string") {
+                try {
+                  decodedSecretLen = fromBase64Url(ev.clientSecret).length;
+                } catch {
+                  decodedSecretLen = 0;
+                }
+              }
+              if (
+                typeof ev.clientId !== "string" ||
+                ev.clientId.length === 0 ||
+                typeof ev.clientSecret !== "string" ||
+                decodedSecretLen !== 32
+              ) {
+                ws.close(4003, "Invalid pair credentials");
+                return;
+              }
               await this.callbacks.onPairCredentials(this.record.id, ev.clientId, ev.clientSecret);
+              if (this.handshakeTimer !== null) {
+                clearTimeout(this.handshakeTimer);
+                this.handshakeTimer = null;
+              }
               awaitingCredentials = false;
               this.connected = true;
               this.authError = null;

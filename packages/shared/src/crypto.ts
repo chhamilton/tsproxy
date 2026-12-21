@@ -42,7 +42,7 @@ export function fromBase64Url(value: string): Uint8Array {
   return out;
 }
 
-export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) {
     return false;
   }

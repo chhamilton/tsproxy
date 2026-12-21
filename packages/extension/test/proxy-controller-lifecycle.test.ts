@@ -325,4 +325,96 @@ describe("ProxyController lifecycle hardening", () => {
     await flush();
     expect(env.windowsCreate).toHaveBeenCalledTimes(1);
   });
+
+  it("blocks disallowed browseToUrl schemes while permitting https and matching http control servers", async () => {
+    const env = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa = env.connectLocalIwa();
+    // 1. Disallowed chrome:// URL on engine.login RPC
+    iwa.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({
+        backendState: "NeedsLogin",
+        controlUrl: "https://controlplane.tailscale.com",
+        browseToUrl: "chrome://settings",
+      }),
+    });
+    await flush();
+    await expect(
+      controller.handleCommand({ type: "engine.adminRpc", req: { method: "engine.login" } })
+    ).rejects.toThrow("disallowed scheme");
+    expect(env.chromeMock.tabs.create).not.toHaveBeenCalled();
+
+    // 2. Disallowed http:// URL when controlUrl is https:// on pending STATUS_UPDATE
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({
+        backendState: "NeedsLogin",
+        controlUrl: "https://controlplane.tailscale.com",
+        browseToUrl: null,
+      }),
+    });
+    await flush();
+    // Send engine.login while browseToUrl is null so pendingOpenLoginUrl becomes true
+    const loginPromise = controller.handleCommand({
+      type: "engine.adminRpc",
+      req: { method: "engine.login" },
+    });
+    await flush();
+    const loginReq = iwa.posted.find(
+      (m) =>
+        typeof m === "object" &&
+        m !== null &&
+        (m as { req?: { method?: string } }).req?.method === "engine.login"
+    ) as { req: { reqId: string } };
+    iwa.emit({ type: "RPC_RESPONSE", reqId: loginReq.req.reqId, ok: true, result: { ok: true } });
+    await loginPromise;
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({
+        backendState: "NeedsLogin",
+        controlUrl: "https://controlplane.tailscale.com",
+        browseToUrl: "http://evil.example/login",
+      }),
+    });
+    await flush();
+    expect(env.chromeMock.tabs.create).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().lastError).toContain("disallowed scheme");
+
+    // 3. Allowed https:// URL opens tab
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({
+        backendState: "NeedsLogin",
+        controlUrl: "https://controlplane.tailscale.com",
+        browseToUrl: "https://login.tailscale.com/a/abc123",
+      }),
+    });
+    await flush();
+    await controller.handleCommand({ type: "engine.adminRpc", req: { method: "engine.login" } });
+    expect(env.chromeMock.tabs.create).toHaveBeenCalledWith({
+      url: "https://login.tailscale.com/a/abc123",
+    });
+
+    // 4. Allowed http:// URL when controlUrl itself is http:// (e.g. local Headscale/E2E)
+    env.chromeMock.tabs.create.mockClear();
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({
+        backendState: "NeedsLogin",
+        controlUrl: "http://127.0.0.1:8080",
+        browseToUrl: "http://127.0.0.1:8080/register/xyz",
+      }),
+    });
+    await flush();
+    await controller.handleCommand({ type: "engine.adminRpc", req: { method: "engine.login" } });
+    expect(env.chromeMock.tabs.create).toHaveBeenCalledWith({
+      url: "http://127.0.0.1:8080/register/xyz",
+    });
+  });
 });

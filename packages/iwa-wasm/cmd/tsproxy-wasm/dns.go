@@ -311,7 +311,7 @@ func querySingleTCPDNS(
 		return nil, err
 	}
 	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if respLen == 0 || respLen > 65535 {
+	if respLen == 0 {
 		return nil, errors.New("invalid TCP DNS response length")
 	}
 	respBuf := make([]byte, respLen)

@@ -756,4 +756,92 @@ describe("SSH relay auto port selection & bind fallback", () => {
       }
     }
   });
+
+  it("rejects interleaved frames during fragmentation and oversized PING, and tears down cleanly when upstream closes", async () => {
+    const connectUpgrade = async (
+      srv: CorpRelayV4Server,
+      host = "target.ts.net",
+      port = 22
+    ) => {
+      const pair = createMockSocketPair();
+      const handlePromise = srv.handleClient(pair.serverSocket);
+      let pending = new Uint8Array(0);
+      const readMore = async () => {
+        const { value, done } = await pair.clientReader.read();
+        if (done || !value) throw new Error("Unexpected EOF");
+        const merged = new Uint8Array(pending.length + value.length);
+        merged.set(pending, 0);
+        merged.set(value, pending.length);
+        pending = merged;
+      };
+      const readFrame = async () => {
+        while (true) {
+          const res = tryDecodeUnmaskedServerFrame(pending);
+          if (res.status === "ok") {
+            pending = pending.subarray(res.bytesConsumed);
+            return res;
+          }
+          await readMore();
+        }
+      };
+      await pair.clientWriter.write(
+        enc.encode(
+          [
+            `GET /v4/connect?host=${host}&port=${port} HTTP/1.1`,
+            "Host: 127.0.0.1:65022",
+            `Origin: ${SSH_RELAY_DEFAULT_ALLOWED_ORIGINS[0]}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Protocol: ssh",
+            "",
+            "",
+          ].join("\r\n")
+        )
+      );
+      while (!dec.decode(pending).includes("\r\n\r\n")) await readMore();
+      pending = pending.subarray(dec.decode(pending).indexOf("\r\n\r\n") + 4);
+      const okFrame = await readFrame();
+      expect(okFrame.opcode).toBe(WS_OPCODE_BINARY);
+      return { pair, handlePromise, readFrame };
+    };
+
+    const readCloseCode = (payload: Uint8Array) =>
+      new DataView(payload.buffer, payload.byteOffset, 2).getUint16(0, false);
+
+    // 1. Interleaved fin=true data frame during fragmentation
+    const srv1 = new CorpRelayV4Server({ dial: async () => makeFakeStream([], true).stream });
+    srv1["port"] = 65022;
+    const s1 = await connectUpgrade(srv1);
+    await s1.pair.clientWriter.write(maskClientFrame(WS_OPCODE_BINARY, new Uint8Array([0, 4]), false));
+    await s1.pair.clientWriter.write(maskClientFrame(WS_OPCODE_BINARY, encodeCorpV4Data(enc.encode("hi")), true));
+    const close1 = await s1.readFrame();
+    expect(close1.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(readCloseCode(close1.payload)).toBe(1002);
+    await s1.handlePromise;
+
+    // 2. Oversized PING (>125 bytes)
+    const srv2 = new CorpRelayV4Server({ dial: async () => makeFakeStream([], true).stream });
+    srv2["port"] = 65022;
+    const s2 = await connectUpgrade(srv2);
+    await s2.pair.clientWriter.write(maskClientFrame(WS_OPCODE_PING, new Uint8Array(126), true));
+    const close2 = await s2.readFrame();
+    expect(close2.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(readCloseCode(close2.payload)).toBe(1002);
+    await s2.handlePromise;
+
+    // 3. Upstream closes while client reader is still waiting
+    const fakeUp = makeFakeStream([enc.encode("bye")], false);
+    const srv3 = new CorpRelayV4Server({ dial: async () => fakeUp.stream });
+    srv3["port"] = 65022;
+    const s3 = await connectUpgrade(srv3);
+    const dataFrame = await s3.readFrame();
+    expect(dataFrame.opcode).toBe(WS_OPCODE_BINARY);
+    const close3 = await s3.readFrame();
+    expect(close3.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(readCloseCode(close3.payload)).toBe(1000);
+    await s3.handlePromise;
+    expect(srv3.getDiagnostics().activeSessions).toBe(0);
+  });
 });

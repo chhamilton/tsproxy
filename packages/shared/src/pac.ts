@@ -613,8 +613,12 @@ function v6InCidr(ipWords, netWords, prefix) {
 }
 function isLoopback(h, v4, v6) {
   if (h === "localhost" || h.slice(-10) === ".localhost") return true;
-  if (v4 !== null && v4InCidr(v4, 0x7f000000, 0xff000000)) return true;
-  if (v6 !== null && v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1) return true;
+  if (v4 !== null && (v4 === 0 || v4InCidr(v4, 0x7f000000, 0xff000000))) return true;
+  if (v6 !== null) {
+    var leadZero = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0;
+    if (leadZero && v6[5] === 0 && v6[6] === 0 && (v6[7] === 0 || v6[7] === 1)) return true;
+    if (leadZero && v6[5] === 0xffff && (((v6[6] & 0xff00) === 0x7f00) || (v6[6] === 0 && v6[7] === 0))) return true;
+  }
   return false;
 }
 `.trim();

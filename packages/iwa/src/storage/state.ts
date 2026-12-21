@@ -13,6 +13,7 @@ import {
   defaultTailscalePrefs,
   encodeRendezvousUri,
   fromBase64Url,
+  isValidControlUrl,
   normalizeControlUrlPref,
   randomBytes,
   randomIdHex,
@@ -343,7 +344,11 @@ export class IwaStateStore {
     const st = this.getState();
     const nextPartial: Partial<TailscalePrefs> = { ...partial };
     if ("controlUrl" in nextPartial) {
-      nextPartial.controlUrl = normalizeControlUrlPref(nextPartial.controlUrl);
+      const normalized = normalizeControlUrlPref(nextPartial.controlUrl);
+      if (!isValidControlUrl(normalized)) {
+        throw new Error("Control server URL must be a valid https:// or http:// URL");
+      }
+      nextPartial.controlUrl = normalized;
     }
     st.prefs = { ...st.prefs, ...nextPartial };
     await this.save();
@@ -418,7 +423,7 @@ export class IwaStateStore {
 
   async revokeClient(clientId: string): Promise<boolean> {
     const st = this.getState();
-    if (!st.clients[clientId]) return false;
+    if (!Object.prototype.hasOwnProperty.call(st.clients, clientId)) return false;
     delete st.clients[clientId];
     this.connectedClientIds.delete(clientId);
     await this.save();
@@ -464,7 +469,7 @@ export class IwaStateStore {
     if (connected) {
       this.connectedClientIds.add(clientId);
       const st = this.getState();
-      if (st.clients[clientId]) {
+      if (Object.prototype.hasOwnProperty.call(st.clients, clientId)) {
         st.clients[clientId]!.lastSeenAt = Date.now();
         void this.save();
       }
@@ -496,10 +501,10 @@ export class IwaStateStore {
     const st = this.getState();
     const now = Date.now();
 
-    const existing = st.clients[params.clientId];
-    if (!existing) {
+    if (!Object.prototype.hasOwnProperty.call(st.clients, params.clientId)) {
       return { ok: false, reason: "This client was revoked by the host profile." };
     }
+    const existing = st.clients[params.clientId]!;
 
     const secretBytes = fromBase64Url(existing.secret);
     const valid = await verifyHandshakeMac(

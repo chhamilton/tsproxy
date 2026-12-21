@@ -460,6 +460,11 @@ function handleWorkerCrash(reason: string): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  const crashErr = new Error(`Engine worker crashed: ${reason}`);
+  for (const pending of pendingWindowRpcs.values()) {
+    pending.reject(crashErr);
+  }
+  pendingWindowRpcs.clear();
   console.error("[tsproxy-iwa] Engine worker failed:", reason);
   ui.engineState.textContent = "Worker crashed — restarting…";
   ui.mainDot.className = "dot dot-off";

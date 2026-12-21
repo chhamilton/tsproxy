@@ -21,8 +21,10 @@ import {
   ReadonlyWsServer,
   WS_OPCODE_BINARY,
   WS_OPCODE_CLOSE,
+  WS_OPCODE_PING,
   WS_OPCODE_TEXT,
   computeWebSocketAccept,
+  encodeWsCloseFrame,
   encodeWsFrame,
   parseHttpUpgradeRequest,
   tryDecodeWsClientFrame,
@@ -896,5 +898,135 @@ describe("ReadonlyWsServer end-to-end handshake & encryption", () => {
         (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = orig;
       }
     }
+  });
+
+  it("enforces RFC 6455 control frame limits, close reason truncation, fragmentation rules, pre-auth cap, and auth field types", async () => {
+    const maskWithFin = (opcode: number, payload: Uint8Array, fin: boolean) => {
+      const raw = maskClientFrame(opcode, payload);
+      raw[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+      return raw;
+    };
+
+    // 1. Control frame limits & RSV bits
+    expect(tryDecodeWsClientFrame(maskWithFin(WS_OPCODE_PING, new Uint8Array(126), true)).status).toBe("error");
+    expect(tryDecodeWsClientFrame(maskWithFin(WS_OPCODE_PING, new Uint8Array(1), false)).status).toBe("error");
+    const rsv = maskWithFin(WS_OPCODE_TEXT, new Uint8Array(1), true);
+    rsv[0] = rsv[0]! | 0x40;
+    expect(tryDecodeWsClientFrame(rsv).status).toBe("error");
+
+    // 2. Close reason UTF-8 truncation <= 123 bytes
+    const closeFrame = encodeWsCloseFrame(4003, "é".repeat(100));
+    const closePayloadLen = closeFrame[1]!;
+    expect(closePayloadLen).toBeLessThanOrEqual(125);
+    expect(() => new TextDecoder("utf-8", { fatal: true }).decode(closeFrame.subarray(4))).not.toThrow();
+
+    const srv = new ReadonlyWsServer(
+      extId,
+      () => instanceId,
+      () => makeStatus(),
+      {
+        authenticateClient: async () => ({ ok: false, reason: "revoked" }),
+        onClientConnected: () => {},
+        onClientDisconnected: () => {},
+      }
+    );
+    srv.setPortForTest(31881);
+
+    const openRaw = async () => {
+      const pair = createMockSocketPair();
+      const handlePromise = srv.handleClient(pair.serverSocket);
+      let pending = new Uint8Array(0);
+      const readMore = async () => {
+        const { value, done } = await pair.clientReader.read();
+        if (done || !value) throw new Error("Unexpected EOF");
+        const merged = new Uint8Array(pending.length + value.length);
+        merged.set(pending, 0);
+        merged.set(value, pending.length);
+        pending = merged;
+      };
+      const readFrame = async () => {
+        while (true) {
+          const res = tryDecodeUnmaskedServerFrame(pending);
+          if (res.status === "ok") {
+            pending = pending.subarray(res.bytesConsumed);
+            return res;
+          }
+          await readMore();
+        }
+      };
+      await pair.clientWriter.write(
+        enc.encode(
+          [
+            "GET /ws HTTP/1.1",
+            "Host: 127.0.0.1:31881",
+            `Origin: chrome-extension://${extId}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Version: 13",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "",
+            "",
+          ].join("\r\n")
+        )
+      );
+      while (!dec.decode(pending).includes("\r\n\r\n")) await readMore();
+      pending = pending.subarray(dec.decode(pending).indexOf("\r\n\r\n") + 4);
+      const helloFrame = await readFrame();
+      const hello = JSON.parse(dec.decode(helloFrame.payload)) as Extract<WsHandshakeMessage, { type: "hello" }>;
+      return { pair, handlePromise, readFrame, hello };
+    };
+
+    const readCloseCode = (payload: Uint8Array) =>
+      new DataView(payload.buffer, payload.byteOffset, 2).getUint16(0, false);
+
+    // 3. Repeated non-FIN data frames must close with 1002
+    const c1 = await openRaw();
+    await c1.pair.clientWriter.write(maskWithFin(WS_OPCODE_TEXT, enc.encode('{"a"'), false));
+    await c1.pair.clientWriter.write(maskWithFin(WS_OPCODE_TEXT, enc.encode(':1}'), false));
+    const close1 = await c1.readFrame();
+    expect(close1.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(readCloseCode(close1.payload)).toBe(1002);
+    await c1.handlePromise;
+
+    // 4. Interleaved fin=true data frame during fragmentation must close with 1002
+    const c2 = await openRaw();
+    await c2.pair.clientWriter.write(maskWithFin(WS_OPCODE_TEXT, enc.encode("{"), false));
+    await c2.pair.clientWriter.write(maskWithFin(WS_OPCODE_TEXT, enc.encode("{}"), true));
+    const close2 = await c2.readFrame();
+    expect(close2.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(readCloseCode(close2.payload)).toBe(1002);
+    await c2.handlePromise;
+
+    // 5. Pre-auth frame > 16 KiB is rejected
+    const c3 = await openRaw();
+    await c3.pair.clientWriter.write(maskWithFin(WS_OPCODE_TEXT, new Uint8Array(17 * 1024), true));
+    const close3 = await c3.readFrame();
+    expect(close3.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(readCloseCode(close3.payload)).toBe(1009);
+    await c3.handlePromise;
+
+    // 6. Non-string label / clientId rejected cleanly with 4003
+    const c4 = await openRaw();
+    await c4.pair.clientWriter.write(
+      maskWithFin(
+        WS_OPCODE_TEXT,
+        enc.encode(
+          JSON.stringify({
+            type: "auth",
+            instanceId,
+            clientId: 12345,
+            label: { bad: true },
+            clientNonce: toBase64Url(randomBytes(32)),
+            mac: toBase64Url(randomBytes(32)),
+          })
+        ),
+        true
+      )
+    );
+    const close4 = await c4.readFrame();
+    expect(close4.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(readCloseCode(close4.payload)).toBe(4003);
+    expect(dec.decode(close4.payload.subarray(2))).toBe("Invalid clientId");
+    await c4.handlePromise;
   });
 });

@@ -17,15 +17,15 @@ import {
   randomBytes,
   sanitizeStatusForReadonly,
   toBase64Url,
-  verifyHandshakeMac,
-  verifyPairHandshakeMac,
 } from "@tsproxy/shared";
 import { BufferedStreamReader } from "./buffered-reader.js";
 import { withTimeout } from "./net-utils.js";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES = 16 * 1024;
+const MAX_PRE_AUTH_WS_BYTES = 16 * 1024;
 const MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const WS_MAX_HEADER_OVERHEAD = 14;
 
 export const WS_OPCODE_CONT = 0x0;
 export const WS_OPCODE_TEXT = 0x1;
@@ -155,9 +155,31 @@ export function encodeWsFrame(opcode: number, payload: Uint8Array): Uint8Array {
   return out;
 }
 
+function truncateUtf8(input: string, maxBytes: number): Uint8Array {
+  const clean = input.replace(/[\r\n]+/g, " ").trim();
+  const chunks: Uint8Array[] = [];
+  let used = 0;
+  for (const ch of clean) {
+    const encoded = textEncoder.encode(ch);
+    if (used + encoded.byteLength > maxBytes) {
+      break;
+    }
+    chunks.push(encoded);
+    used += encoded.byteLength;
+  }
+  const out = new Uint8Array(used);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
 export function encodeWsCloseFrame(code: number, reason = ""): Uint8Array {
-  const reasonBytes = textEncoder.encode(reason);
-  const payload = new Uint8Array(2 + reasonBytes.length);
+  // RFC 6455 §5.5: control frame payload must be <= 125 bytes (2-byte code + <= 123-byte reason).
+  const reasonBytes = truncateUtf8(reason, 123);
+  const payload = new Uint8Array(2 + reasonBytes.byteLength);
   new DataView(payload.buffer).setUint16(0, code, false);
   payload.set(reasonBytes, 2);
   return encodeWsFrame(WS_OPCODE_CLOSE, payload);
@@ -172,10 +194,16 @@ export type WsFrameDecodeResult =
       bytesConsumed: number;
     };
 
-export function tryDecodeWsClientFrame(buf: Uint8Array): WsFrameDecodeResult {
+export function tryDecodeWsClientFrame(
+  buf: Uint8Array,
+  maxPayloadBytes = MAX_WS_PAYLOAD_BYTES
+): WsFrameDecodeResult {
   if (buf.length < 2) return { status: "need_more" };
   const b0 = buf[0]!;
   const b1 = buf[1]!;
+  if ((b0 & 0x70) !== 0) {
+    return { status: "error", reason: "Reserved WebSocket bits must be zero" };
+  }
   const fin = (b0 & 0x80) !== 0;
   const opcode = b0 & 0x0f;
   const masked = (b1 & 0x80) !== 0;
@@ -194,14 +222,23 @@ export function tryDecodeWsClientFrame(buf: Uint8Array): WsFrameDecodeResult {
     const view = new DataView(buf.buffer, buf.byteOffset + 2, 8);
     const high = view.getUint32(0, false);
     const low = view.getUint32(4, false);
-    if (high !== 0 || low > MAX_WS_PAYLOAD_BYTES) {
+    if (high !== 0 || low > maxPayloadBytes) {
       return { status: "error", reason: "WebSocket frame exceeds max allowed size" };
     }
     payloadLen = low;
     offset = 10;
   }
 
-  if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
+  if ((opcode & 0x08) !== 0) {
+    if (!fin) {
+      return { status: "error", reason: "Control frames must not be fragmented" };
+    }
+    if (payloadLen > 125) {
+      return { status: "error", reason: "Control frame payload exceeds 125 bytes" };
+    }
+  }
+
+  if (payloadLen > maxPayloadBytes) {
     return { status: "error", reason: "WebSocket frame exceeds max allowed size" };
   }
 
@@ -494,9 +531,13 @@ export class ReadonlyWsServer {
         if (res.status === "reject") {
           this.lastReject = `HTTP ${res.httpStatus}: ${res.reason}`;
           this.authDelegate.onDiagnosticChange?.();
-          const msg = textEncoder.encode(
-            `HTTP/1.1 ${res.httpStatus} Forbidden\r\nConnection: close\r\nContent-Length: ${res.reason.length}\r\n\r\n${res.reason}`
+          const bodyBytes = textEncoder.encode(res.reason);
+          const headerBytes = textEncoder.encode(
+            `HTTP/1.1 ${res.httpStatus} Forbidden\r\nConnection: close\r\nContent-Length: ${bodyBytes.byteLength}\r\n\r\n`
           );
+          const msg = new Uint8Array(headerBytes.byteLength + bodyBytes.byteLength);
+          msg.set(headerBytes, 0);
+          msg.set(bodyBytes, headerBytes.byteLength);
           await enqueueWrite(msg);
           return;
         }
@@ -529,16 +570,33 @@ export class ReadonlyWsServer {
 
       // Helper to read next complete unfragmented WS message
       const readNextWsFrame = async (
-        deadlineAtMs?: number
+        deadlineAtMs?: number,
+        maxPayloadBytes = MAX_WS_PAYLOAD_BYTES
       ): Promise<{ opcode: number; payload: Uint8Array } | null> => {
         let fragmentedOpcode: number | null = null;
         const fragments: Uint8Array[] = [];
         let totalFragBytes = 0;
 
         while (true) {
-          const decoded = tryDecodeWsClientFrame(buffered!.peek());
+          const decoded = tryDecodeWsClientFrame(buffered!.peek(), maxPayloadBytes);
           if (decoded.status === "need_more") {
-            if (!(await buffered!.fillMore(MAX_WS_PAYLOAD_BYTES, deadlineAtMs))) return null;
+            let gotMore: boolean;
+            try {
+              gotMore = await buffered!.fillMore(
+                maxPayloadBytes + WS_MAX_HEADER_OVERHEAD,
+                deadlineAtMs
+              );
+            } catch (err) {
+              const msg = (err as Error)?.message || "";
+              if (msg.startsWith("Buffered stream exceeded")) {
+                await enqueueWrite(encodeWsCloseFrame(1009, "Message too large"));
+                return null;
+              }
+              throw err;
+            }
+            if (!gotMore) {
+              return null;
+            }
             continue;
           }
           if (decoded.status === "error") {
@@ -561,9 +619,15 @@ export class ReadonlyWsServer {
           }
 
           if (opcode === WS_OPCODE_CONT) {
-            if (fragmentedOpcode === null) return null;
+            if (fragmentedOpcode === null) {
+              await enqueueWrite(encodeWsCloseFrame(1002, "Unexpected continuation frame"));
+              return null;
+            }
             totalFragBytes += payload.length;
-            if (totalFragBytes > MAX_WS_PAYLOAD_BYTES) return null;
+            if (totalFragBytes > maxPayloadBytes) {
+              await enqueueWrite(encodeWsCloseFrame(1009, "Fragmented message too large"));
+              return null;
+            }
             fragments.push(payload);
             if (fin) {
               const merged = new Uint8Array(totalFragBytes);
@@ -575,6 +639,11 @@ export class ReadonlyWsServer {
               return { opcode: fragmentedOpcode, payload: merged };
             }
             continue;
+          }
+
+          if (fragmentedOpcode !== null) {
+            await enqueueWrite(encodeWsCloseFrame(1002, "Interleaved frame during fragmentation"));
+            return null;
           }
 
           if (fin) {
@@ -592,25 +661,37 @@ export class ReadonlyWsServer {
         this.authDelegate.onDiagnosticChange?.();
       };
 
-      const authFrame = await readNextWsFrame(deadline);
+      const authFrame = await readNextWsFrame(deadline, MAX_PRE_AUTH_WS_BYTES);
       if (!authFrame || authFrame.opcode !== WS_OPCODE_TEXT) {
         recordReject("Expected auth frame");
         await enqueueWrite(encodeWsCloseFrame(4003, "Expected auth frame"));
         return;
       }
 
-      let parsedAuth: WsHandshakeMessage;
+      let rawAuth: unknown;
       try {
-        parsedAuth = JSON.parse(textDecoder.decode(authFrame.payload)) as WsHandshakeMessage;
+        rawAuth = JSON.parse(textDecoder.decode(authFrame.payload));
       } catch {
         recordReject("Malformed auth JSON");
         await enqueueWrite(encodeWsCloseFrame(4003, "Malformed auth JSON"));
         return;
       }
+      if (!rawAuth || typeof rawAuth !== "object" || Array.isArray(rawAuth)) {
+        recordReject("Malformed auth JSON");
+        await enqueueWrite(encodeWsCloseFrame(4003, "Malformed auth JSON"));
+        return;
+      }
+      const parsedAuth = rawAuth as WsHandshakeMessage;
 
       if ((parsedAuth.type !== "auth" && parsedAuth.type !== "pair") || parsedAuth.instanceId !== instanceId) {
         recordReject("Instance mismatch");
         await enqueueWrite(encodeWsCloseFrame(4003, "Instance mismatch"));
+        return;
+      }
+
+      if (typeof parsedAuth.clientNonce !== "string" || typeof parsedAuth.mac !== "string") {
+        recordReject("Invalid auth encoding");
+        await enqueueWrite(encodeWsCloseFrame(4003, "Invalid auth encoding"));
         return;
       }
 
@@ -630,15 +711,29 @@ export class ReadonlyWsServer {
         return;
       }
 
+      const safeLabel =
+        typeof parsedAuth.label === "string" && parsedAuth.label.trim()
+          ? parsedAuth.label.trim().slice(0, 64)
+          : "Secondary Profile";
+
       let sessionClientId: string;
       let handshakeSecretBytes: Uint8Array;
       let serverMac: Uint8Array;
       let issuedCredentials: { clientId: string; clientSecret: string } | null = null;
 
       if (parsedAuth.type === "auth") {
+        if (
+          typeof parsedAuth.clientId !== "string" ||
+          parsedAuth.clientId.length === 0 ||
+          parsedAuth.clientId.length > 128
+        ) {
+          recordReject("Invalid clientId");
+          await enqueueWrite(encodeWsCloseFrame(4003, "Invalid clientId"));
+          return;
+        }
         const authRes = await this.authDelegate.authenticateClient({
           clientId: parsedAuth.clientId,
-          label: (parsedAuth.label || "Secondary Profile").slice(0, 64),
+          label: safeLabel,
           clientNonce,
           serverNonce,
           macBytes,
@@ -661,20 +756,6 @@ export class ReadonlyWsServer {
           instanceId,
           sessionClientId
         );
-
-        if (
-          !(await verifyHandshakeMac(
-            handshakeSecretBytes,
-            "tsproxy-v1-server-auth",
-            clientNonce,
-            serverNonce,
-            instanceId,
-            sessionClientId,
-            serverMac
-          ))
-        ) {
-          return;
-        }
       } else {
         if (!this.authDelegate.authenticatePair) {
           recordReject("Pairing is not supported");
@@ -696,7 +777,7 @@ export class ReadonlyWsServer {
         const pairRes = await this.authDelegate.authenticatePair({
           inviteSeq: parsedAuth.inviteSeq,
           expiresAt: parsedAuth.expiresAt,
-          label: (parsedAuth.label || "Secondary Profile").slice(0, 64),
+          label: safeLabel,
           clientNonce,
           serverNonce,
           macBytes,
@@ -724,21 +805,6 @@ export class ReadonlyWsServer {
           parsedAuth.inviteSeq,
           parsedAuth.expiresAt
         );
-
-        if (
-          !(await verifyPairHandshakeMac(
-            handshakeSecretBytes,
-            "tsproxy-v2-pair-server",
-            clientNonce,
-            serverNonce,
-            instanceId,
-            parsedAuth.inviteSeq,
-            parsedAuth.expiresAt,
-            serverMac
-          ))
-        ) {
-          return;
-        }
       }
 
       // 4. Derive AES-256-GCM session keys before sending auth_ok.

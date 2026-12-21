@@ -26,44 +26,49 @@ export class BufferedStreamReader {
   }
 
   async fillMore(maxBufferedBytes = 64 * 1024, deadlineAtMs?: number): Promise<boolean> {
-    if (this.eof) return false;
-    if (this.pending.length > maxBufferedBytes) {
-      throw new Error(`Buffered stream exceeded ${maxBufferedBytes} bytes`);
-    }
-    const readPromise = this.reader.read();
-    let result: ReadableStreamReadResult<Uint8Array>;
-    if (deadlineAtMs !== undefined) {
-      const remaining = deadlineAtMs - Date.now();
-      if (remaining <= 0) {
-        readPromise.catch(() => {});
-        throw new Error("Handshake read timed out");
+    while (true) {
+      if (this.eof) return false;
+      if (this.pending.length > maxBufferedBytes) {
+        throw new Error(`Buffered stream exceeded ${maxBufferedBytes} bytes`);
       }
-      try {
-        result = await withTimeout(readPromise, remaining, "Handshake read");
-      } catch (err) {
-        readPromise.catch(() => {});
-        throw err;
+      const readPromise = this.reader.read();
+      let result: ReadableStreamReadResult<Uint8Array>;
+      if (deadlineAtMs !== undefined) {
+        const remaining = deadlineAtMs - Date.now();
+        if (remaining <= 0) {
+          readPromise.catch(() => {});
+          throw new Error("Handshake read timed out");
+        }
+        try {
+          result = await withTimeout(readPromise, remaining, "Handshake read");
+        } catch (err) {
+          readPromise.catch(() => {});
+          throw err;
+        }
+      } else {
+        result = await readPromise;
       }
-    } else {
-      result = await readPromise;
+      const { value, done } = result;
+      if (done || !value) {
+        this.eof = true;
+        return false;
+      }
+      if (value.length === 0) {
+        continue;
+      }
+      if (this.pending.length + value.length > maxBufferedBytes) {
+        throw new Error(`Buffered stream exceeded ${maxBufferedBytes} bytes`);
+      }
+      if (this.pending.length === 0) {
+        this.pending = value;
+      } else {
+        const merged = new Uint8Array(this.pending.length + value.length);
+        merged.set(this.pending, 0);
+        merged.set(value, this.pending.length);
+        this.pending = merged;
+      }
+      return true;
     }
-    const { value, done } = result;
-    if (done || !value) {
-      this.eof = true;
-      return false;
-    }
-    if (value.length === 0) {
-      return this.fillMore(maxBufferedBytes, deadlineAtMs);
-    }
-    if (this.pending.length === 0) {
-      this.pending = value;
-    } else {
-      const merged = new Uint8Array(this.pending.length + value.length);
-      merged.set(this.pending, 0);
-      merged.set(value, this.pending.length);
-      this.pending = merged;
-    }
-    return true;
   }
 
   async nextChunk(): Promise<Uint8Array | null> {

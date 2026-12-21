@@ -48,11 +48,13 @@ class MockWebSocket {
 }
 
 const realSetImmediate = globalThis.setImmediate;
+const realSetTimeout = globalThis.setTimeout;
 
-async function waitForCondition(fn: () => boolean, label: string, maxTurns = 100) {
-  for (let i = 0; i < maxTurns; i++) {
+async function waitForCondition(fn: () => boolean, label: string, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     if (fn()) return;
-    await new Promise<void>((r) => realSetImmediate(r));
+    await new Promise<void>((r) => realSetTimeout(r, 1));
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
@@ -141,7 +143,24 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     transport.start();
     const ws1 = MockWebSocket.instances[0]!;
     await completeAuthHandshake(ws1, rec);
-    expect(transport.isConnected()).toBe(true);
+    await waitForCondition(
+      () =>
+        transport.isConnected() ||
+        transport.getAuthError() !== null ||
+        transport.getLastConnectError() !== null,
+      "auth handshake complete"
+    );
+    expect({
+      connected: transport.isConnected(),
+      authError: transport.getAuthError(),
+      lastConnectError: transport.getLastConnectError(),
+      closedWith: ws1.closedWith,
+    }).toEqual({
+      connected: true,
+      authError: null,
+      lastConnectError: null,
+      closedWith: [],
+    });
 
     // At 10s and 20s -> still within 25s stale window, sends pings
     await vi.advanceTimersByTimeAsync(20_000);
@@ -238,7 +257,24 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     transport.start();
     const ws1 = MockWebSocket.instances[0]!;
     await completeAuthHandshake(ws1, rec);
-    expect(transport.isConnected()).toBe(true);
+    await waitForCondition(
+      () =>
+        transport.isConnected() ||
+        transport.getAuthError() !== null ||
+        transport.getLastConnectError() !== null,
+      "auth handshake complete"
+    );
+    expect({
+      connected: transport.isConnected(),
+      authError: transport.getAuthError(),
+      lastConnectError: transport.getLastConnectError(),
+      closedWith: ws1.closedWith,
+    }).toEqual({
+      connected: true,
+      authError: null,
+      lastConnectError: null,
+      closedWith: [],
+    });
 
     // Advance past staleTimeoutMs without waiting for keepAliveTimer
     await vi.advanceTimersByTimeAsync(26_000);
@@ -269,5 +305,116 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     const countAfterStop = MockWebSocket.instances.length;
     stoppedTransport.ensureConnected();
     expect(MockWebSocket.instances).toHaveLength(countAfterStop);
+  });
+
+  it("times out stalled handshakes, rejects short serverNonce, and rejects invalid pair.credentials", async () => {
+    // 1. Stalled handshake times out and schedules reconnect
+    const rec1 = makeRecord();
+    const t1 = new RemoteWsTransport(
+      rec1,
+      {
+        getProfileLabel: () => "Secondary",
+        onPairCredentials: vi.fn(),
+        onStatusUpdate: vi.fn(),
+        onAuthError: vi.fn(),
+        onDisconnected: vi.fn(),
+      },
+      { handshakeTimeoutMs: 500 }
+    );
+    t1.start();
+    const ws1 = MockWebSocket.instances[0]!;
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+    expect(ws1.closedWith).toEqual([{ code: 4000, reason: "Handshake timed out" }]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    t1.stop();
+
+    // 2. Short serverNonce triggers authError 4003
+    const onAuthError = vi.fn();
+    const rec2 = makeRecord();
+    const t2 = new RemoteWsTransport(rec2, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onAuthError,
+      onDisconnected: vi.fn(),
+    });
+    t2.start();
+    const ws2 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws2.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: rec2.id,
+        serverNonce: toBase64Url(randomBytes(16)),
+      })
+    );
+    await flushMicrotasks();
+    expect(onAuthError).toHaveBeenCalledWith(rec2.id, "Invalid server nonce");
+    expect(ws2.closedWith).toEqual([{ code: 4003, reason: "Invalid server nonce" }]);
+
+    // 3. Invalid pair.credentials closes with 4003 and does not persist
+    const onPairCredentials = vi.fn(async () => {});
+    const pairSecret = randomBytes(32);
+    const rec3: ImportedEngineRecord = {
+      id: "remote-pair-1",
+      clientId: "",
+      port: 61235,
+      secret: toBase64Url(pairSecret),
+      label: "Host",
+      addedAt: Date.now(),
+      pendingInviteSeq: 1,
+      pendingInviteExpiresAt: Date.now() + 60_000,
+    };
+    const t3 = new RemoteWsTransport(rec3, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials,
+      onStatusUpdate: vi.fn(),
+      onAuthError: vi.fn(),
+      onDisconnected: vi.fn(),
+    });
+    t3.start();
+    const ws3 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    const serverNonce = randomBytes(32);
+    ws3.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: rec3.id,
+        serverNonce: toBase64Url(serverNonce),
+      })
+    );
+    await waitForCondition(() => ws3.sent.length >= 1, "pair frame sent");
+    const pairJson = JSON.parse(String(ws3.sent[0])) as { clientNonce: string };
+    const clientNonce = fromBase64Url(pairJson.clientNonce);
+    const { computePairHandshakeMac } = await import("@tsproxy/shared");
+    const serverMac = await computePairHandshakeMac(
+      pairSecret,
+      "tsproxy-v2-pair-server",
+      clientNonce,
+      serverNonce,
+      rec3.id,
+      rec3.pendingInviteSeq!,
+      rec3.pendingInviteExpiresAt!
+    );
+    ws3.emitMessage(JSON.stringify({ type: "auth_ok", serverMac: toBase64Url(serverMac) }));
+    await flushMicrotasks();
+    const { s2cKey } = await deriveSessionKeys(pairSecret, clientNonce, serverNonce);
+    const badCredFrame = await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, 0, {
+      type: "pair.credentials",
+      clientId: "cid-1",
+      clientSecret: toBase64Url(randomBytes(8)),
+    });
+    ws3.emitMessage(
+      badCredFrame.buffer.slice(
+        badCredFrame.byteOffset,
+        badCredFrame.byteOffset + badCredFrame.byteLength
+      ) as ArrayBuffer
+    );
+    await flushMicrotasks();
+    expect(onPairCredentials).not.toHaveBeenCalled();
+    expect(ws3.closedWith).toEqual([{ code: 4003, reason: "Invalid pair credentials" }]);
+    t3.stop();
   });
 });

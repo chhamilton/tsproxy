@@ -6,6 +6,7 @@ import {
   analyzeCombinedRoutes,
   decodeRendezvousUri,
   generatePacScript,
+  isAllowedBrowseUrl,
 } from "@tsproxy/shared";
 import {
   EnvironmentPreflight,
@@ -359,8 +360,13 @@ export class ProxyController {
           return { ok };
         }
         if (cmd.req.method === "engine.login" && !cmd.req.params?.authKey) {
-          const curUrl = this.localTransport.getStatus()?.browseToUrl;
+          const localStatus = this.localTransport.getStatus();
+          const curUrl = localStatus?.browseToUrl;
           if (curUrl) {
+            if (!isAllowedBrowseUrl(curUrl, localStatus?.controlUrl)) {
+              this.pendingOpenLoginUrl = false;
+              throw new Error("Refusing to open login URL with disallowed scheme");
+            }
             this.lastOpenedBrowseUrl = curUrl;
             this.pendingOpenLoginUrl = false;
             void chrome.tabs.create({ url: curUrl });
@@ -649,8 +655,12 @@ export class ProxyController {
       status.browseToUrl !== this.lastOpenedBrowseUrl
     ) {
       this.pendingOpenLoginUrl = false;
-      this.lastOpenedBrowseUrl = status.browseToUrl;
-      void chrome.tabs.create({ url: status.browseToUrl });
+      if (isAllowedBrowseUrl(status.browseToUrl, status.controlUrl)) {
+        this.lastOpenedBrowseUrl = status.browseToUrl;
+        void chrome.tabs.create({ url: status.browseToUrl });
+      } else {
+        this.lastError = "Refusing to open login URL with disallowed scheme";
+      }
     }
     if (status.backendState === "Running") {
       this.pendingOpenLoginUrl = false;

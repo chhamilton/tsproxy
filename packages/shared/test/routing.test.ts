@@ -68,6 +68,26 @@ describe("decideTargetRoute", () => {
     }
   });
 
+  it("blocks expanded IPv6, unspecified, zone-ID, and IPv4-mapped loopback targets across all modes", () => {
+    const eng = makeEngine();
+    for (const host of [
+      "0.0.0.0",
+      "::",
+      "0:0:0:0:0:0:0:1",
+      "0:0:0:0:0:0:0:0",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:0:0",
+      "::1%lo",
+      "[::1%lo]",
+    ]) {
+      expect(
+        decideTargetRoute(host, { proxyMode: "tailnet", failClosed: false, engine: eng }).action,
+        host
+      ).toBe("block");
+    }
+  });
+
   it("routes Tailscale IPs, ULA, MagicDNS, search domains, short names, and subnets via Tailscale in tailnet/combined mode", () => {
     const eng = makeEngine();
     for (const proxyMode of ["tailnet", "combined"] as const) {

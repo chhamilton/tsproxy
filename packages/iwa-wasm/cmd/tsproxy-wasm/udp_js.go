@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -83,6 +84,7 @@ func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) (changed bo
 		}
 		parsed = append(parsed, ip.Unmap())
 	}
+	slices.SortFunc(parsed, netip.Addr.Compare)
 
 	l.mu.Lock()
 	changed = len(parsed) != len(l.localIPs)
@@ -143,18 +145,42 @@ func (l *jsPacketListener) getInterfaces() ([]netmon.Interface, error) {
 }
 
 func awaitJSPromise(ctx context.Context, promise js.Value) (js.Value, error) {
+	val, err, _ := awaitJSPromiseCtx(ctx, promise, nil, nil)
+	return val, err
+}
+
+func awaitJSPromiseCtx(
+	ctx context.Context,
+	promise js.Value,
+	onLateResolve func(js.Value),
+	onLateReject func(error),
+) (js.Value, error, bool) {
 	type result struct {
 		val js.Value
 		err error
 	}
 	ch := make(chan result, 1)
 	var thenFn, catchFn js.Func
+	var releaseOnce sync.Once
+	releaseCallbacks := func() {
+		releaseOnce.Do(func() {
+			// Release asynchronously after the JS promise callback finishes returning.
+			go func() {
+				thenFn.Release()
+				catchFn.Release()
+			}()
+		})
+	}
 	thenFn = js.FuncOf(func(this js.Value, args []js.Value) any {
 		var v js.Value
 		if len(args) > 0 {
 			v = args[0]
 		}
-		ch <- result{val: v}
+		select {
+		case ch <- result{val: v}:
+		default:
+		}
+		releaseCallbacks()
 		return nil
 	})
 	catchFn = js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -170,19 +196,33 @@ func awaitJSPromise(ctx context.Context, promise js.Value) (js.Value, error) {
 				msg = args[0].String()
 			}
 		}
-		ch <- result{err: errors.New(msg)}
+		select {
+		case ch <- result{err: errors.New(msg)}:
+		default:
+		}
+		releaseCallbacks()
 		return nil
 	})
-	defer thenFn.Release()
-	defer catchFn.Release()
 
 	promise.Call("then", thenFn, catchFn)
 
 	select {
 	case res := <-ch:
-		return res.val, res.err
+		return res.val, res.err, false
 	case <-ctx.Done():
-		return js.Undefined(), ctx.Err()
+		if onLateResolve != nil || onLateReject != nil {
+			go func() {
+				res := <-ch
+				if res.err != nil {
+					if onLateReject != nil {
+						onLateReject(res.err)
+					}
+				} else if onLateResolve != nil {
+					onLateResolve(res.val)
+				}
+			}()
+		}
+		return js.Undefined(), ctx.Err(), true
 	}
 }
 
@@ -260,10 +300,26 @@ func (l *jsPacketListener) ListenPacket(ctx context.Context, network, address st
 		return nil
 	})
 
-	res, err := awaitJSPromise(ctx, l.bridge.Call("openSocket", network, host, port, pc.onPacketFn, pc.onCloseFn))
+	res, err, cancelled := awaitJSPromiseCtx(
+		ctx,
+		l.bridge.Call("openSocket", network, host, port, pc.onPacketFn, pc.onCloseFn),
+		func(val js.Value) {
+			if val.Type() == js.TypeObject && !val.IsNull() {
+				if id := val.Get("id").Int(); id > 0 {
+					l.bridge.Call("closeSocket", id)
+					return
+				}
+			}
+			pc.releaseCallbacks()
+		},
+		func(error) {
+			pc.releaseCallbacks()
+		},
+	)
 	if err != nil {
-		pc.onPacketFn.Release()
-		pc.onCloseFn.Release()
+		if !cancelled {
+			pc.releaseCallbacks()
+		}
 		return nil, err
 	}
 

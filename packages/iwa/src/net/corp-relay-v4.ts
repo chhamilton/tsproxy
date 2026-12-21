@@ -23,7 +23,6 @@ import {
 } from "./ws-server.js";
 
 export const CORP_RELAY_TAG_CONNECT_SUCCESS = 1;
-export const CORP_RELAY_TAG_RECONNECT_SUCCESS = 2;
 export const CORP_RELAY_TAG_DATA = 4;
 export const CORP_RELAY_TAG_ACK = 7;
 export const CORP_RELAY_MAX_DATA_CHUNK = 16 * 1024;
@@ -715,7 +714,28 @@ export class CorpRelayV4Server {
     let buffered: BufferedStreamReader | null = null;
     let clientWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
     let upstream: BidirectionalStream | null = null;
+    let upstreamClosed = false;
+    let clientClosed = false;
     let countedSession = false;
+
+    const closeUpstreamOnce = async (): Promise<void> => {
+      if (upstreamClosed || !upstream) return;
+      upstreamClosed = true;
+      try {
+        await upstream.close();
+      } catch {
+        // Ignore
+      }
+    };
+    const closeClientOnce = async (): Promise<void> => {
+      if (clientClosed) return;
+      clientClosed = true;
+      try {
+        await clientSocket.close();
+      } catch {
+        // Ignore
+      }
+    };
 
     const deadline = Date.now() + this.handshakeTimeoutMs;
     try {
@@ -894,6 +914,10 @@ export class CorpRelayV4Server {
                 break;
               }
             } else {
+              if (fragOpcode !== null) {
+                await sendCloseOnce(1002, "Interleaved frame during fragmentation");
+                break;
+              }
               fullPayload = payload;
             }
 
@@ -966,6 +990,8 @@ export class CorpRelayV4Server {
 
       await Promise.race([clientPump, upstreamPump]);
       await sendQueue;
+      await Promise.allSettled([closeUpstreamOnce(), closeClientOnce()]);
+      await Promise.allSettled([clientPump, upstreamPump]);
     } catch {
       // Ignore connection teardown errors
     } finally {
@@ -987,18 +1013,8 @@ export class CorpRelayV4Server {
           await buffered.cancelAndRelease();
         }
       }
-      if (upstream) {
-        try {
-          await upstream.close();
-        } catch {
-          // Ignore
-        }
-      }
-      try {
-        await clientSocket.close();
-      } catch {
-        // Ignore
-      }
+      await closeUpstreamOnce();
+      await closeClientOnce();
     }
   }
 }

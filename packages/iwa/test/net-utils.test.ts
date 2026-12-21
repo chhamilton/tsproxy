@@ -35,7 +35,13 @@ describe("net-utils", () => {
     expect(isLoopbackHost("::1")).toBe(true);
     expect(isLoopbackHost("[::1]")).toBe(true);
     expect(isLoopbackHost("::")).toBe(true);
+    expect(isLoopbackHost("0:0:0:0:0:0:0:1")).toBe(true);
+    expect(isLoopbackHost("0:0:0:0:0:0:0:0")).toBe(true);
+    expect(isLoopbackHost("::1%lo")).toBe(true);
+    expect(isLoopbackHost("[::1%lo]")).toBe(true);
     expect(isLoopbackHost("::ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("::ffff:7f00:1")).toBe(true);
+    expect(isLoopbackHost("::ffff:0:0")).toBe(true);
     expect(isLoopbackHost("[::FFFF:127.0.0.2]")).toBe(true);
 
     expect(isLoopbackHost("")).toBe(false);
@@ -95,6 +101,25 @@ describe("BufferedStreamReader deadlines and cancelAndRelease", () => {
     await expect(buffered.fillMore(64 * 1024, Date.now() - 1)).rejects.toThrow(
       "Handshake read timed out"
     );
+    await buffered.cancelAndRelease();
+  });
+
+  it("enforces maxBufferedBytes on a single oversized chunk and skips zero-length chunks iteratively", async () => {
+    let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        ctrl = c;
+      },
+    });
+    const buffered = new BufferedStreamReader(stream.getReader());
+    ctrl!.enqueue(new Uint8Array(0));
+    ctrl!.enqueue(new Uint8Array(0));
+    ctrl!.enqueue(new Uint8Array(10));
+    expect(await buffered.fillMore(16)).toBe(true);
+    expect(buffered.peek().length).toBe(10);
+
+    ctrl!.enqueue(new Uint8Array(7));
+    await expect(buffered.fillMore(16)).rejects.toThrow("Buffered stream exceeded 16 bytes");
     await buffered.cancelAndRelease();
   });
 });

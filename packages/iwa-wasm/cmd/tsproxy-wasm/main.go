@@ -212,8 +212,10 @@ type wasmEngine struct {
 	stopOnce      sync.Once
 
 	connMu     sync.Mutex
+	closed     bool
 	nextConnID uint64
 	conns      map[uint64]net.Conn
+	jsFuncs    []js.Func
 }
 
 func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
@@ -304,7 +306,8 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	ns.ProcessSubnets = true
 
 	dialer.UseNetstackForIP = func(ip netip.Addr) bool {
-		return !ip.IsLoopback()
+		u := ip.Unmap()
+		return !u.IsLoopback() && !u.IsUnspecified()
 	}
 	dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 		c, err := ns.DialContextTCP(ctx, dst)
@@ -395,7 +398,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 		}
 	}()
 
-	return map[string]any{
+	methods := map[string]js.Func{
 		"up": js.FuncOf(func(this js.Value, args []js.Value) any {
 			return makePromise(func() (any, error) {
 				_, err := engine.lb.EditPrefs(&ipn.MaskedPrefs{
@@ -584,7 +587,19 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 				return nil, nil
 			})
 		}),
-	}, nil
+	}
+
+	out := make(map[string]any, len(methods))
+	funcs := make([]js.Func, 0, len(methods))
+	for name, fn := range methods {
+		out[name] = fn
+		funcs = append(funcs, fn)
+	}
+	engine.connMu.Lock()
+	engine.jsFuncs = funcs
+	engine.connMu.Unlock()
+
+	return out, nil
 }
 
 func toIpnPrefs(in wasmPrefsInput) *ipn.Prefs {
@@ -1152,7 +1167,9 @@ func (e *wasmEngine) dial(host string, port int) (uint64, error) {
 		return 0, fmt.Errorf("invalid port %d", port)
 	}
 
-	cleanHost := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]"))
+	cleanHost := strings.TrimRight(strings.TrimSpace(host), ".")
+	cleanHost = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(cleanHost, "["), "]"))
+	cleanHost = strings.TrimRight(cleanHost, ".")
 	if cleanHost == "" {
 		return 0, errors.New("not allowed: empty host")
 	}
@@ -1160,8 +1177,15 @@ func (e *wasmEngine) dial(host string, port int) (uint64, error) {
 	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
 		return 0, errors.New("not allowed: loopback target blocked")
 	}
-	if ip, err := netip.ParseAddr(cleanHost); err == nil && ip.IsLoopback() {
-		return 0, errors.New("not allowed: loopback IP target blocked")
+	addrHost := cleanHost
+	if idx := strings.IndexByte(addrHost, '%'); idx >= 0 {
+		addrHost = addrHost[:idx]
+	}
+	if ip, err := netip.ParseAddr(addrHost); err == nil {
+		u := ip.Unmap()
+		if u.IsLoopback() || u.IsUnspecified() {
+			return 0, errors.New("not allowed: loopback or unspecified IP target blocked")
+		}
 	}
 
 	if st := e.lb.State(); st != ipn.Running {
@@ -1178,6 +1202,11 @@ func (e *wasmEngine) dial(host string, port int) (uint64, error) {
 	}
 
 	e.connMu.Lock()
+	if e.closed {
+		e.connMu.Unlock()
+		_ = conn.Close()
+		return 0, net.ErrClosed
+	}
 	e.nextConnID++
 	id := e.nextConnID
 	e.conns[id] = conn
@@ -1286,16 +1315,27 @@ func (e *wasmEngine) shutdown() {
 		close(e.stopCh)
 
 		e.connMu.Lock()
+		e.closed = true
 		conns := make([]net.Conn, 0, len(e.conns))
 		for id, c := range e.conns {
 			conns = append(conns, c)
 			delete(e.conns, id)
 		}
+		fns := e.jsFuncs
+		e.jsFuncs = nil
 		e.connMu.Unlock()
 
 		for _, c := range conns {
 			_ = c.Close()
 		}
 		e.lb.Shutdown()
+		if len(fns) > 0 {
+			// Release asynchronously after the current shutdown promise handler returns.
+			go func() {
+				for _, fn := range fns {
+					fn.Release()
+				}
+			}()
+		}
 	})
 }

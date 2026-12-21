@@ -471,4 +471,33 @@ describe("IwaStateStore single-use invites", () => {
       }
     }
   });
+
+  it("rejects invalid controlUrl schemes in updatePrefs and ignores prototype-key clientIds", async () => {
+    const store = new IwaStateStore();
+    await store.init();
+
+    await expect(store.updatePrefs({ controlUrl: "javascript:alert(1)" })).rejects.toThrow(
+      /http:\/\/|https:\/\//
+    );
+    await expect(store.updatePrefs({ controlUrl: "ftp://example.com" })).rejects.toThrow(
+      /http:\/\/|https:\/\//
+    );
+    await expect(store.updatePrefs({ controlUrl: "not-a-url" })).rejects.toThrow(
+      /http:\/\/|https:\/\//
+    );
+    const okPrefs = await store.updatePrefs({ controlUrl: "https://hs.example.org" });
+    expect(okPrefs.controlUrl).toBe("https://hs.example.org");
+
+    for (const protoKey of ["toString", "constructor", "__proto__"]) {
+      expect(await store.revokeClient(protoKey)).toBe(false);
+      const auth = await store.authenticateClient({
+        clientId: protoKey,
+        label: "Bad",
+        clientNonce: randomBytes(32),
+        serverNonce: randomBytes(32),
+        macBytes: randomBytes(32),
+      });
+      expect(auth).toEqual({ ok: false, reason: "This client was revoked by the host profile." });
+    }
+  });
 });

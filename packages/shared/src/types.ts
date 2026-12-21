@@ -81,6 +81,38 @@ export function resolveControlUrl(raw?: string | null): string {
   return normalizeControlUrlPref(raw) || DEFAULT_CONTROL_URL;
 }
 
+export function isValidControlUrl(raw?: string | null): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return true;
+  try {
+    const u = new URL(trimmed);
+    return (u.protocol === "https:" || u.protocol === "http:") && u.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedBrowseUrl(rawUrl?: string | null, controlUrl?: string | null): boolean {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (!parsed.hostname) return false;
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol === "http:") {
+    try {
+      return new URL(resolveControlUrl(controlUrl)).protocol === "http:";
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function defaultTailscalePrefs(): TailscalePrefs {
   return {
     controlUrl: "",

@@ -7,6 +7,8 @@ import {
   defaultTailscalePrefs,
   getNodeShortName,
   getNodeTailnetName,
+  isAllowedBrowseUrl,
+  isValidControlUrl,
   normalizeControlUrlPref,
   resolveControlUrl,
 } from "../src/types.js";
@@ -308,6 +310,48 @@ describe("CIDR overlap & PAC routing", () => {
     });
     const pac = generatePacScript({ mode: "tailnet", activeEngine: engine });
     expect(evalPac(pac, "controlplane.tailscale.com")).toBe("DIRECT");
+  });
+
+  it("validates controlUrl and browseToUrl schemes strictly", () => {
+    expect(isValidControlUrl("")).toBe(true);
+    expect(isValidControlUrl("https://hs.example.org")).toBe(true);
+    expect(isValidControlUrl("http://127.0.0.1:8080")).toBe(true);
+    expect(isValidControlUrl("javascript:alert(1)")).toBe(false);
+    expect(isValidControlUrl("chrome://settings")).toBe(false);
+    expect(isValidControlUrl("ftp://example.com")).toBe(false);
+    expect(isValidControlUrl("not a url")).toBe(false);
+
+    expect(isAllowedBrowseUrl("https://login.tailscale.com/a/123", "")).toBe(true);
+    expect(isAllowedBrowseUrl("https://hs.example.org/auth", "https://hs.example.org")).toBe(true);
+    expect(isAllowedBrowseUrl("http://hs.local:8080/register", "http://hs.local:8080")).toBe(true);
+    expect(isAllowedBrowseUrl("http://login.tailscale.com/a/123", "https://controlplane.tailscale.com")).toBe(false);
+    expect(isAllowedBrowseUrl("javascript:alert(1)", "http://hs.local:8080")).toBe(false);
+    expect(isAllowedBrowseUrl("chrome://settings", "http://hs.local:8080")).toBe(false);
+    expect(isAllowedBrowseUrl("file:///etc/passwd", "http://hs.local:8080")).toBe(false);
+    expect(isAllowedBrowseUrl("chrome-extension://abc/index.html", "http://hs.local:8080")).toBe(false);
+  });
+
+  it("treats unspecified, expanded IPv6, and IPv4-mapped loopback addresses as DIRECT in exit_node and fail_closed", () => {
+    const engine = makeEngine({
+      activeExitNode: { id: "exit-1", label: "exit" },
+    });
+    const exitPac = generatePacScript({ mode: "exit_node", activeEngine: engine });
+    const closedPac = generatePacScript({
+      mode: "fail_closed",
+      failClosedTargetMode: "exit_node",
+      allEngines: [engine],
+    });
+    for (const host of [
+      "0.0.0.0",
+      "::",
+      "0:0:0:0:0:0:0:1",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:0:0",
+    ]) {
+      expect(evalPac(exitPac, host), `exit_node ${host}`).toBe("DIRECT");
+      expect(evalPac(closedPac, host), `fail_closed ${host}`).toBe("DIRECT");
+    }
   });
 
   it("routes splitDnsDomains via SOCKS5 in tailnet, combined, and fail_closed modes and flags conflicts", () => {
