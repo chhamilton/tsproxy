@@ -393,10 +393,20 @@ export class LocalPortTransport {
     const staleWinId = this.lastKnownWindowId;
     this.lastKnownWindowId = null;
     if (staleWinId !== null && typeof chrome.windows?.remove === "function") {
+      let timer: ReturnType<typeof setTimeout> | null = null;
       try {
-        await chrome.windows.remove(staleWinId);
+        await Promise.race([
+          Promise.resolve(chrome.windows.remove(staleWinId)),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2000);
+          }),
+        ]);
       } catch {
-        // Ignore if already closed
+        // Ignore if already closed or removal failed
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
       }
     }
     return this.launchOrFocusIwa();

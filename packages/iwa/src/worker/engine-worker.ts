@@ -375,6 +375,24 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
   }
 }
 
+async function retryPreferredPort<T>(
+  attempts: number,
+  delayMs: number,
+  strictBind: () => Promise<T>,
+  fallbackBind: () => Promise<T>
+): Promise<T> {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await strictBind();
+    } catch {
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  return fallbackBind();
+}
+
 async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promise<void> {
   clockSab = msg.clockSab;
   const st = await store.init();
@@ -403,7 +421,15 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   );
 
   try {
-    const boundPort = await wsServer.start(st.controlPort);
+    const boundPort =
+      st.controlPort >= 32768 && st.controlPort <= 65535
+        ? await retryPreferredPort(
+            6,
+            250,
+            () => wsServer!.start(st.controlPort, { allowFallback: false }),
+            () => wsServer!.start(st.controlPort)
+          )
+        : await wsServer.start(st.controlPort);
     await store.setControlPort(boundPort);
     wsBindError = null;
   } catch (err) {
@@ -444,10 +470,21 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   if (st.sshRelay.enabled) {
     try {
       const controlPort = wsServer?.getPort() ?? st.controlPort;
-      const boundPort = await sshRelayServer.start(st.sshRelay.port, {
-        allowFallback: true,
-        excludePorts: controlPort ? [controlPort] : [],
-      });
+      const excludePorts = controlPort ? [controlPort] : [];
+      const boundPort = await retryPreferredPort(
+        6,
+        250,
+        () =>
+          sshRelayServer!.start(st.sshRelay.port, {
+            allowFallback: false,
+            excludePorts,
+          }),
+        () =>
+          sshRelayServer!.start(st.sshRelay.port, {
+            allowFallback: true,
+            excludePorts,
+          })
+      );
       if (boundPort !== st.sshRelay.port) {
         await store.updateSshRelayConfig({ port: boundPort });
       }

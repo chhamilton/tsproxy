@@ -139,6 +139,8 @@ services:
       - e2e-subnet2-target
       - e2e-lan-target
     shm_size: "1gb"
+    cap_add:
+      - NET_ADMIN
     environment:
       - NODE_PATH=/e2e-runner/node_modules
     extra_hosts:

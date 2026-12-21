@@ -302,20 +302,25 @@ export class ReadonlyWsServer {
     this.port = port;
   }
 
-  async start(preferredPort: number): Promise<number> {
+  async start(preferredPort: number, options?: { allowFallback?: boolean }): Promise<number> {
     if (this.running && this.port !== null) {
       return this.port;
     }
 
+    const hasValidPreferred = preferredPort >= 32768 && preferredPort <= 65535;
+    const allowFallback = options?.allowFallback !== false || !hasValidPreferred;
+
     const candidates: number[] = [];
-    if (preferredPort >= 32768 && preferredPort <= 65535) {
+    if (hasValidPreferred) {
       candidates.push(preferredPort);
     }
-    for (let i = 0; i < 12; i++) {
-      const rand =
-        CONTROL_PORT_MIN + Math.floor(Math.random() * (CONTROL_PORT_MAX - CONTROL_PORT_MIN + 1));
-      if (!candidates.includes(rand)) {
-        candidates.push(rand);
+    if (allowFallback) {
+      for (let i = 0; i < 12; i++) {
+        const rand =
+          CONTROL_PORT_MIN + Math.floor(Math.random() * (CONTROL_PORT_MAX - CONTROL_PORT_MIN + 1));
+        if (!candidates.includes(rand)) {
+          candidates.push(rand);
+        }
       }
     }
 
@@ -336,22 +341,24 @@ export class ReadonlyWsServer {
       }
     }
 
-    // Final fallback: let OS pick an ephemeral port (omit localPort)
-    try {
-      const srv = new TCPServerSocket("127.0.0.1");
-      const { readable, localPort } = await srv.opened;
-      if (!localPort) {
-        throw new Error("TCPServerSocket opened without localPort");
+    if (allowFallback) {
+      // Final fallback: let OS pick an ephemeral port (omit localPort)
+      try {
+        const srv = new TCPServerSocket("127.0.0.1");
+        const { readable, localPort } = await srv.opened;
+        if (!localPort) {
+          throw new Error("TCPServerSocket opened without localPort");
+        }
+        this.serverSocket = srv;
+        this.port = localPort;
+        this.running = true;
+        this.lastError = null;
+        this.authDelegate.onDiagnosticChange?.();
+        void this.acceptLoop(readable);
+        return this.port;
+      } catch (err) {
+        lastErr = err;
       }
-      this.serverSocket = srv;
-      this.port = localPort;
-      this.running = true;
-      this.lastError = null;
-      this.authDelegate.onDiagnosticChange?.();
-      void this.acceptLoop(readable);
-      return this.port;
-    } catch (err) {
-      lastErr = err;
     }
 
     this.lastError = (lastErr as Error)?.message ?? String(lastErr);

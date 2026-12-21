@@ -584,9 +584,13 @@ setInterval(() => {
   sendToAdminPort({ type: "HEARTBEAT", ts: Date.now() });
 }, 20_000);
 
+let shutdownNotified = false;
 const notifyShutdown = () => {
+  if (shutdownNotified) return;
+  shutdownNotified = true;
   sendToAdminPort({ type: "SHUTTING_DOWN" });
   engineWorker.postMessage({ type: "shutdown" });
 };
+// Avoid registering beforeunload: Chromium waits for a renderer reply before closing
+// hung/frozen windows, which blocks chrome.windows.remove() during crash recovery.
 window.addEventListener("pagehide", notifyShutdown);
-window.addEventListener("beforeunload", notifyShutdown);

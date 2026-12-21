@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -207,6 +208,96 @@ async function getExtState(popup) {
     if (!resp?.ok) throw new Error(resp?.error || "popup.getState failed");
     return resp.data;
   });
+}
+
+async function adminRpc(popup, req) {
+  return popup.evaluate(async (r) => {
+    const resp = await chrome.runtime.sendMessage({ type: "engine.adminRpc", req: r });
+    if (!resp?.ok) throw new Error(resp?.error || `engine.adminRpc(${r.method}) failed`);
+    return resp.data;
+  }, req);
+}
+
+async function pingPeerAlpha(popup) {
+  const s = await getExtState(popup);
+  const alpha = s.engines.find((e) => e.role === "admin")?.status?.peers?.find((p) => p.hostName === "peer-alpha");
+  if (!alpha?.id) throw new Error("peer-alpha not found in admin status");
+  return adminRpc(popup, { method: "engine.ping", params: { peerId: alpha.id } });
+}
+
+function runIp(args, { quiet = false } = {}) {
+  return execFileSync("ip", args, {
+    encoding: "utf-8",
+    ...(quiet ? { stdio: ["ignore", "pipe", "pipe"] } : {}),
+  });
+}
+
+function findInterfaceForIp(ipv4) {
+  const out = runIp(["-o", "-4", "addr", "show"]);
+  const needle = `inet ${ipv4}/`;
+  for (const line of out.split("\n")) {
+    if (line.includes(needle)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts[1]) return parts[1].replace(/@.*$/, "");
+    }
+  }
+  throw new Error(`Could not find network interface owning ${ipv4}: ${out}`);
+}
+
+function listChromiumRendererPids() {
+  const out = new Map();
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    try {
+      const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8");
+      if (!cmdline.includes("--type=renderer")) continue;
+      const isExtension = cmdline.includes("--extension-process");
+      const status = fs.readFileSync(`/proc/${pid}/status`, "utf-8");
+      const m = status.match(/^VmRSS:\s+(\d+)\s+kB/m);
+      out.set(pid, { rssKb: m ? Number(m[1]) : 0, isExtension });
+    } catch {
+      // Process exited while scanning /proc
+    }
+  }
+  return out;
+}
+
+async function triggerPageCrash(ctx, page) {
+  const cdp = await ctx.newCDPSession(page);
+  const crashed = new Promise((r) => page.once("crash", r));
+  try {
+    await cdp.send("Page.crash").catch(() => {});
+    await Promise.race([crashed, new Promise((r) => setTimeout(r, 5_000))]);
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+async function ensureSshRelayEnabled(popup) {
+  await clickTab(popup, "Settings");
+  const sshCard = popup.locator(".card", { hasText: "SSH / SFTP Relay" });
+  const sshRelayCheckbox = sshCard
+    .locator("label.check-row", { hasText: "Enable localhost Corp Relay v4" })
+    .locator('input[type="checkbox"]');
+  if (!(await sshRelayCheckbox.isChecked())) {
+    await sshRelayCheckbox.check();
+  }
+  return waitFor(
+    "sshRelayDiag.listening === true",
+    async () => {
+      const s = await getExtState(popup);
+      const diag = s.engines.find((e) => e.role === "admin")?.status?.sshRelayDiag;
+      return diag?.listening && typeof diag.port === "number" ? diag.port : null;
+    },
+    10_000
+  );
 }
 
 async function clickMode(popup, modeLabel) {
@@ -1665,7 +1756,354 @@ async function runTests() {
     await waitFor("failSafeMode=fail_closed restored", async () => (await getExtState(p1Popup)).failSafeMode === "fail_closed");
     log("PASS TEST 9");
 
-    log("ALL 9 E2E TESTS PASSED");
+    // ------------------------------------------------------------------
+    // Test 10: Network-Change & Wake Recovery
+    // ------------------------------------------------------------------
+    log("TEST 10: Network-change (live IP swap, NIC down/up) and wake refreshNetwork recovery");
+    await clickTab(p1Popup, "Status");
+    await p1Popup.getByRole("button", { name: "Launch IWA" }).click();
+    await waitFor(
+      "Profile 1 Running with peer-alpha after TEST 10 launch",
+      async () => {
+        const s = await getExtState(p1Popup);
+        const st = s.engines.find((e) => e.role === "admin")?.status;
+        if (st?.backendState !== "Running") return null;
+        return st.peers?.some((p) => p.hostName === "peer-alpha") ? st : null;
+      },
+      35_000
+    );
+
+    const relayPort = await ensureSshRelayEnabled(p1Popup);
+    await clickTab(p1Popup, "Status");
+    await clickMode(p1Popup, "Tailnet");
+    await waitFor("proxyMode=tailnet and effectiveProxyMode=tailnet for TEST 10", async () => {
+      const s = await getExtState(p1Popup);
+      const st = s.engines.find((e) => e.role === "admin")?.status;
+      return s.proxyMode === "tailnet" && st?.effectiveProxyMode === "tailnet" ? true : null;
+    });
+
+    const t10BasePeer = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/");
+    assert.equal(t10BasePeer.peer, "peer-alpha");
+    const t10BasePub = await fetchJson(profile1.ctx, "http://public.e2e.test/");
+    assert.equal(t10BasePub.clientIp, "198.51.100.20");
+    const t10BaseRelay = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
+    assert.equal(t10BaseRelay.json.peer, "peer-alpha");
+
+    const pubIf = findInterfaceForIp("198.51.100.20");
+    const lanIf = findInterfaceForIp("172.30.0.20");
+    log(`TEST 10 interfaces: pubIf=${pubIf} lanIf=${lanIf} relayPort=${relayPort}`);
+
+    try {
+      // 10A: Live IP-address swap without going offline (reproduces Chromebook Test 1)
+      log("TEST 10A: Live IP swap 198.51.100.20 -> 198.51.100.25 on " + pubIf);
+      runIp(["addr", "add", "198.51.100.25/24", "dev", pubIf]);
+      runIp(["addr", "del", "198.51.100.20/24", "dev", pubIf]);
+
+      await waitFor(
+        "auto-recovery (ping + fetch) after live IP swap to 198.51.100.25",
+        async () => {
+          const pingRes = await pingPeerAlpha(p1Popup);
+          if (pingRes?.error || typeof pingRes?.latencyMs !== "number") return null;
+          const peerRes = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/", 6_000);
+          return peerRes.peer === "peer-alpha" ? { pingRes, peerRes } : null;
+        },
+        45_000,
+        1_000
+      );
+      const state10A = await getExtState(p1Popup);
+      assert.ok(!state10A.failClosedAlert?.active, "Unexpected fail-closed alert during live IP swap");
+      assert.equal(state10A.proxyMode, "tailnet");
+      const pub10A = await fetchJson(profile1.ctx, "http://public.e2e.test/");
+      assert.equal(pub10A.clientIp, "198.51.100.25");
+      const relay10A = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
+      assert.equal(relay10A.json.peer, "peer-alpha");
+      log("PASS TEST 10A");
+
+      // 10B: Full NIC down 4s -> back up on same IP 198.51.100.25 (reproduces Chromebook Test 2)
+      log("TEST 10B: NIC down 4s -> up on " + pubIf + " and " + lanIf);
+      const iwaPageT10 = profile1.ctx.pages().find((p) => p.url().startsWith(IWA_ORIGIN));
+      assert.ok(iwaPageT10, "Expected open IWA page for TEST 10B");
+      runIp(["link", "set", "dev", pubIf, "down"]);
+      runIp(["link", "set", "dev", lanIf, "down"]);
+      await new Promise((r) => setTimeout(r, 4_000));
+      const onlineDuringDown = await iwaPageT10.evaluate(() => navigator.onLine).catch(() => null);
+      log(`TEST 10B navigator.onLine while NICs down: ${String(onlineDuringDown)}`);
+      runIp(["link", "set", "dev", pubIf, "up"]);
+      runIp(["link", "set", "dev", lanIf, "up"]);
+
+      await waitFor(
+        "auto-recovery (ping + fetch) after NIC down/up",
+        async () => {
+          const pingRes = await pingPeerAlpha(p1Popup);
+          if (pingRes?.error || typeof pingRes?.latencyMs !== "number") return null;
+          const peerRes = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/", 6_000);
+          return peerRes.peer === "peer-alpha" ? { pingRes, peerRes } : null;
+        },
+        45_000,
+        1_000
+      );
+      const state10B = await getExtState(p1Popup);
+      assert.ok(!state10B.failClosedAlert?.active, "Unexpected fail-closed alert during NIC down/up");
+      assert.equal(state10B.proxyMode, "tailnet");
+      const relay10B = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
+      assert.equal(relay10B.json.peer, "peer-alpha");
+      log("PASS TEST 10B");
+
+      // Restore original IP 198.51.100.20 before 10C
+      log("TEST 10: Restoring IP 198.51.100.25 -> 198.51.100.20 on " + pubIf);
+      runIp(["addr", "add", "198.51.100.20/24", "dev", pubIf]);
+      runIp(["addr", "del", "198.51.100.25/24", "dev", pubIf]);
+      await waitFor(
+        "recovery after restoring 198.51.100.20",
+        async () => {
+          const pubRes = await fetchJson(profile1.ctx, "http://public.e2e.test/", 6_000);
+          if (pubRes.clientIp !== "198.51.100.20") return null;
+          const peerRes = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/", 6_000);
+          return peerRes.peer === "peer-alpha" ? peerRes : null;
+        },
+        45_000,
+        1_000
+      );
+    } finally {
+      try {
+        runIp(["link", "set", "dev", pubIf, "up"], { quiet: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        runIp(["link", "set", "dev", lanIf, "up"], { quiet: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        runIp(["addr", "replace", "198.51.100.20/24", "dev", pubIf], { quiet: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        runIp(["addr", "del", "198.51.100.25/24", "dev", pubIf], { quiet: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    // 10C: Explicit engine.refreshNetwork forced reset RPC (wake-detected path)
+    log("TEST 10C: Explicit engine.refreshNetwork forced reset RPC");
+    await new Promise((r) => setTimeout(r, 3_000));
+    const refreshRes = await adminRpc(p1Popup, {
+      method: "engine.refreshNetwork",
+      params: { reason: "e2e-wake", forceReset: true },
+    });
+    log(`TEST 10C refreshNetwork result: ${JSON.stringify(refreshRes)}`);
+    assert.equal(refreshRes?.hasIP, true, `Expected hasIP=true, got ${JSON.stringify(refreshRes)}`);
+    assert.equal(refreshRes?.resetRan, true, `Expected resetRan=true, got ${JSON.stringify(refreshRes)}`);
+    const state10C = await getExtState(p1Popup);
+    assert.ok(!state10C.failClosedAlert?.active, "Unexpected fail-closed alert after refreshNetwork");
+
+    await waitFor(
+      "ping + fetch + relay healthy after forced refreshNetwork",
+      async () => {
+        const pingRes = await pingPeerAlpha(p1Popup);
+        if (pingRes?.error || typeof pingRes?.latencyMs !== "number") return null;
+        const peerRes = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/", 6_000);
+        if (peerRes.peer !== "peer-alpha") return null;
+        const relayRes = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
+        return relayRes.json.peer === "peer-alpha" ? { pingRes, peerRes, relayRes } : null;
+      },
+      25_000,
+      1_000
+    );
+    log("PASS TEST 10");
+
+    // ------------------------------------------------------------------
+    // Test 11: Unintentional IWA Crash ("Aw, Snap!") & Silent-Zombie Watchdog Auto-Restart
+    // ------------------------------------------------------------------
+    log("TEST 11: Unintentional IWA crash (Tailnet, Default) and silent-zombie SIGSTOP watchdog");
+    let frozenPid = null;
+    try {
+      // 11A: Page.crash in Tailnet mode + SSH Proxy recovery
+      log("TEST 11A: Page.crash in Tailnet mode");
+      const iwaPage1 = profile1.ctx.pages().find((p) => p.url().startsWith(IWA_ORIGIN));
+      assert.ok(iwaPage1, `Could not find open IWA page matching ${IWA_ORIGIN}`);
+      await triggerPageCrash(profile1.ctx, iwaPage1);
+
+      await waitFor(
+        "failClosedAlert active after Tailnet crash",
+        async () => ((await getExtState(p1Popup)).failClosedAlert?.active ? true : null),
+        10_000,
+        200
+      );
+
+      const iwaPage2 = await waitFor(
+        "auto-relaunch fresh IWA after Tailnet Page.crash",
+        async () => {
+          if (!iwaPage1.isClosed()) return null;
+          const openIwas = profile1.ctx.pages().filter((p) => p.url().startsWith(IWA_ORIGIN));
+          if (openIwas.length !== 1 || openIwas[0] === iwaPage1) return null;
+          const s = await getExtState(p1Popup);
+          const eng = s.engines.find((e) => e.role === "admin");
+          const st = eng?.status;
+          if (
+            s.failClosedAlert?.active ||
+            s.proxyMode !== "tailnet" ||
+            st?.backendState !== "Running" ||
+            !st?.sshRelayDiag?.listening ||
+            st.sshRelayDiag.port !== relayPort
+          ) {
+            return null;
+          }
+          return openIwas[0];
+        },
+        45_000
+      );
+      const peer11A = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/");
+      assert.equal(peer11A.peer, "peer-alpha");
+      const relay11A = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
+      assert.equal(relay11A.json.peer, "peer-alpha");
+      log("PASS TEST 11A");
+
+      // 11B: Page.crash in Default mode (verifies "always restart" policy for SSH Proxy)
+      log("TEST 11B: Page.crash in Default mode");
+      await clickMode(p1Popup, "Default");
+      await waitFor("proxyMode=default and effectiveProxyMode=default", async () => {
+        const s = await getExtState(p1Popup);
+        const st = s.engines.find((e) => e.role === "admin")?.status;
+        return s.proxyMode === "default" && st?.effectiveProxyMode === "default" ? true : null;
+      });
+      await triggerPageCrash(profile1.ctx, iwaPage2);
+      await new Promise((r) => setTimeout(r, 500));
+      const renderersBeforeRelaunch = listChromiumRendererPids();
+
+      const iwaPage3 = await waitFor(
+        "auto-relaunch fresh IWA after Default Page.crash",
+        async () => {
+          if (!iwaPage2.isClosed()) return null;
+          const openIwas = profile1.ctx.pages().filter((p) => p.url().startsWith(IWA_ORIGIN));
+          if (openIwas.length !== 1 || openIwas[0] === iwaPage2) return null;
+          const s = await getExtState(p1Popup);
+          const st = s.engines.find((e) => e.role === "admin")?.status;
+          if (
+            s.proxyMode !== "default" ||
+            s.failClosedAlert?.active ||
+            st?.backendState !== "Running" ||
+            !st?.sshRelayDiag?.listening ||
+            st.sshRelayDiag.port !== relayPort
+          ) {
+            return null;
+          }
+          return openIwas[0];
+        },
+        45_000
+      );
+      const relay11B = await corpRelayFetchHttpJson(relayPort, "public.e2e.test", 80);
+      assert.equal(relay11B.json.name, "public-target");
+      assert.equal(relay11B.json.clientIp, "198.51.100.20");
+      log("PASS TEST 11B");
+
+      // 11C: Silent Zombie Port (SIGSTOP on IWA renderer -> autonomous 15s/25s heartbeat watchdog)
+      log("TEST 11C: Silent-zombie SIGSTOP heartbeat watchdog");
+      await clickMode(p1Popup, "Tailnet");
+      await waitFor("proxyMode=tailnet and effectiveProxyMode=tailnet for TEST 11C", async () => {
+        const s = await getExtState(p1Popup);
+        const st = s.engines.find((e) => e.role === "admin")?.status;
+        return s.proxyMode === "tailnet" && st?.effectiveProxyMode === "tailnet" ? true : null;
+      });
+
+      const allRenderers = [...listChromiumRendererPids().entries()].map(([pid, info]) => {
+        const prev = renderersBeforeRelaunch.get(pid);
+        return {
+          pid,
+          rssKb: info.rssKb,
+          isExtension: info.isExtension,
+          isNew: !prev,
+          rssDeltaKb: info.rssKb - (prev?.rssKb ?? 0),
+        };
+      });
+      const nonExtRenderers = allRenderers.filter((r) => !r.isExtension);
+      const newNonExtRenderers = nonExtRenderers
+        .filter((r) => r.isNew)
+        .sort((a, b) => b.rssKb - a.rssKb);
+      const byDeltaRenderers = [...nonExtRenderers].sort(
+        (a, b) => b.rssDeltaKb - a.rssDeltaKb || b.rssKb - a.rssKb
+      );
+      log(`TEST 11C renderer candidates: ${JSON.stringify(allRenderers)}`);
+      const targetRenderer = newNonExtRenderers[0] ?? byDeltaRenderers[0];
+      assert.ok(targetRenderer, "Expected at least one non-extension Chromium renderer PID in TEST 11C");
+      frozenPid = targetRenderer.pid;
+      log(`TEST 11C freezing renderer PID ${frozenPid} (isNew=${targetRenderer.isNew}, rssKb=${targetRenderer.rssKb}, rssDeltaKb=${targetRenderer.rssDeltaKb})`);
+      process.kill(frozenPid, "SIGSTOP");
+
+      await new Promise((r) => setTimeout(r, 1_500));
+      const stateWhileFrozen = await getExtState(p1Popup);
+      const adminWhileFrozen = stateWhileFrozen.engines.find((e) => e.role === "admin");
+      assert.equal(
+        adminWhileFrozen?.connected,
+        true,
+        "Expected port to stay silently connected shortly after SIGSTOP"
+      );
+
+      // Do NOT call getExtState() here — it triggers popup.getState -> checkLivenessIfStale(12s).
+      // Poll ONLY profile1.ctx.pages() so the autonomous 15s/25s background watchdog is exercised.
+      try {
+        await waitFor(
+          "autonomous watchdog closed frozen IWA and relaunched fresh IWA",
+          () => {
+            if (!iwaPage3.isClosed()) return null;
+            const openIwas = profile1.ctx.pages().filter((p) => p.url().startsWith(IWA_ORIGIN));
+            return openIwas.find((p) => p !== iwaPage3) ?? null;
+          },
+          95_000,
+          500
+        );
+      } catch (err) {
+        const diag = {
+          iwaPage3Closed: iwaPage3.isClosed(),
+          openPages: profile1.ctx.pages().map((p) => p.url()),
+          extState: await getExtState(p1Popup).catch((e) => ({ err: e.message })),
+        };
+        log(`TEST 11C watchdog timeout diagnostics: ${JSON.stringify(diag)}`);
+        throw err;
+      }
+      try {
+        process.kill(frozenPid, "SIGCONT");
+      } catch {
+        // Ignore if Chromium already terminated the frozen process
+      }
+      frozenPid = null;
+
+      await waitFor(
+        "recovered Running + SSH relay after SIGSTOP watchdog restart",
+        async () => {
+          const s = await getExtState(p1Popup);
+          const st = s.engines.find((e) => e.role === "admin")?.status;
+          return (
+            !s.failClosedAlert?.active &&
+            s.proxyMode === "tailnet" &&
+            st?.backendState === "Running" &&
+            st?.sshRelayDiag?.listening &&
+            st.sshRelayDiag.port === relayPort
+          )
+            ? true
+            : null;
+        },
+        45_000
+      );
+      const peer11C = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/");
+      assert.equal(peer11C.peer, "peer-alpha");
+      const relay11C = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
+      assert.equal(relay11C.json.peer, "peer-alpha");
+      log("PASS TEST 11");
+    } finally {
+      if (frozenPid !== null) {
+        try {
+          process.kill(frozenPid, "SIGCONT");
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    }
+
+    log("ALL 11 E2E TESTS PASSED");
   } finally {
     if (profile2) await profile2.close();
     if (profile1) await profile1.close();

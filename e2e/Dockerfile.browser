@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     dbus \
     xauth \
+    iproute2 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /e2e-runner
