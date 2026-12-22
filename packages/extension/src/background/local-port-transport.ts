@@ -390,7 +390,9 @@ export class LocalPortTransport {
     });
   }
 
-  async relaunchCrashedIwa(): Promise<{ ok: boolean; windowId?: number; error?: string }> {
+  async relaunchCrashedIwa(
+    options?: { background?: boolean }
+  ): Promise<{ ok: boolean; windowId?: number; error?: string }> {
     const staleWinId = this.lastKnownWindowId;
     this.lastKnownWindowId = null;
     if (staleWinId !== null && typeof chrome.windows?.remove === "function") {
@@ -410,11 +412,16 @@ export class LocalPortTransport {
         }
       }
     }
-    return this.launchOrFocusIwa();
+    return this.launchOrFocusIwa(options);
   }
 
-  async launchOrFocusIwa(): Promise<{ ok: boolean; windowId?: number; error?: string }> {
+  async launchOrFocusIwa(
+    options?: { background?: boolean }
+  ): Promise<{ ok: boolean; windowId?: number; error?: string }> {
     if (this.port !== null && this.windowId !== null) {
+      if (options?.background) {
+        return { ok: true, windowId: this.windowId };
+      }
       try {
         const updated = await chrome.windows.update(this.windowId, {
           focused: true,
@@ -444,6 +451,10 @@ export class LocalPortTransport {
       this.windowId = winId;
       if (winId !== null) {
         this.lastKnownWindowId = winId;
+        if (options?.background && typeof chrome.windows?.update === "function") {
+          void Promise.resolve(chrome.windows.update(winId, { state: "minimized" })).catch(() => {});
+          this.lastWindowMinimized = true;
+        }
       }
       this.pendingLaunchWinId = winId;
       this.launchState = "launching";

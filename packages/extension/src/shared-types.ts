@@ -25,6 +25,13 @@ export interface FailClosedAlert {
   at: number;
 }
 
+export interface LocalAutoRestartState {
+  status: "scheduled" | "relaunching" | "exhausted";
+  attempt: number;
+  maxAttempts: number;
+  retryAt: number | null;
+}
+
 export interface ManagedEngineView {
   id: string;
   label: string;
@@ -82,6 +89,7 @@ export interface ExtensionStateSnapshot {
   theme: ThemePreference;
   combinedConflicts: CombinedConflict[];
   failClosedAlert: FailClosedAlert | null;
+  localAutoRestart: LocalAutoRestartState | null;
   engines: ManagedEngineView[];
   lastError: string | null;
 }
@@ -102,6 +110,6 @@ export type PopupCommand =
   | { type: "engine.removeRemote"; engineId: string }
   | { type: "engine.setProfileLabel"; label: string }
   | { type: "engine.adminRpc"; req: AdminRpcBody }
-  | { type: "failClosed.recover"; action: "relaunch" | "default" | "direct" }
+  | { type: "failClosed.recover"; action: "relaunch" | "start" | "default" | "direct" }
   | { type: "ui.setTheme"; theme: ThemePreference }
   | { type: "preflight.recheck" };

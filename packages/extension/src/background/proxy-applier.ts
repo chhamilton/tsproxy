@@ -143,7 +143,14 @@ export class ProxyApplier {
             this.lastAppliedProxyKey = proxyKey;
           }
         }
-        await this.updateActionIndicator("tailnet", "", "#16a34a", "TsProxy: Tailnet Only", force);
+        const isOffline = Boolean(activeEngine?.networkOffline);
+        await this.updateActionIndicator(
+          "tailnet",
+          isOffline ? "OFF" : "",
+          isOffline ? "#d97706" : "#16a34a",
+          isOffline ? "TsProxy: Tailnet Only — Network Offline" : "TsProxy: Tailnet Only",
+          force
+        );
       } else if (mode === "combined") {
         const analysis = analyzeCombinedRoutes(runningEngines);
         this.combinedConflicts = analysis.conflicts;
@@ -159,13 +166,17 @@ export class ProxyApplier {
             this.lastAppliedProxyKey = proxyKey;
           }
         }
-        await this.updateActionIndicator(
-          analysis.conflicts.length > 0 ? "combined-conflict" : "combined",
-          "",
-          "#6366f1",
+        const isOffline =
+          runningEngines.length > 0 && runningEngines.every((e) => Boolean(e.networkOffline));
+        const baseTitle =
           analysis.conflicts.length > 0
             ? `TsProxy: Combined (${runningEngines.length} engines, ${analysis.conflicts.length} conflict(s))`
-            : `TsProxy: Combined (${runningEngines.length} engines)`,
+            : `TsProxy: Combined (${runningEngines.length} engines)`;
+        await this.updateActionIndicator(
+          analysis.conflicts.length > 0 ? "combined-conflict" : "combined",
+          isOffline ? "OFF" : "",
+          isOffline ? "#d97706" : "#6366f1",
+          isOffline ? `${baseTitle} — Network Offline` : baseTitle,
           force
         );
       } else if (mode === "exit_node") {
@@ -182,11 +193,13 @@ export class ProxyApplier {
             this.lastAppliedProxyKey = proxyKey;
           }
         }
+        const isOffline = Boolean(activeEngine?.networkOffline);
+        const baseTitle = `TsProxy: Exit Node (${activeEngine?.activeExitNode?.label ?? "None"})`;
         await this.updateActionIndicator(
           "exit_node",
-          "",
-          "#c026d3",
-          `TsProxy: Exit Node (${activeEngine?.activeExitNode?.label ?? "None"})`,
+          isOffline ? "OFF" : "",
+          isOffline ? "#d97706" : "#c026d3",
+          isOffline ? `${baseTitle} — Network Offline` : baseTitle,
           force
         );
       }

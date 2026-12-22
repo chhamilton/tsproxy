@@ -17,7 +17,7 @@ const DEFAULT_BACKOFF_MS = [1500, 4000, 10_000];
 const DEFAULT_STABLE_RESET_MS = 60_000;
 
 export class AutoRestartPolicy {
-  private readonly maxAttempts: number;
+  readonly maxAttempts: number;
   private readonly windowMs: number;
   private readonly backoffMs: number[];
   readonly stableResetMs: number;

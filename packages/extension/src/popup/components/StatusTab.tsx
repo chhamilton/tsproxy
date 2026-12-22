@@ -294,6 +294,17 @@ export function StatusTab({
 
   return (
     <>
+      {st.networkOffline && (
+        <div class="banner banner-card banner-warn">
+          <div class="banner-title">
+            <span>Network Offline</span>
+          </div>
+          <div>
+            No active network connection detected. The tunnel will reconnect automatically once network access returns.
+          </div>
+        </div>
+      )}
+
       {udpNeedsAttention && udpDiag && (
         <div class="banner banner-card banner-warn">
           <div class="banner-title">
@@ -356,8 +367,14 @@ export function StatusTab({
         <div class="card-title">
           <span>Engine State ({isAdmin ? "Admin" : "Read-Only"})</span>
           <span class="pill">
-            <span class={st.backendState === "Running" ? "dot dot-ok" : "dot dot-warn"} />
-            {st.backendState}
+            <span
+              class={
+                st.backendState === "Running" && !st.networkOffline
+                  ? "dot dot-ok"
+                  : "dot dot-warn"
+              }
+            />
+            {st.networkOffline && st.backendState === "Running" ? "Offline" : st.backendState}
           </span>
         </div>
 

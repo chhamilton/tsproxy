@@ -70,6 +70,7 @@ let socksBindError: string | null = null;
 let wasmError: string | null = null;
 let udpProbeError: string | null = null;
 let localNetworkPermission: LocalNetworkPermissionState = "unknown";
+let networkOffline = typeof navigator !== "undefined" && navigator.onLine === false;
 let pendingUdpUpgrade = false;
 let isShuttingDown = false;
 let wasmRuntimeLoadPromise: Promise<void> | null = null;
@@ -81,6 +82,14 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let lastSeenWakeJumps = 0;
 let lastHeartbeatIntervalWall = Date.now();
 
+function setNetworkOffline(next: boolean): void {
+  if (networkOffline === next) {
+    return;
+  }
+  networkOffline = next;
+  broadcastAll();
+}
+
 const localNetPermMonitor = new LocalNetworkPermissionMonitor({
   onChange: (next) => {
     handleLocalNetworkPermissionUpdate(next);
@@ -89,7 +98,9 @@ const localNetPermMonitor = new LocalNetworkPermissionMonitor({
 
 const networkRecovery = new NetworkRecoveryScheduler({
   refresh: async (reason, forceReset): Promise<NetworkRefreshResult | null> => {
-    if (reason !== "offline") {
+    if (reason === "offline") {
+      setNetworkOffline(true);
+    } else {
       udpBridge?.kickRecovery();
     }
     const eng = wasmEngine;
@@ -101,7 +112,13 @@ const networkRecovery = new NetworkRecoveryScheduler({
       if (typeof raw !== "string" || !raw) {
         return null;
       }
-      return JSON.parse(raw) as NetworkRefreshResult;
+      const res = JSON.parse(raw) as NetworkRefreshResult;
+      if (reason === "offline" || !res.hasIP) {
+        setNetworkOffline(true);
+      } else if (res.hasIP && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        setNetworkOffline(false);
+      }
+      return res;
     } catch {
       return null;
     }
@@ -115,9 +132,11 @@ function attachNetworkListenersOnce(): void {
   }
   networkListenersAttached = true;
   self.addEventListener("online", () => {
+    setNetworkOffline(false);
     networkRecovery.triggerRecovery("online");
   });
   self.addEventListener("offline", () => {
+    setNetworkOffline(true);
     networkRecovery.notifyOffline();
   });
   self.navigator?.connection?.addEventListener("change", () => {
@@ -222,6 +241,7 @@ function buildStatus(): EngineStatus {
     tailscaleVersion: snap?.tailscaleVersion || undefined,
     engineMode: "tailscale",
     backendState,
+    networkOffline,
     controlUrl: snap?.controlUrl || resolveControlUrl(st.prefs.controlUrl),
     tailnetName: snap?.tailnetName || undefined,
     magicDnsSuffix: snap?.magicDnsSuffix ?? "",
@@ -815,10 +835,20 @@ self.onmessage = (ev: MessageEvent<WorkerInbound>) => {
     void handleRpc(msg.req);
   } else if (msg.type === "network-event") {
     if (msg.reason === "offline") {
+      setNetworkOffline(true);
       networkRecovery.notifyOffline();
+    } else if (msg.reason === "online") {
+      setNetworkOffline(false);
+      networkRecovery.triggerRecovery("online", true);
     } else if (msg.reason === "visible") {
+      if (typeof navigator !== "undefined") {
+        setNetworkOffline(navigator.onLine === false);
+      }
       networkRecovery.triggerRecovery("visible", false);
     } else {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        setNetworkOffline(true);
+      }
       networkRecovery.triggerRecovery(msg.reason, true);
     }
   } else if (msg.type === "local-network-permission") {

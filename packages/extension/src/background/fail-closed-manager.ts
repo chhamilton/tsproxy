@@ -7,6 +7,8 @@ export const DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS = 12_000;
 
 export interface FailClosedActivateOptions {
   notifyDelayMs?: number;
+  notificationMessage?: string;
+  primaryAction?: "relaunch" | "start";
 }
 
 export class FailClosedManager {
@@ -14,11 +16,15 @@ export class FailClosedManager {
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
   private notificationShown = false;
   private pendingNotifyHasLocalEngine = false;
+  private pendingNotifyMessage: string | null = null;
+  private pendingPrimaryAction: "relaunch" | "start" = "relaunch";
 
   load(alert: FailClosedAlert | null): void {
     this.alert = alert;
     this.clearNotifyTimer();
     this.notificationShown = false;
+    this.pendingNotifyMessage = null;
+    this.pendingPrimaryAction = "relaunch";
   }
 
   getAlert(): FailClosedAlert | null {
@@ -43,14 +49,18 @@ export class FailClosedManager {
     this.clearNotifyTimer();
     this.notificationShown = true;
     const localEngine = hasLocalEngine ?? this.pendingNotifyHasLocalEngine;
+    const primaryTitle = this.pendingPrimaryAction === "start" ? "Start Engine" : "Relaunch Engine";
+    const message =
+      this.pendingNotifyMessage ??
+      `${this.alert.reason}. Targeted traffic is blocked until you relaunch or switch proxy mode.`;
     chrome.notifications.create(FAIL_CLOSED_NOTIF_ID, {
       type: "basic",
       iconUrl: "icons/icon-128.png",
       title: "TsProxy: Tunnel Disconnected (Fail-Closed)",
-      message: `${this.alert.reason}. Targeted traffic is blocked until you relaunch or switch proxy mode.`,
+      message,
       requireInteraction: true,
       buttons: localEngine
-        ? [{ title: "Relaunch Engine" }, { title: "Switch to Default" }]
+        ? [{ title: primaryTitle }, { title: "Switch to Default" }]
         : [{ title: "Switch to Default" }, { title: "Switch to Direct" }],
     });
   }
@@ -78,6 +88,8 @@ export class FailClosedManager {
     this.clearNotifyTimer();
     this.notificationShown = false;
     this.pendingNotifyHasLocalEngine = hasLocalEngine;
+    this.pendingNotifyMessage = options?.notificationMessage ?? null;
+    this.pendingPrimaryAction = options?.primaryAction ?? "relaunch";
     const nextAlert: FailClosedAlert = {
       active: true,
       reason,
@@ -118,6 +130,8 @@ export class FailClosedManager {
   async clear(): Promise<void> {
     this.clearNotifyTimer();
     this.notificationShown = false;
+    this.pendingNotifyMessage = null;
+    this.pendingPrimaryAction = "relaunch";
     if (!this.alert) {
       return;
     }
@@ -133,9 +147,9 @@ export class FailClosedManager {
   resolveNotificationAction(
     btnIdx: number,
     hasLocalEngine: boolean
-  ): "relaunch" | "default" | "direct" {
+  ): "relaunch" | "start" | "default" | "direct" {
     if (hasLocalEngine) {
-      return btnIdx === 0 ? "relaunch" : "default";
+      return btnIdx === 0 ? this.pendingPrimaryAction : "default";
     }
     return btnIdx === 0 ? "default" : "direct";
   }

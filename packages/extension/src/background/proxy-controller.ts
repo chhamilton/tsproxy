@@ -1,6 +1,7 @@
 import {
   EngineStatus,
   FailSafeMode,
+  LocalNetworkPermissionState,
   ProxyMode,
   decodeRendezvousUri,
   isAllowedBrowseUrl,
@@ -10,6 +11,7 @@ import {
   ExtensionStateSnapshot,
   FailClosedAlert,
   ImportedEngineRecord,
+  LocalAutoRestartState,
   ManagedEngineView,
   PopupCommand,
   ThemePreference,
@@ -18,6 +20,7 @@ import { AutoRestartPolicy } from "./auto-restart.js";
 import {
   DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS,
   FAIL_CLOSED_NOTIF_ID,
+  FailClosedActivateOptions,
   FailClosedManager,
 } from "./fail-closed-manager.js";
 import { LocalPortTransport } from "./local-port-transport.js";
@@ -70,6 +73,10 @@ export class ProxyController {
   private autoRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private healthyStabilityTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingMinimizeOnAutoRestart = false;
+  private localAutoRestartState: LocalAutoRestartState | null = null;
+  private lastKnownLocalNetPerm: LocalNetworkPermissionState | null = null;
+  private pendingStartupDeferred = false;
+  private deferredWindowListener: ((win: chrome.windows.Window) => void) | null = null;
 
   private readonly localTransport: LocalPortTransport;
   private readonly remoteTransports = new Map<string, RemoteWsTransport>();
@@ -142,7 +149,12 @@ export class ProxyController {
               !this.hasReadyRouteForCurrentMode() &&
               !this.failClosed.isActive()
             ) {
-              void this.triggerFailSafe("Engine offline after browser/worker restart");
+              void this.triggerFailSafe(
+                "Engine offline after browser/worker restart",
+                this.pendingStartupDeferred
+                  ? { notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS }
+                  : undefined
+              );
             }
           });
         }, 3000);
@@ -165,7 +177,9 @@ export class ProxyController {
             this.hasLocalEngineEntry() &&
             !this.localTransport.isConnected()
           ) {
-            this.scheduleLocalAutoRestart("Engine offline after browser/worker restart");
+            void this.scheduleLocalAutoRestartWhenWindowReady(
+              "Engine offline after browser/worker restart"
+            );
           }
         });
       }, 4000);
@@ -261,6 +275,7 @@ export class ProxyController {
       }
       case "engine.launchLocal": {
         this.cancelAutoRestart();
+        this.clearDeferredStartupWindow();
         this.autoRestartPolicy.reset();
         this.pendingMinimizeOnAutoRestart = false;
         const res = await this.localTransport.launchOrFocusIwa();
@@ -374,8 +389,16 @@ export class ProxyController {
         return res;
       }
       case "failClosed.recover": {
+        if (cmd.action === "start") {
+          this.cancelAutoRestart();
+          this.clearDeferredStartupWindow();
+          await this.localTransport.sendRpc({ method: "engine.up" });
+          this.broadcastState();
+          return this.getSnapshot();
+        }
         if (cmd.action === "relaunch") {
           this.cancelAutoRestart();
+          this.clearDeferredStartupWindow();
           this.autoRestartPolicy.reset();
           this.pendingMinimizeOnAutoRestart = false;
           const res = await this.localTransport.launchOrFocusIwa();
@@ -395,10 +418,26 @@ export class ProxyController {
     }
   }
 
+  private isLocalEnginePaused(): boolean {
+    return (
+      this.localTransport.isConnected() &&
+      this.localTransport.getStatus()?.backendState === "Stopped"
+    );
+  }
+
   private async handleNotificationButton(btnIdx: number): Promise<void> {
     await this.readyPromise;
     const action = this.failClosed.resolveNotificationAction(btnIdx, this.hasLocalEngineEntry());
-    if (action === "relaunch") {
+    if (action === "start" || (action === "relaunch" && this.isLocalEnginePaused())) {
+      this.cancelAutoRestart();
+      this.clearDeferredStartupWindow();
+      await this.localTransport.sendRpc({ method: "engine.up" });
+      this.broadcastState();
+    } else if (action === "relaunch") {
+      this.cancelAutoRestart();
+      this.clearDeferredStartupWindow();
+      this.autoRestartPolicy.reset();
+      this.pendingMinimizeOnAutoRestart = false;
       await this.localTransport.launchOrFocusIwa();
     } else {
       await this.setProxyMode(action);
@@ -459,7 +498,7 @@ export class ProxyController {
       this.hasLocalEngineEntry() &&
       !this.localTransport.isConnected()
     ) {
-      this.scheduleLocalAutoRestart("Engine offline on browser startup");
+      await this.scheduleLocalAutoRestartWhenWindowReady("Engine offline on browser startup");
     }
   }
 
@@ -468,7 +507,7 @@ export class ProxyController {
     if (this.localTransport.isConnected()) {
       await this.localTransport.checkLivenessIfStale(15_000);
     } else if (this.config.localEngineDesiredRunning && this.hasLocalEngineEntry()) {
-      this.scheduleLocalAutoRestart("Engine offline on health check");
+      await this.scheduleLocalAutoRestartWhenWindowReady("Engine offline on health check");
     }
     for (const remote of this.remoteTransports.values()) {
       remote.ensureConnected();
@@ -497,10 +536,82 @@ export class ProxyController {
     }
   }
 
-  private cancelAutoRestart(): void {
+  private clearDeferredStartupWindow(): void {
+    this.pendingStartupDeferred = false;
+    if (this.deferredWindowListener !== null) {
+      try {
+        chrome.windows?.onCreated?.removeListener?.(this.deferredWindowListener);
+      } catch {
+        // Ignore
+      }
+      this.deferredWindowListener = null;
+    }
+  }
+
+  private async hasAnyOpenWindow(): Promise<boolean> {
+    if (typeof chrome.windows?.getAll !== "function") {
+      return true;
+    }
+    try {
+      const wins = await chrome.windows.getAll();
+      return wins.length > 0;
+    } catch {
+      return true;
+    }
+  }
+
+  private async scheduleLocalAutoRestartWhenWindowReady(reason: string): Promise<void> {
+    if (
+      !this.config.localEngineDesiredRunning ||
+      !this.hasLocalEngineEntry() ||
+      this.localTransport.isConnected() ||
+      this.autoRestartTimer !== null ||
+      this.pendingStartupDeferred
+    ) {
+      return;
+    }
+    if (typeof chrome.windows?.getAll !== "function") {
+      this.scheduleLocalAutoRestart(reason);
+      return;
+    }
+    const hasWindow = await this.hasAnyOpenWindow();
+    if (hasWindow) {
+      this.scheduleLocalAutoRestart(reason);
+      return;
+    }
+    if (
+      !this.config.localEngineDesiredRunning ||
+      !this.hasLocalEngineEntry() ||
+      this.localTransport.isConnected() ||
+      this.autoRestartTimer !== null ||
+      this.pendingStartupDeferred
+    ) {
+      return;
+    }
+    if (typeof chrome.windows?.onCreated?.addListener === "function") {
+      this.pendingStartupDeferred = true;
+      const listener = () => {
+        this.clearDeferredStartupWindow();
+        if (
+          this.config.localEngineDesiredRunning &&
+          this.hasLocalEngineEntry() &&
+          !this.localTransport.isConnected()
+        ) {
+          this.scheduleLocalAutoRestart(reason, { delayOverrideMs: 2500 });
+        }
+      };
+      this.deferredWindowListener = listener;
+      chrome.windows.onCreated.addListener(listener);
+    }
+  }
+
+  private cancelAutoRestart(clearState = true): void {
     if (this.autoRestartTimer !== null) {
       clearTimeout(this.autoRestartTimer);
       this.autoRestartTimer = null;
+    }
+    if (clearState) {
+      this.localAutoRestartState = null;
     }
   }
 
@@ -533,6 +644,7 @@ export class ProxyController {
     const localId = this.config.localEngineId ?? "__local__";
     if (intentional) {
       this.cancelAutoRestart();
+      this.clearDeferredStartupWindow();
       this.pendingMinimizeOnAutoRestart = false;
       this.config.localEngineDesiredRunning = false;
       await this.saveConfig();
@@ -540,20 +652,29 @@ export class ProxyController {
       await this.handleEngineLoss(localId, reason);
       return;
     }
-    const delayNotification =
-      this.config.localEngineDesiredRunning &&
-      this.hasLocalEngineEntry() &&
-      this.autoRestartPolicy.canAttempt().allowed &&
-      this.autoRestartPolicy.getRecentAttemptCount() === 0;
-    await this.handleEngineLoss(
-      localId,
-      reason,
-      delayNotification ? { notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS } : undefined
-    );
+    const canAttemptDecision = this.autoRestartPolicy.canAttempt();
+    const recentCount = this.autoRestartPolicy.getRecentAttemptCount();
+    const maxAttempts = this.autoRestartPolicy.maxAttempts;
+    let lossOptions: FailClosedActivateOptions | undefined;
+    if (this.config.localEngineDesiredRunning && this.hasLocalEngineEntry()) {
+      if (canAttemptDecision.allowed && recentCount < 2) {
+        lossOptions = { notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS };
+      } else if (canAttemptDecision.allowed) {
+        const delaySec = Math.max(1, Math.ceil(canAttemptDecision.delayMs / 1000));
+        lossOptions = {
+          notificationMessage: `${reason}. Retrying automatically in ${delaySec}s (attempt ${canAttemptDecision.attemptNumber} of ${maxAttempts}). Targeted traffic is blocked until the engine recovers.`,
+        };
+      } else {
+        lossOptions = {
+          notificationMessage: `${reason}. Automatic recovery paused after ${maxAttempts} crashes. Targeted traffic is blocked until you relaunch or switch proxy mode.`,
+        };
+      }
+    }
+    await this.handleEngineLoss(localId, reason, lossOptions);
     this.scheduleLocalAutoRestart(reason);
   }
 
-  private scheduleLocalAutoRestart(reason: string): void {
+  private scheduleLocalAutoRestart(reason: string, opts?: { delayOverrideMs?: number }): void {
     if (
       !this.config.localEngineDesiredRunning ||
       !this.hasLocalEngineEntry() ||
@@ -563,33 +684,61 @@ export class ProxyController {
       return;
     }
     const decision = this.autoRestartPolicy.canAttempt();
+    const maxAttempts = this.autoRestartPolicy.maxAttempts;
     if (!decision.allowed) {
+      this.localAutoRestartState = {
+        status: "exhausted",
+        attempt: maxAttempts,
+        maxAttempts,
+        retryAt: null,
+      };
       this.lastError =
         "Local IWA stopped unexpectedly multiple times; click Launch IWA to retry.";
       this.failClosed.flushPendingNotification(this.hasLocalEngineEntry());
       this.broadcastState();
       return;
     }
+    const delayMs = opts?.delayOverrideMs ?? decision.delayMs;
+    this.localAutoRestartState = {
+      status: "scheduled",
+      attempt: decision.attemptNumber,
+      maxAttempts,
+      retryAt: Date.now() + delayMs,
+    };
+    this.broadcastState();
     this.autoRestartTimer = setTimeout(() => {
       this.autoRestartTimer = null;
       if (!this.config.localEngineDesiredRunning || this.localTransport.isConnected()) {
+        this.localAutoRestartState = null;
+        this.broadcastState();
         return;
       }
       this.autoRestartPolicy.recordAttempt();
-      this.pendingMinimizeOnAutoRestart = this.localTransport.wasLastWindowMinimized();
-      void this.localTransport.relaunchCrashedIwa().then((res) => {
-        if (!res.ok) {
-          this.lastError = res.error ?? `Auto-restart failed (${reason})`;
-          this.failClosed.flushPendingNotification(this.hasLocalEngineEntry());
-        }
-        this.broadcastState();
-      });
-    }, decision.delayMs);
+      this.localAutoRestartState = {
+        status: "relaunching",
+        attempt: decision.attemptNumber,
+        maxAttempts,
+        retryAt: null,
+      };
+      this.pendingMinimizeOnAutoRestart = true;
+      this.broadcastState();
+      void this.localTransport
+        .relaunchCrashedIwa({ background: this.lastKnownLocalNetPerm !== "prompt" })
+        .then((res) => {
+          if (!res.ok) {
+            this.localAutoRestartState = null;
+            this.lastError = res.error ?? `Auto-restart failed (${reason})`;
+            this.failClosed.flushPendingNotification(this.hasLocalEngineEntry());
+          }
+          this.broadcastState();
+        });
+    }, delayMs);
   }
 
   private async handleLocalLaunchNotInstalled(): Promise<void> {
     await this.readyPromise;
     this.cancelAutoRestart();
+    this.clearDeferredStartupWindow();
     this.clearStabilityTimer();
     this.pendingMinimizeOnAutoRestart = false;
     this.pendingTailnetAutoSwitch = false;
@@ -610,7 +759,11 @@ export class ProxyController {
   private async handleLocalAnnounce(status: EngineStatus): Promise<void> {
     await this.readyPromise;
     this.cancelAutoRestart();
+    this.clearDeferredStartupWindow();
     this.clearStabilityTimer();
+    if (status.udpDiag?.localNetworkPermission) {
+      this.lastKnownLocalNetPerm = status.udpDiag.localNetworkPermission;
+    }
     this.config.localEngineId = status.instanceId;
     this.config.localEngineLabel = status.label;
     this.config.localEngineDesiredRunning = true;
@@ -626,7 +779,11 @@ export class ProxyController {
       const awaitingLocalNetPerm =
         status.prefs.directUdp !== false &&
         status.udpDiag?.localNetworkPermission === "prompt";
-      if (!awaitingLocalNetPerm) {
+      if (awaitingLocalNetPerm) {
+        if (this.localTransport.wasLastWindowMinimized()) {
+          void this.localTransport.launchOrFocusIwa();
+        }
+      } else {
         void this.localTransport.minimizeIwa();
       }
     }
@@ -650,6 +807,9 @@ export class ProxyController {
 
   private async handleLocalStatusUpdate(status: EngineStatus): Promise<void> {
     await this.readyPromise;
+    if (status.udpDiag?.localNetworkPermission) {
+      this.lastKnownLocalNetPerm = status.udpDiag.localNetworkPermission;
+    }
     if (status.label !== this.config.localEngineLabel) {
       this.config.localEngineLabel = status.label;
       await this.saveConfig();
@@ -694,7 +854,7 @@ export class ProxyController {
   private async handleEngineLoss(
     engineId: string,
     reason: string,
-    options?: { notifyDelayMs?: number }
+    options?: FailClosedActivateOptions
   ): Promise<void> {
     await this.readyPromise;
     const mode = this.config.proxyMode;
@@ -804,7 +964,23 @@ export class ProxyController {
     if (mode === "exit_node") {
       const eng = this.getActiveEngineStatus();
       if (!eng || eng.backendState !== "Running" || !eng.socksPort) {
-        await this.triggerFailSafe("Active engine stopped");
+        if (eng?.backendState === "Starting") {
+          await this.triggerFailSafe("Active engine restarting", {
+            notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS,
+          });
+        } else if (
+          eng?.backendState === "Stopped" &&
+          this.localTransport.isConnected() &&
+          eng.instanceId === this.config.localEngineId
+        ) {
+          await this.triggerFailSafe("Active engine paused", {
+            primaryAction: "start",
+            notificationMessage:
+              "Active engine is paused. Targeted traffic is blocked until you start the engine or switch proxy mode.",
+          });
+        } else {
+          await this.triggerFailSafe("Active engine stopped");
+        }
         return;
       }
       if (!eng.activeExitNode) {
@@ -814,12 +990,43 @@ export class ProxyController {
     } else if (mode === "tailnet") {
       const eng = this.getActiveEngineStatus();
       if (!eng || eng.backendState !== "Running" || !eng.socksPort) {
-        await this.triggerFailSafe("Active engine stopped");
+        if (eng?.backendState === "Starting") {
+          await this.triggerFailSafe("Active engine restarting", {
+            notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS,
+          });
+        } else if (
+          eng?.backendState === "Stopped" &&
+          this.localTransport.isConnected() &&
+          eng.instanceId === this.config.localEngineId
+        ) {
+          await this.triggerFailSafe("Active engine paused", {
+            primaryAction: "start",
+            notificationMessage:
+              "Active engine is paused. Targeted traffic is blocked until you start the engine or switch proxy mode.",
+          });
+        } else {
+          await this.triggerFailSafe("Active engine stopped");
+        }
         return;
       }
     } else if (mode === "combined") {
       if (this.getAllRunningEngines().length === 0) {
-        await this.triggerFailSafe("No running engines available for Combined mode");
+        if (this.getAllStatuses().some((s) => s.backendState === "Starting")) {
+          await this.triggerFailSafe("Active engines restarting", {
+            notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS,
+          });
+        } else if (
+          this.localTransport.isConnected() &&
+          this.localTransport.getStatus()?.backendState === "Stopped"
+        ) {
+          await this.triggerFailSafe("Active engine paused", {
+            primaryAction: "start",
+            notificationMessage:
+              "No running engines available because the local engine is paused. Targeted traffic is blocked until you start the engine or switch proxy mode.",
+          });
+        } else {
+          await this.triggerFailSafe("No running engines available for Combined mode");
+        }
         return;
       }
     }
@@ -839,7 +1046,7 @@ export class ProxyController {
 
   private async triggerFailSafe(
     reason: string,
-    options?: { notifyDelayMs?: number }
+    options?: FailClosedActivateOptions
   ): Promise<void> {
     const targetMode = this.config.proxyMode;
     if (this.config.failSafeMode === "fail_open") {
@@ -1016,6 +1223,7 @@ export class ProxyController {
       theme: this.config.theme,
       combinedConflicts: this.proxyApplier.getCombinedConflicts(),
       failClosedAlert: this.failClosed.getAlert(),
+      localAutoRestart: this.localAutoRestartState,
       engines: this.buildEngineViews(),
       lastError: this.lastError,
     };

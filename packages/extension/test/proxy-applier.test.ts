@@ -385,4 +385,109 @@ describe("FailClosedManager", () => {
       vi.useRealTimers();
     }
   });
+
+  it("supports primaryAction 'start' and custom notificationMessage", async () => {
+    const mgr = new FailClosedManager();
+    await mgr.activate("Active engine paused", "tailnet", true, undefined, {
+      primaryAction: "start",
+      notificationMessage: "Active engine is paused. Start it to resume.",
+    });
+
+    expect(mock.notifCreate).toHaveBeenCalledWith(
+      FAIL_CLOSED_NOTIF_ID,
+      expect.objectContaining({
+        message: "Active engine is paused. Start it to resume.",
+        buttons: [{ title: "Start Engine" }, { title: "Switch to Default" }],
+      })
+    );
+    expect(mgr.resolveNotificationAction(0, true)).toBe("start");
+    expect(mgr.resolveNotificationAction(1, true)).toBe("default");
+    expect(mgr.resolveNotificationAction(0, false)).toBe("default");
+
+    await mgr.clear();
+    expect(mgr.resolveNotificationAction(0, true)).toBe("relaunch");
+  });
+});
+
+describe("ProxyApplier offline indicator", () => {
+  it("shows amber OFF badge and Network Offline tooltip in tailnet, combined, and exit_node modes", async () => {
+    const mock = installChromeMock();
+    const applier = new ProxyApplier();
+    const preflight = makePreflight();
+
+    // tailnet offline -> OFF badge
+    await applier.apply({
+      mode: "tailnet",
+      failClosedAlert: null,
+      preflight,
+      activeEngine: makeEngine({ networkOffline: true }),
+      allEngines: [makeEngine({ networkOffline: true })],
+      runningEngines: [makeEngine({ networkOffline: true })],
+    });
+    expect(mock.setBadgeText).toHaveBeenLastCalledWith({ text: "OFF" });
+    expect(mock.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#d97706" });
+    expect(mock.setTitle).toHaveBeenLastCalledWith({
+      title: "TsProxy: Tailnet Only — Network Offline",
+    });
+
+    // tailnet back online -> clears badge
+    await applier.apply({
+      mode: "tailnet",
+      failClosedAlert: null,
+      preflight,
+      activeEngine: makeEngine({ networkOffline: false }),
+      allEngines: [makeEngine({ networkOffline: false })],
+      runningEngines: [makeEngine({ networkOffline: false })],
+    });
+    expect(mock.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+    expect(mock.setTitle).toHaveBeenLastCalledWith({ title: "TsProxy: Tailnet Only" });
+
+    // combined partial offline -> NO OFF badge
+    const e1 = makeEngine({ instanceId: "e1", socksPort: 41001, magicDnsSuffix: "alpha.ts.net", networkOffline: true });
+    const e2 = makeEngine({ instanceId: "e2", socksPort: 41002, magicDnsSuffix: "beta.ts.net", networkOffline: false });
+    await applier.apply({
+      mode: "combined",
+      failClosedAlert: null,
+      preflight,
+      activeEngine: e1,
+      allEngines: [e1, e2],
+      runningEngines: [e1, e2],
+    });
+    expect(mock.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+
+    // combined all offline -> OFF badge
+    const e2Off = makeEngine({ instanceId: "e2", socksPort: 41002, magicDnsSuffix: "beta.ts.net", networkOffline: true });
+    await applier.apply({
+      mode: "combined",
+      failClosedAlert: null,
+      preflight,
+      activeEngine: e1,
+      allEngines: [e1, e2Off],
+      runningEngines: [e1, e2Off],
+    });
+    expect(mock.setBadgeText).toHaveBeenLastCalledWith({ text: "OFF" });
+    expect(mock.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#d97706" });
+    expect(mock.setTitle).toHaveBeenLastCalledWith({
+      title: "TsProxy: Combined (2 engines) — Network Offline",
+    });
+
+    // exit_node offline -> OFF badge
+    const exitEng = makeEngine({
+      activeExitNode: { id: "ex-1", label: "home-exit" },
+      networkOffline: true,
+    });
+    await applier.apply({
+      mode: "exit_node",
+      failClosedAlert: null,
+      preflight,
+      activeEngine: exitEng,
+      allEngines: [exitEng],
+      runningEngines: [exitEng],
+    });
+    expect(mock.setBadgeText).toHaveBeenLastCalledWith({ text: "OFF" });
+    expect(mock.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#d97706" });
+    expect(mock.setTitle).toHaveBeenLastCalledWith({
+      title: "TsProxy: Exit Node (home-exit) — Network Offline",
+    });
+  });
 });

@@ -55,6 +55,7 @@ interface StubElements {
   copyBtn: HTMLButtonElement;
   newKeyBtn: HTMLButtonElement;
   copyFeedback: HTMLElement;
+  engineDot: HTMLElement;
   engineState: HTMLElement;
 }
 
@@ -117,10 +118,14 @@ function buildPassiveDom(): StubElements {
   const engTitle = document.createElement("span");
   engTitle.className = "row-label";
   engTitle.textContent = "Engine Status";
+  const engineRight = document.createElement("span");
+  engineRight.className = "row-val mono";
+  const engineDot = document.createElement("span");
+  engineDot.className = "dot dot-warn";
   const engineState = document.createElement("span");
-  engineState.className = "row-val mono";
   engineState.textContent = "Starting…";
-  rowEngine.append(engTitle, engineState);
+  engineRight.append(engineDot, engineState);
+  rowEngine.append(engTitle, engineRight);
 
   const rowSsh = document.createElement("div");
   rowSsh.className = "row";
@@ -203,6 +208,7 @@ function buildPassiveDom(): StubElements {
     copyBtn,
     newKeyBtn,
     copyFeedback,
+    engineDot,
     engineState,
   };
 }
@@ -329,7 +335,24 @@ function renderUi(): void {
     : latestStatus.wsDiag?.lastError
       ? "WS ERR"
       : "No WS";
-  ui.engineState.textContent = `${latestStatus.backendState} · ${portPart} · ${wsPart}`;
+  let stateLabel: string;
+  if (latestStatus.backendState === "Running" && !latestStatus.networkOffline) {
+    ui.engineDot.className = "dot dot-ok";
+    stateLabel = "Running";
+  } else if (latestStatus.backendState === "Running" && latestStatus.networkOffline) {
+    ui.engineDot.className = "dot dot-warn";
+    stateLabel = "Offline";
+  } else if (
+    latestStatus.backendState === "Starting" ||
+    latestStatus.backendState === "NeedsLogin"
+  ) {
+    ui.engineDot.className = "dot dot-warn";
+    stateLabel = latestStatus.backendState;
+  } else {
+    ui.engineDot.className = "dot dot-err";
+    stateLabel = latestStatus.backendState;
+  }
+  ui.engineState.textContent = `${stateLabel} · ${portPart} · ${wsPart}`;
   ui.engineState.title = latestStatus.errorMessage ?? "";
 
   const sshDiag = latestStatus.sshRelayDiag;
@@ -604,6 +627,7 @@ function handleWorkerCrash(reason: string): void {
   }
   pendingWindowRpcs.clear();
   console.error("[tsproxy-iwa] Engine worker failed:", reason);
+  ui.engineDot.className = "dot dot-err";
   ui.engineState.textContent = "Worker crashed — restarting…";
   ui.mainDot.className = "dot dot-off";
   ui.mainLabel.textContent = "Reconnecting…";

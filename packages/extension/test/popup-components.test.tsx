@@ -87,6 +87,7 @@ function makeSnapshot(overrides: Partial<ExtensionStateSnapshot> = {}): Extensio
     theme: "system",
     combinedConflicts: [],
     failClosedAlert: null,
+    localAutoRestart: null,
     engines: [localEngine],
     lastError: null,
     ...overrides,
@@ -1028,5 +1029,153 @@ describe("Popup utilities and Preact components", () => {
     await flush();
     expect(container.textContent).toContain("This Device");
     expect(container.textContent).toContain("chromebook");
+  });
+
+  it("App FAIL-CLOSED banner renders auto-restart countdown, relaunching, exhausted, and Start Engine when paused", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+
+      // 1. Scheduled countdown
+      const scheduled = installChromeMock(
+        makeSnapshot({
+          proxyMode: "tailnet",
+          failClosedAlert: {
+            active: true,
+            reason: "Local IWA port disconnected",
+            targetMode: "tailnet",
+            at: 1_000_000,
+          },
+          localAutoRestart: {
+            status: "scheduled",
+            attempt: 3,
+            maxAttempts: 3,
+            retryAt: 1_010_000,
+          },
+        })
+      );
+      render(<App />, container);
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      expect(container.textContent).toContain("Retrying automatically in 10s (attempt 3 of 3)…");
+
+      await vi.advanceTimersByTimeAsync(3000);
+      await flush();
+      expect(container.textContent).toContain("Retrying automatically in 7s (attempt 3 of 3)…");
+
+      // 2. Relaunching state
+      scheduled.pushSnapshot(
+        makeSnapshot({
+          proxyMode: "tailnet",
+          failClosedAlert: {
+            active: true,
+            reason: "Local IWA port disconnected",
+            targetMode: "tailnet",
+            at: 1_000_000,
+          },
+          localAutoRestart: {
+            status: "relaunching",
+            attempt: 3,
+            maxAttempts: 3,
+            retryAt: null,
+          },
+        })
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      expect(container.textContent).toContain(
+        "Relaunching engine automatically (attempt 3 of 3)…"
+      );
+
+      // 3. Exhausted state
+      scheduled.pushSnapshot(
+        makeSnapshot({
+          proxyMode: "tailnet",
+          failClosedAlert: {
+            active: true,
+            reason: "Local IWA port disconnected",
+            targetMode: "tailnet",
+            at: 1_000_000,
+          },
+          localAutoRestart: {
+            status: "exhausted",
+            attempt: 3,
+            maxAttempts: 3,
+            retryAt: null,
+          },
+        })
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      expect(container.textContent).toContain(
+        "Automatic recovery paused after 3 crashes. Click Relaunch Engine to restart manually."
+      );
+
+      // 4. Paused local engine shows Start Engine and dispatches action: "start"
+      scheduled.commands.length = 0;
+      scheduled.pushSnapshot(
+        makeSnapshot({
+          proxyMode: "tailnet",
+          failClosedAlert: {
+            active: true,
+            reason: "Active engine paused",
+            targetMode: "tailnet",
+            at: 1_000_000,
+          },
+          localAutoRestart: null,
+          engines: [
+            {
+              id: "local-1",
+              label: "Local IWA",
+              role: "admin",
+              connected: true,
+              authError: null,
+              status: makeStatus({ backendState: "Stopped", socksPort: 41001 }),
+            },
+          ],
+        })
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      const startBtn = Array.from(container.querySelectorAll(".banner-actions button")).find(
+        (b) => b.textContent?.trim() === "Start Engine"
+      ) as HTMLButtonElement | undefined;
+      expect(startBtn).toBeDefined();
+      startBtn!.click();
+      await flush();
+      expect(scheduled.commands).toContainEqual({
+        type: "failClosed.recover",
+        action: "start",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("StatusTab shows Network Offline banner and Offline pill when networkOffline is true", async () => {
+    installChromeMock(makeSnapshot());
+    render(
+      <StatusTab
+        engine={{
+          id: "local-1",
+          label: "Local IWA",
+          role: "admin",
+          connected: true,
+          authError: null,
+          status: makeStatus({ backendState: "Running", networkOffline: true }),
+        }}
+        localIwaKnownInstalled={true}
+        localIwaLaunchState="idle"
+        onOpenInstallGuide={vi.fn()}
+        onNotice={vi.fn()}
+        onError={vi.fn()}
+      />,
+      container
+    );
+    await flush();
+    expect(container.textContent).toContain("Network Offline");
+    const pill = container.querySelector(".card-title .pill");
+    expect(pill?.textContent?.trim()).toBe("Offline");
+    expect(pill?.querySelector(".dot-warn")).not.toBeNull();
   });
 });

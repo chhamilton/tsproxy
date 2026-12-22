@@ -253,6 +253,7 @@ export interface EngineStatus {
   tailscaleVersion?: string;
   engineMode: "spike" | "tailscale";
   backendState: "Stopped" | "NeedsLogin" | "Starting" | "Running" | "Error";
+  networkOffline?: boolean;
   controlUrl: string;
   magicDnsSuffix: string;
   searchDomains: string[];

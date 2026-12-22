@@ -32,6 +32,7 @@ export function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showConflicts, setShowConflicts] = useState(false);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const prevLaunchState = useRef<LocalIwaLaunchState>("idle");
 
   useEffect(() => {
@@ -54,6 +55,16 @@ export function App() {
       }
     };
   }, []);
+
+  const autoRestartStatus = snapshot?.localAutoRestart?.status;
+  useEffect(() => {
+    if (autoRestartStatus !== "scheduled") {
+      return;
+    }
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [autoRestartStatus]);
 
   const localConnected = Boolean(snapshot?.engines.find((e) => e.role === "admin")?.connected);
   useEffect(() => {
@@ -94,6 +105,11 @@ export function App() {
   const activeEngine =
     snapshot.engines.find((e) => e.id === snapshot.activeEngineId) ?? snapshot.engines[0];
   const localAdminEngine = snapshot.engines.find((e) => e.role === "admin");
+  const isActiveLocalPaused = Boolean(
+    localAdminEngine?.connected &&
+      localAdminEngine.status?.backendState === "Stopped" &&
+      (snapshot.proxyMode === "combined" || activeEngine?.id === localAdminEngine.id)
+  );
   const exitNodeReady = Boolean(activeEngine?.status?.activeExitNode);
   const anyRunning = snapshot.engines.some(
     (e) => e.connected && e.status?.backendState === "Running" && e.status?.socksPort
@@ -123,7 +139,7 @@ export function App() {
     }
   };
 
-  const handleRecover = async (action: "relaunch" | "default" | "direct") => {
+  const handleRecover = async (action: "relaunch" | "start" | "default" | "direct") => {
     setErrorMsg(null);
     try {
       await sendCommand({ type: "failClosed.recover", action });
@@ -187,15 +203,42 @@ export function App() {
             <span>FAIL-CLOSED: Targeted Traffic Blocked</span>
           </div>
           <div>{snapshot.failClosedAlert.reason}</div>
+          {snapshot.localAutoRestart && (
+            <div class="muted">
+              {snapshot.localAutoRestart.status === "scheduled"
+                ? (() => {
+                    const rem = Math.max(
+                      0,
+                      Math.ceil(((snapshot.localAutoRestart.retryAt ?? nowMs) - nowMs) / 1000)
+                    );
+                    return rem > 0
+                      ? `Retrying automatically in ${rem}s (attempt ${snapshot.localAutoRestart.attempt} of ${snapshot.localAutoRestart.maxAttempts})…`
+                      : `Relaunching engine automatically (attempt ${snapshot.localAutoRestart.attempt} of ${snapshot.localAutoRestart.maxAttempts})…`;
+                  })()
+                : snapshot.localAutoRestart.status === "relaunching"
+                  ? `Relaunching engine automatically (attempt ${snapshot.localAutoRestart.attempt} of ${snapshot.localAutoRestart.maxAttempts})…`
+                  : `Automatic recovery paused after ${snapshot.localAutoRestart.maxAttempts} crashes. Click Relaunch Engine to restart manually.`}
+            </div>
+          )}
           <div class="banner-actions">
-            {snapshot.localIwaKnownInstalled && (
+            {isActiveLocalPaused ? (
               <button
                 type="button"
                 class="btn btn-sm btn-primary"
-                onClick={() => void handleRecover("relaunch")}
+                onClick={() => void handleRecover("start")}
               >
-                Relaunch Engine
+                Start Engine
               </button>
+            ) : (
+              snapshot.localIwaKnownInstalled && (
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  onClick={() => void handleRecover("relaunch")}
+                >
+                  Relaunch Engine
+                </button>
+              )
             )}
             <button
               type="button"
