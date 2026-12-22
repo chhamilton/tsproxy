@@ -45,10 +45,13 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
   const onConnectListeners: Array<(port: chrome.runtime.Port) => void> = [];
   const onRemovedListeners: Array<(windowId: number) => void> = [];
   const onNotificationBtnListeners: Array<(notifId: string, btnIdx: number) => void> = [];
+  const onProxyChangeListeners: Array<() => void> = [];
   const alarmsCreate = vi.fn(async () => {});
   const alarmsClear = vi.fn(async () => true);
   const windowsCreate = vi.fn(async () => ({ id: 200 } as chrome.windows.Window));
-  const windowsRemove = vi.fn(async () => {});
+  const windowsRemove = vi.fn(async (id: number) => {
+    for (const fn of [...onRemovedListeners]) fn(id);
+  });
   const proxySet = vi.fn((_d: unknown, cb?: () => void) => cb?.());
   const proxyClear = vi.fn((_d: unknown, cb?: () => void) => cb?.());
 
@@ -112,7 +115,11 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
         get: vi.fn((_d: unknown, cb: (r: chrome.types.ChromeSettingGetResultDetails) => void) =>
           cb({ value: { mode: "system" }, levelOfControl: "controllable_by_this_extension" })
         ),
-        onChange: { addListener: vi.fn() },
+        onChange: {
+          addListener: vi.fn((fn: () => void) => {
+            onProxyChangeListeners.push(fn);
+          }),
+        },
       },
     },
     permissions: {
@@ -182,6 +189,10 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
     for (const fn of onNotificationBtnListeners) fn(notifId, btnIdx);
   }
 
+  function emitProxyChange() {
+    for (const fn of onProxyChangeListeners) fn();
+  }
+
   return {
     chromeMock,
     storageLocal,
@@ -190,6 +201,7 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
     windowsCreate,
     connectLocalIwa,
     emitNotificationClick,
+    emitProxyChange,
   };
 }
 
@@ -1523,5 +1535,164 @@ describe("ProxyController lifecycle hardening", () => {
         buttons: [{ title: "Start Engine" }, { title: "Switch to Default" }],
       })
     );
+  });
+
+  it("registers MV3 event listeners synchronously, guards auto-restart re-entry, and clears stuck relaunching on close", async () => {
+    const env = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Secondary Profile",
+      remoteEngines: {},
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    // Listeners must be attached synchronously in constructor before init() resolves
+    expect(env.chromeMock.proxy.settings.onChange.addListener).toHaveBeenCalledTimes(1);
+    expect(env.chromeMock.permissions.onAdded.addListener).toHaveBeenCalledTimes(1);
+    expect(env.chromeMock.permissions.onRemoved.addListener).toHaveBeenCalledTimes(1);
+    expect(env.chromeMock.notifications.onButtonClicked.addListener).toHaveBeenCalledTimes(1);
+
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    // Advance past startup recovery (4s) + first auto-restart delay (1.5s)
+    await vi.advanceTimersByTimeAsync(4000);
+    await flush();
+    await vi.advanceTimersByTimeAsync(1500);
+    await flush();
+    expect(env.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().localAutoRestart?.status).toBe("relaunching");
+
+    // Health alarm while relaunching must NOT start a second launch or overwrite relaunching state
+    await controller.handleHealthAlarm();
+    await flush();
+    expect(env.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().localAutoRestart?.status).toBe("relaunching");
+
+    // Closing the relaunch window before connect clears stuck relaunching state
+    await env.chromeMock.windows.remove(200);
+    await flush();
+    expect(controller.getSnapshot().localAutoRestart).toBeNull();
+  });
+
+  it("handles __local__ pre-announce, refuses setProxyMode on non-Running engine, clears fail-closed on selectActive/removeRemote, and reapplies on regain control", async () => {
+    const env = createControllerEnv({
+      proxyMode: "default",
+      failSafeMode: "fail_closed",
+      activeEngineId: "__local__",
+      localEngineId: null,
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: false,
+      profileLabel: "Secondary Profile",
+      remoteEngines: {
+        "remote-1": {
+          id: "remote-1",
+          clientId: "cid-1",
+          port: 61900,
+          secret: toBase64Url(randomBytes(32)),
+          label: "Remote 1",
+          addedAt: 1,
+        },
+      },
+    });
+    // Stub WebSocket so RemoteWsTransport stays inert
+    const wsInstances: Array<{
+      onclose: ((ev: CloseEvent) => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onerror: (() => void) | null;
+      sent: unknown[];
+      readyState: number;
+      binaryType: string;
+      send: (d: unknown) => void;
+      close: () => void;
+    }> = [];
+    (globalThis as { WebSocket?: unknown }).WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      binaryType = "arraybuffer";
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      sent: unknown[] = [];
+      constructor() {
+        wsInstances.push(this);
+      }
+      send(d: unknown) {
+        this.sent.push(d);
+      }
+      close() {}
+    };
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    // 1. __local__ resolves local status and updates activeEngineId to instanceId on ANNOUNCE
+    const iwa = env.connectLocalIwa(70);
+    iwa.emit({ type: "ANNOUNCE", status: makeStatus({ instanceId: "real-local-id", backendState: "Stopped" }) });
+    await flush();
+    expect(controller.getSnapshot().activeEngineId).toBe("real-local-id");
+
+    // 2. setProxyMode("tailnet" | "exit_node") refuses non-Running engine
+    await controller.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("default");
+    expect(controller.getSnapshot().lastError).toContain("must be running");
+
+    await controller.handleCommand({ type: "proxy.setMode", mode: "exit_node" });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("default");
+    expect(controller.getSnapshot().lastError).toContain("must be running");
+
+    // Switch to Running and tailnet mode, then select offline remote-1 -> fail-closed
+    iwa.emit({ type: "STATUS_UPDATE", status: makeStatus({ instanceId: "real-local-id", backendState: "Running" }) });
+    await flush();
+    await controller.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("tailnet");
+
+    await controller.handleCommand({ type: "engine.selectActive", engineId: "remote-1" });
+    await flush();
+    expect(controller.getSnapshot().failClosedAlert?.active).toBe(true);
+
+    // Selecting ready local engine clears fail-closed
+    await controller.handleCommand({ type: "engine.selectActive", engineId: "real-local-id" });
+    await flush();
+    expect(controller.getSnapshot().failClosedAlert?.active).toBeFalsy();
+
+    // Fail-closed via remote-1 again, then removeRemote falls back to ready local engine & clears fail-closed
+    await controller.handleCommand({ type: "engine.selectActive", engineId: "remote-1" });
+    await flush();
+    expect(controller.getSnapshot().failClosedAlert?.active).toBe(true);
+    await controller.handleCommand({ type: "engine.removeRemote", engineId: "remote-1" });
+    await flush();
+    expect(controller.getSnapshot().activeEngineId).toBe("real-local-id");
+    expect(controller.getSnapshot().failClosedAlert?.active).toBeFalsy();
+
+    // 3. onEnvChange regaining proxy control re-applies effective proxy
+    let levelOfControl = "controlled_by_other_extensions";
+    env.chromeMock.proxy.settings.get = vi.fn(
+      (_d: unknown, cb: (r: chrome.types.ChromeSettingGetResultDetails) => void) =>
+        cb({
+          value: { mode: "system" },
+          levelOfControl: levelOfControl as chrome.types.LevelOfControl,
+        })
+    );
+    env.emitProxyChange();
+    await flush();
+    expect(controller.getSnapshot().levelOfControl).toBe("controlled_by_other_extensions");
+
+    env.chromeMock.proxy.settings.set.mockClear();
+    levelOfControl = "controllable_by_this_extension";
+    env.emitProxyChange();
+    await flush();
+    expect(env.chromeMock.proxy.settings.set).toHaveBeenCalledTimes(1);
+    expect(wsInstances.length).toBeGreaterThanOrEqual(0);
   });
 });

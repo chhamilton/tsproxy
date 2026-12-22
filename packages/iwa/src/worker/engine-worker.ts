@@ -82,6 +82,7 @@ let isShuttingDown = false;
 let wasmRuntimeLoadPromise: Promise<void> | null = null;
 let networkListenersAttached = false;
 let engineGen = 0;
+let engineStartChain: Promise<void> = Promise.resolve();
 let wasmReadyPromise: Promise<void> | null = null;
 let inviteExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -106,7 +107,7 @@ const networkRecovery = new NetworkRecoveryScheduler({
   refresh: async (reason, forceReset): Promise<NetworkRefreshResult | null> => {
     if (reason === "offline") {
       setNetworkOffline(true);
-    } else {
+    } else if (reason !== "poll") {
       udpBridge?.kickRecovery();
     }
     const eng = wasmEngine;
@@ -349,13 +350,30 @@ function ensureWasmRuntimeLoaded(): Promise<void> {
       }
 
       attachNetworkListenersOnce();
-    })();
+    })().catch((err) => {
+      wasmRuntimeLoadPromise = null;
+      throw err;
+    });
   }
   return wasmRuntimeLoadPromise;
 }
 
-async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
+function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
+  if (isShuttingDown) {
+    return Promise.resolve();
+  }
   const gen = ++engineGen;
+  const next = engineStartChain
+    .catch(() => {})
+    .then(() => runStartWasmEngineInstance(gen, prefs));
+  engineStartChain = next;
+  return next;
+}
+
+async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): Promise<void> {
+  if (gen !== engineGen || isShuttingDown) {
+    return;
+  }
   const prevEngine = wasmEngine;
   wasmEngine = null;
   if (prevEngine) {
@@ -365,32 +383,36 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
     udpBridge.closeAll();
     udpBridge = null;
   }
-  if (gen !== engineGen) {
+  if (gen !== engineGen || isShuttingDown) {
     return;
   }
 
+  let activeUdpBridge: DirectSocketsUdpBridge | undefined;
   try {
     await ensureWasmRuntimeLoaded();
-    if (gen !== engineGen) {
+    if (gen !== engineGen || isShuttingDown) {
       return;
     }
 
-    let activeUdpBridge: DirectSocketsUdpBridge | undefined;
     udpProbeError = null;
     if (prefs.directUdp !== false) {
       const candidateUdp = new DirectSocketsUdpBridge({
         onDiagnosticChange: () => {
-          if (gen === engineGen) {
+          if (gen === engineGen && !isShuttingDown) {
             broadcastAll();
           }
         },
         onRebindNeeded: () => {
-          if (gen === engineGen) {
+          if (gen === engineGen && !isShuttingDown) {
             networkRecovery.triggerRecovery("udp-rebind");
           }
         },
       });
       if (await candidateUdp.probeAvailability()) {
+        if (gen !== engineGen || isShuttingDown) {
+          candidateUdp.closeAll();
+          return;
+        }
         const probedPerm = candidateUdp.getDiagnostics().localNetworkPermission;
         if (probedPerm && probedPerm !== "unknown") {
           localNetworkPermission = probedPerm;
@@ -398,6 +420,10 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
         udpBridge = candidateUdp;
         activeUdpBridge = candidateUdp;
       } else {
+        if (gen !== engineGen || isShuttingDown) {
+          candidateUdp.closeAll();
+          return;
+        }
         const probedPerm = candidateUdp.getDiagnostics().localNetworkPermission;
         if (probedPerm && probedPerm !== "unknown") {
           localNetworkPermission = probedPerm;
@@ -410,11 +436,12 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
         );
       }
     }
-    if (gen !== engineGen) {
+    if (gen !== engineGen || isShuttingDown) {
       activeUdpBridge?.closeAll();
       if (udpBridge === activeUdpBridge) {
         udpBridge = null;
       }
+      activeUdpBridge = undefined;
       return;
     }
 
@@ -429,7 +456,7 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
       }),
       callbacks: {
         onSnapshot: (rawJson: string) => {
-          if (gen !== engineGen) {
+          if (gen !== engineGen || isShuttingDown) {
             return;
           }
           try {
@@ -442,7 +469,7 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
           }
         },
         onPanic: (errMsg: string) => {
-          if (gen !== engineGen) {
+          if (gen !== engineGen || isShuttingDown) {
             return;
           }
           wasmError = `Tailscale WASM panic: ${errMsg}`;
@@ -454,8 +481,13 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
       udpBridge: activeUdpBridge,
     });
 
-    if (gen !== engineGen) {
+    if (gen !== engineGen || isShuttingDown) {
       await handle.shutdown?.().catch(() => {});
+      activeUdpBridge?.closeAll();
+      if (udpBridge === activeUdpBridge) {
+        udpBridge = null;
+      }
+      activeUdpBridge = undefined;
       return;
     }
     if (handle.error) {
@@ -466,7 +498,11 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
     networkRecovery.start();
     broadcastAll();
   } catch (err) {
-    if (gen !== engineGen) {
+    activeUdpBridge?.closeAll();
+    if (activeUdpBridge && udpBridge === activeUdpBridge) {
+      udpBridge = null;
+    }
+    if (gen !== engineGen || isShuttingDown) {
       return;
     }
     wasmError = `WASM engine init failed: ${(err as Error).message || String(err)}`;
@@ -663,6 +699,9 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
         if (prevDirectUdp !== nextDirectUdp) {
           wasmReadyPromise = startWasmEngineInstance(updated);
           await wasmReadyPromise;
+          if (!wasmEngine || wasmError) {
+            throw new Error(wasmError ?? "Tailscale WASM engine failed to restart");
+          }
         } else {
           const eng = await requireEngine();
           await eng.setPrefs(
@@ -815,6 +854,7 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
 
 async function handleShutdown(): Promise<void> {
   isShuttingDown = true;
+  ++engineGen;
   localNetPermMonitor.stop();
   networkRecovery.stop();
   if (heartbeatTimer !== null) {
@@ -826,6 +866,7 @@ async function handleShutdown(): Promise<void> {
     inviteExpiryTimer = null;
   }
   udpBridge?.closeAll();
+  await engineStartChain.catch(() => {});
   await Promise.allSettled([
     socksServer?.stop(),
     sshRelayServer?.stop(),

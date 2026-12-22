@@ -181,6 +181,16 @@ export class RemoteWsTransport {
     }
   }
 
+  private failAuth(ws: WebSocket, reason: string): void {
+    this.authError = reason;
+    this.lastConnectError = null;
+    try {
+      ws.close(4003, reason);
+    } catch {
+      // Ignore close errors
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.stopped || this.authError) return;
     if (this.reconnectTimer !== null) return;
@@ -290,29 +300,21 @@ export class RemoteWsTransport {
 
             if (handshakePhase === "hello") {
               if (msg.type !== "hello" || msg.v !== 1 || msg.instanceId !== this.record.id) {
-                this.authError = "Port occupied by unexpected engine instance";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Port occupied by unexpected engine instance");
                 return;
               }
               if (typeof msg.serverNonce !== "string") {
-                this.authError = "Invalid server nonce";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Invalid server nonce");
                 return;
               }
               try {
                 serverNonce = fromBase64Url(msg.serverNonce);
               } catch {
-                this.authError = "Invalid server nonce";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Invalid server nonce");
                 return;
               }
               if (serverNonce.length !== 32) {
-                this.authError = "Invalid server nonce";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Invalid server nonce");
                 return;
               }
               clientNonce = randomBytes(32);
@@ -354,6 +356,7 @@ export class RemoteWsTransport {
                   mac: toBase64Url(mac),
                 };
               }
+              if (this.ws !== ws || this.stopped) return;
               handshakePhase = "auth_ok";
               ws.send(JSON.stringify(authMsg));
               return;
@@ -365,24 +368,18 @@ export class RemoteWsTransport {
                 return;
               }
               if (typeof msg.serverMac !== "string") {
-                this.authError = "Server identity check failed";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Server identity check failed");
                 return;
               }
               let serverMac: Uint8Array;
               try {
                 serverMac = fromBase64Url(msg.serverMac);
               } catch {
-                this.authError = "Server identity check failed";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Server identity check failed");
                 return;
               }
               if (serverMac.length !== 32) {
-                this.authError = "Server identity check failed";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Server identity check failed");
                 return;
               }
               const valid = isPairing
@@ -405,16 +402,16 @@ export class RemoteWsTransport {
                     this.record.clientId,
                     serverMac
                   );
+              if (this.ws !== ws || this.stopped) return;
               if (!valid) {
-                this.authError = "Server identity check failed";
-                ws.close(4003, this.authError);
-                this.callbacks.onAuthError(this.record.id, this.authError);
+                this.failAuth(ws, "Server identity check failed");
                 return;
               }
               // Future improvement: upgrade pairing to use ephemeral ML-KEM (or hybrid
               // P-384 + ML-KEM) for forward secrecy of the delivered clientSecret against
               // a passive localhost observer. Avoid bare 256-bit curves (P-256 / X25519).
               const keys = await deriveSessionKeys(secretBytes, clientNonce, serverNonce);
+              if (this.ws !== ws || this.stopped) return;
               c2sKey = keys.c2sKey;
               s2cKey = keys.s2cKey;
               handshakePhase = "session";
@@ -442,70 +439,87 @@ export class RemoteWsTransport {
             ws.close(1003, "Expected encrypted binary frame");
             return;
           }
+          let ev: ReadonlyClientEvent;
           try {
-            const ev = await decryptJsonFrame<ReadonlyClientEvent>(
+            ev = await decryptJsonFrame<ReadonlyClientEvent>(
               s2cKey,
               DIR_SERVER_TO_CLIENT,
               expectedServerSeq,
               new Uint8Array(event.data)
             );
-            expectedServerSeq += 1;
-            this.lastInboundAt = Date.now();
-            if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
-              ws.close(4003, "Malformed encrypted event");
-              return;
-            }
-            if (awaitingCredentials) {
-              if (ev.type !== "pair.credentials") {
-                ws.close(4003, "Expected pair credentials");
-                return;
-              }
-              let decodedSecretLen = 0;
-              if (typeof ev.clientSecret === "string") {
-                try {
-                  decodedSecretLen = fromBase64Url(ev.clientSecret).length;
-                } catch {
-                  decodedSecretLen = 0;
-                }
-              }
-              if (
-                typeof ev.clientId !== "string" ||
-                ev.clientId.length === 0 ||
-                typeof ev.clientSecret !== "string" ||
-                decodedSecretLen !== 32
-              ) {
-                ws.close(4003, "Invalid pair credentials");
-                return;
-              }
-              await this.callbacks.onPairCredentials(this.record.id, ev.clientId, ev.clientSecret);
-              if (this.handshakeTimer !== null) {
-                clearTimeout(this.handshakeTimer);
-                this.handshakeTimer = null;
-              }
-              awaitingCredentials = false;
-              this.connected = true;
-              this.authError = null;
-              this.lastConnectError = null;
-              this.attemptCount = 0;
-              this.backoffMs = 1000;
-              this.callbacks.onStateChange?.(this.record.id);
-              this.startKeepAlive(ws, sendEncryptedCommand);
-              return;
-            }
-            if (ev.type === "status.update") {
-              const validated = validateRemoteEngineStatus(ev.status, this.record.id);
-              if (!validated) {
-                ws.close(4003, "Invalid status payload");
-                return;
-              }
-              this.status = validated;
-              this.callbacks.onStatusUpdate(this.record.id, validated);
-            }
           } catch {
             ws.close(4003, "Session decryption failed");
+            return;
+          }
+          if (this.ws !== ws || this.stopped) return;
+          expectedServerSeq += 1;
+          this.lastInboundAt = Date.now();
+          if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+            ws.close(4003, "Malformed encrypted event");
+            return;
+          }
+          if (awaitingCredentials) {
+            if (ev.type !== "pair.credentials") {
+              ws.close(4003, "Expected pair credentials");
+              return;
+            }
+            let decodedSecretLen = 0;
+            if (typeof ev.clientSecret === "string") {
+              try {
+                decodedSecretLen = fromBase64Url(ev.clientSecret).length;
+              } catch {
+                decodedSecretLen = 0;
+              }
+            }
+            if (
+              typeof ev.clientId !== "string" ||
+              ev.clientId.length === 0 ||
+              typeof ev.clientSecret !== "string" ||
+              decodedSecretLen !== 32
+            ) {
+              ws.close(4003, "Invalid pair credentials");
+              return;
+            }
+            try {
+              await this.callbacks.onPairCredentials(this.record.id, ev.clientId, ev.clientSecret);
+            } catch (err) {
+              if (this.ws !== ws || this.stopped) return;
+              this.lastConnectError = `Failed to persist pair credentials: ${(err as Error).message || String(err)}`;
+              this.callbacks.onStateChange?.(this.record.id);
+              try {
+                ws.close(1011, "Failed to persist pair credentials");
+              } catch {
+                // Ignore
+              }
+              return;
+            }
+            if (this.ws !== ws || this.stopped) return;
+            if (this.handshakeTimer !== null) {
+              clearTimeout(this.handshakeTimer);
+              this.handshakeTimer = null;
+            }
+            awaitingCredentials = false;
+            this.connected = true;
+            this.authError = null;
+            this.lastConnectError = null;
+            this.attemptCount = 0;
+            this.backoffMs = 1000;
+            this.callbacks.onStateChange?.(this.record.id);
+            this.startKeepAlive(ws, sendEncryptedCommand);
+            return;
+          }
+          if (ev.type === "status.update") {
+            const validated = validateRemoteEngineStatus(ev.status, this.record.id);
+            if (!validated) {
+              ws.close(4003, "Invalid status payload");
+              return;
+            }
+            this.status = validated;
+            this.callbacks.onStatusUpdate(this.record.id, validated);
           }
         })
         .catch((err) => {
+          if (this.ws !== ws || this.stopped) return;
           this.lastConnectError = `Handshake error: ${(err as Error).message || String(err)}`;
           this.callbacks.onStateChange?.(this.record.id);
           try {

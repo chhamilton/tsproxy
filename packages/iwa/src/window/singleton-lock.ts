@@ -5,6 +5,7 @@ export const DEFAULT_PING_TIMEOUT_MS = 1000;
 export type SingletonChannelMessage =
   | { type: "PING"; senderId: string }
   | { type: "PONG"; senderId: string; replyTo: string }
+  | { type: "PRIMARY_READY"; senderId: string }
   | { type: "TAKEOVER"; senderId: string };
 
 export interface SingletonChannelLike {
@@ -74,27 +75,36 @@ function requestHold(
     let granted = false;
     let releaseFn: () => void = () => {};
 
-    const reqPromise = locks.request(lockName, opts, (lock) => {
-      if (!lock) {
-        if (!settled) {
-          settled = true;
-          resolveGrant({ granted: false, release: () => {} });
+    let reqPromise: Promise<unknown>;
+    try {
+      reqPromise = locks.request(lockName, opts, (lock) => {
+        if (!lock) {
+          if (!settled) {
+            settled = true;
+            resolveGrant({ granted: false, release: () => {} });
+          }
+          return;
         }
-        return;
-      }
-      granted = true;
-      return new Promise<void>((resolveHold) => {
-        releaseFn = () => {
-          if (releasedByUs) return;
-          releasedByUs = true;
-          resolveHold();
-        };
-        if (!settled) {
-          settled = true;
-          resolveGrant({ granted: true, release: releaseFn });
-        }
+        granted = true;
+        return new Promise<void>((resolveHold) => {
+          releaseFn = () => {
+            if (releasedByUs) return;
+            releasedByUs = true;
+            resolveHold();
+          };
+          if (!settled) {
+            settled = true;
+            resolveGrant({ granted: true, release: releaseFn });
+          }
+        });
       });
-    });
+    } catch {
+      if (!settled) {
+        settled = true;
+        resolveGrant({ granted: false, release: () => {} });
+      }
+      return;
+    }
 
     reqPromise.catch(() => {
       if (!settled) {
@@ -117,20 +127,43 @@ function waitForPong(
 ): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     let done = false;
+    let confirmTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (gotPong: boolean) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (confirmTimer !== null) {
+        clearTimeout(confirmTimer);
+        confirmTimer = null;
+      }
       channel.removeEventListener("message", onMessage);
       resolve(gotPong);
     };
     const onMessage = (ev: { data: unknown }) => {
       const msg = ev.data as Partial<SingletonChannelMessage> | null;
-      if (msg?.type === "PONG" && msg.replyTo === myId && msg.senderId !== myId) {
+      if (!msg || typeof msg.senderId !== "string" || msg.senderId === myId) {
+        return;
+      }
+      if (
+        (msg.type === "PONG" && msg.replyTo === myId) ||
+        msg.type === "PRIMARY_READY" ||
+        msg.type === "TAKEOVER"
+      ) {
         finish(true);
       }
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
+    if (timeoutMs >= 100) {
+      confirmTimer = setTimeout(() => {
+        confirmTimer = null;
+        if (done) return;
+        try {
+          channel.postMessage({ type: "PING", senderId: myId });
+        } catch {
+          // Ignore closed channel
+        }
+      }, Math.floor(timeoutMs * 0.7));
+    }
     channel.addEventListener("message", onMessage);
     try {
       channel.postMessage({ type: "PING", senderId: myId });
@@ -160,7 +193,11 @@ function attachPrimaryChannel(
         // Ignore closed channel
       }
       onDuplicatePing?.();
-    } else if (msg.type === "TAKEOVER") {
+    } else if (
+      msg.type === "TAKEOVER" &&
+      typeof msg.senderId === "string" &&
+      msg.senderId.length > 0
+    ) {
       releaseAndClose();
       triggerTakeover();
     }
@@ -231,9 +268,12 @@ export async function acquireEngineSingletonLock(
       options?.onDuplicatePing,
       triggerTakeover
     );
-    if (stolen && activeChannel) {
+    if (activeChannel) {
       try {
-        activeChannel.postMessage({ type: "TAKEOVER", senderId: myId });
+        activeChannel.postMessage({
+          type: stolen ? "TAKEOVER" : "PRIMARY_READY",
+          senderId: myId,
+        });
       } catch {
         // Ignore
       }

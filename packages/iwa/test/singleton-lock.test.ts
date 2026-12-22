@@ -245,4 +245,60 @@ describe("acquireEngineSingletonLock", () => {
     expect(handle.acquired).toBe(true);
     expect(() => handle.release()).not.toThrow();
   });
+
+  it("yields when another window acquires and broadcasts PRIMARY_READY during waitForPong", async () => {
+    const locks = new FakeLockManager();
+    const bus = new FakeChannelBus();
+
+    const first = await acquireEngineSingletonLock({
+      locks,
+      createChannel: bus.create,
+      instanceId: "win-1",
+      pingTimeoutMs: 500,
+    });
+    expect(first.acquired).toBe(true);
+
+    // Primary drops PINGs while B probes, then releases and C acquires cleanly broadcasting PRIMARY_READY
+    bus.dropPings = true;
+    const secondPromise = acquireEngineSingletonLock({
+      locks,
+      createChannel: bus.create,
+      instanceId: "win-2",
+      pingTimeoutMs: 500,
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    first.release();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const third = await acquireEngineSingletonLock({
+      locks,
+      createChannel: bus.create,
+      instanceId: "win-3",
+      pingTimeoutMs: 500,
+    });
+    expect(third.acquired).toBe(true);
+    expect(third.stolen).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(50);
+    const second = await secondPromise;
+    expect(second.acquired).toBe(false);
+    third.release();
+  });
+
+  it("handles synchronous throws from locks.request without rejecting", async () => {
+    const throwingLocks: LockManagerLike = {
+      request() {
+        throw new Error("SecurityError: locks blocked");
+      },
+    };
+    const handlePromise = acquireEngineSingletonLock({
+      locks: throwingLocks,
+      createChannel: () => null,
+      pingTimeoutMs: 50,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    const handle = await handlePromise;
+    expect(handle.acquired).toBe(false);
+  });
 });

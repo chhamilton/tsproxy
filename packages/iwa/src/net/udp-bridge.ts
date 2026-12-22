@@ -31,6 +31,7 @@ interface UnderlyingUdpSocket {
   reader: ReadableStreamDefaultReader<UDPMessage>;
   writer: WritableStreamDefaultWriter<UDPMessage>;
   rxDone: Promise<void>;
+  draining: boolean;
   failed: boolean;
   tornDown: boolean;
 }
@@ -42,11 +43,11 @@ interface ManagedUdpSocket {
   boundPort: number;
   ipv6Only: boolean;
   txQueue: QueuedDatagram[];
-  draining: boolean;
   closed: boolean;
   underlying: UnderlyingUdpSocket | null;
   recoveryTimer: ReturnType<typeof setTimeout> | null;
   consecutiveFailures: number;
+  teardownAttempt: Promise<void> | null;
   reopenAttempt: Promise<void> | null;
   onPacket: (data: Uint8Array, remoteAddress: string, remotePort: number) => void;
   onClose: () => void;
@@ -55,6 +56,7 @@ interface ManagedUdpSocket {
 const DEFAULT_UDP_BUFFER_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_TX_QUEUE = 256;
 const PROBE_TIMEOUT_MS = 1500;
+const OPEN_TIMEOUT_MS = 5000;
 const CLOSE_TIMEOUT_MS = 500;
 const PENDING_CLOSE_WAIT_MS = 1000;
 const DEFAULT_REOPEN_BACKOFF_MS = [250, 500, 1000, 2000, 5000];
@@ -128,6 +130,7 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
   private rebinds = 0;
   private permissionState: LocalNetworkPermissionState = "unknown";
   private lastError: string | null = null;
+  private closed = false;
 
   constructor(options?: {
     factory?: UdpSocketFactory;
@@ -261,12 +264,18 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
     if (!this.isAvailable()) {
       throw new Error("Direct Sockets UDPSocket API unavailable");
     }
+    if (this.closed) {
+      throw new Error("Direct Sockets UDP bridge is closed");
+    }
     if (this.pendingCloseTeardowns.size > 0) {
       await withTimeout(
         Promise.allSettled(Array.from(this.pendingCloseTeardowns)),
         PENDING_CLOSE_WAIT_MS,
         "UDP pending close teardown"
       ).catch(() => {});
+    }
+    if (this.closed) {
+      throw new Error("Direct Sockets UDP bridge is closed");
     }
 
     const isV6 = network === "udp6";
@@ -277,7 +286,24 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
     const opts = this.buildSocketOptions(bindAddr, localPort, ipv6Only);
 
     const socket = this.factory(opts);
-    const info = await socket.opened;
+    let info: {
+      readable: ReadableStream<UDPMessage>;
+      writable: WritableStream<UDPMessage>;
+      localAddress?: string;
+      localPort?: number;
+    };
+    try {
+      info = await withTimeout(socket.opened, OPEN_TIMEOUT_MS, `UDP open ${network}`);
+    } catch (err) {
+      await withTimeout(socket.close(), CLOSE_TIMEOUT_MS, "UDP open error close").catch(() => {});
+      throw err;
+    }
+    if (this.closed) {
+      await withTimeout(socket.close(), CLOSE_TIMEOUT_MS, "UDP closed bridge close").catch(
+        () => {}
+      );
+      throw new Error("Direct Sockets UDP bridge is closed");
+    }
 
     const id = this.nextId++;
     const managed: ManagedUdpSocket = {
@@ -287,11 +313,11 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
       boundPort: info.localPort ?? localPort,
       ipv6Only,
       txQueue: [],
-      draining: false,
       closed: false,
       underlying: null,
       recoveryTimer: null,
       consecutiveFailures: 0,
+      teardownAttempt: null,
       reopenAttempt: null,
       onPacket,
       onClose,
@@ -319,6 +345,7 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
       reader,
       writer,
       rxDone: Promise.resolve(),
+      draining: false,
       failed: false,
       tornDown: false,
     };
@@ -371,8 +398,8 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
       remoteAddress,
       remotePort,
     });
-    if (!managed.draining) {
-      void this.drainTx(managed);
+    if (!managed.underlying.draining) {
+      void this.drainTx(managed, managed.underlying);
     }
   }
 
@@ -385,6 +412,7 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
   }
 
   closeAll(): void {
+    this.closed = true;
     for (const id of Array.from(this.sockets.keys())) {
       this.closeSocket(id);
     }
@@ -463,14 +491,15 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
     }
   }
 
-  private async drainTx(managed: ManagedUdpSocket): Promise<void> {
-    managed.draining = true;
+  private async drainTx(managed: ManagedUdpSocket, underlying: UnderlyingUdpSocket): Promise<void> {
+    underlying.draining = true;
     try {
-      while (!managed.closed && managed.txQueue.length > 0) {
-        const underlying = managed.underlying;
-        if (!underlying || underlying.failed) {
-          break;
-        }
+      while (
+        !managed.closed &&
+        !underlying.failed &&
+        managed.underlying === underlying &&
+        managed.txQueue.length > 0
+      ) {
         const item = managed.txQueue.shift()!;
         try {
           await underlying.writer.write({
@@ -503,7 +532,16 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
         }
       }
     } finally {
-      managed.draining = false;
+      underlying.draining = false;
+      if (
+        !managed.closed &&
+        managed.underlying &&
+        !managed.underlying.failed &&
+        !managed.underlying.draining &&
+        managed.txQueue.length > 0
+      ) {
+        void this.drainTx(managed, managed.underlying);
+      }
     }
   }
 
@@ -525,7 +563,21 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
     }
     this.onDiagnosticChange?.();
 
-    await this.teardownUnderlying(underlying);
+    const prevTeardown = managed.teardownAttempt;
+    const teardownPromise = (async () => {
+      if (prevTeardown) {
+        await prevTeardown.catch(() => {});
+      }
+      await this.teardownUnderlying(underlying);
+    })();
+    managed.teardownAttempt = teardownPromise;
+    try {
+      await teardownPromise;
+    } finally {
+      if (managed.teardownAttempt === teardownPromise) {
+        managed.teardownAttempt = null;
+      }
+    }
     if (managed.closed) {
       return;
     }
@@ -566,6 +618,12 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
       } | null = null;
 
       try {
+        if (managed.teardownAttempt) {
+          await managed.teardownAttempt.catch(() => {});
+        }
+        if (managed.closed || managed.underlying !== null) {
+          return;
+        }
         try {
           sock = this.factory(
             this.buildSocketOptions(managed.bindAddr, managed.boundPort, managed.ipv6Only)

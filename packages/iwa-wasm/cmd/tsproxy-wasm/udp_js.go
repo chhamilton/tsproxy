@@ -133,6 +133,9 @@ func awaitJSPromiseCtx(
 	onLateResolve func(js.Value),
 	onLateReject func(error),
 ) (js.Value, error, bool) {
+	if promise.Type() != js.TypeObject || promise.IsNull() || promise.Get("then").Type() != js.TypeFunction {
+		return js.Undefined(), errors.New("expected JS Promise"), false
+	}
 	type result struct {
 		val js.Value
 		err error

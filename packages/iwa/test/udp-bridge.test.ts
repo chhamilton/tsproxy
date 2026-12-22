@@ -881,4 +881,201 @@ describe("DirectSocketsUdpBridge", () => {
       vi.useRealTimers();
     }
   });
+
+  it("awaits in-flight teardownAttempt in kickRecovery before reopening", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const order: string[] = [];
+      let releaseClose!: () => void;
+      const closeGate = new Promise<void>((r) => {
+        releaseClose = r;
+      });
+      let attempt = 0;
+
+      const bridge = new DirectSocketsUdpBridge({
+        reopenBackoffMs: [10_000],
+        factory: () => {
+          attempt++;
+          if (attempt === 1) {
+            let rxCtrl!: ReadableStreamDefaultController<UDPMessage>;
+            const readable = new ReadableStream<UDPMessage>({
+              start(ctrl) {
+                rxCtrl = ctrl;
+              },
+              cancel() {},
+            });
+            const writable = new WritableStream<UDPMessage>({
+              async write() {
+                throw new Error("Stream aborted");
+              },
+              abort() {},
+            });
+            return {
+              opened: Promise.resolve({
+                readable,
+                writable,
+                localAddress: "0.0.0.0",
+                localPort: 48001,
+              }),
+              closed: new Promise<void>(() => {}),
+              async close() {
+                order.push("close1.start");
+                await closeGate;
+                order.push("close1.end");
+                try {
+                  rxCtrl.close();
+                } catch {
+                  // Ignore
+                }
+              },
+            };
+          }
+          order.push("open2.factory");
+          return createMockSocket({ localAddress: "0.0.0.0", localPort: 48001 }).socket;
+        },
+      });
+
+      const opened = await bridge.openSocket("udp4", "0.0.0.0", 0, () => {}, () => {});
+      bridge.send(opened.id, new Uint8Array([1]), "198.51.100.10", 51820);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(order).toEqual(["close1.start"]);
+
+      bridge.kickRecovery();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(order).toEqual(["close1.start"]);
+
+      releaseClose();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(order).toEqual(["close1.start", "close1.end", "open2.factory"]);
+      bridge.closeAll();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects openSocket if closeAll runs mid-open or if socket.opened times out", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveOpen!: (val: {
+        readable: ReadableStream<UDPMessage>;
+        writable: WritableStream<UDPMessage>;
+        localAddress: string;
+        localPort: number;
+      }) => void;
+      const closeSpy1 = vi.fn(async () => {});
+      const bridge1 = new DirectSocketsUdpBridge({
+        factory: () =>
+          ({
+            opened: new Promise((r) => {
+              resolveOpen = r;
+            }),
+            closed: new Promise<void>(() => {}),
+            close: closeSpy1,
+          }) as UdpSocketLike,
+      });
+
+      const p1 = bridge1.openSocket("udp4", "0.0.0.0", 0, () => {}, () => {});
+      const p1Expect = expect(p1).rejects.toThrow("closed");
+      bridge1.closeAll();
+      resolveOpen({
+        readable: new ReadableStream<UDPMessage>(),
+        writable: new WritableStream<UDPMessage>(),
+        localAddress: "0.0.0.0",
+        localPort: 48002,
+      });
+      await p1Expect;
+      expect(closeSpy1).toHaveBeenCalledTimes(1);
+      expect(bridge1.getDiagnostics().activeSockets).toBe(0);
+
+      const closeSpy2 = vi.fn(async () => {});
+      const bridge2 = new DirectSocketsUdpBridge({
+        factory: () =>
+          ({
+            opened: new Promise(() => {}),
+            closed: new Promise<void>(() => {}),
+            close: closeSpy2,
+          }) as UdpSocketLike,
+      });
+      const p2 = bridge2.openSocket("udp4", "0.0.0.0", 0, () => {}, () => {});
+      const p2Expect = expect(p2).rejects.toThrow(/timed out/i);
+      await vi.advanceTimersByTimeAsync(5100);
+      await p2Expect;
+      expect(closeSpy2).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tracks draining state per underlying socket so a stalled writer never blocks replacement TX", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let attempt = 0;
+      let rxCtrl1!: ReadableStreamDefaultController<UDPMessage>;
+      let releaseOldWrite!: () => void;
+      let secondSocket!: ReturnType<typeof createMockSocket>;
+
+      const bridge = new DirectSocketsUdpBridge({
+        reopenBackoffMs: [10_000],
+        factory: () => {
+          attempt++;
+          if (attempt === 1) {
+            const readable = new ReadableStream<UDPMessage>({
+              start(ctrl) {
+                rxCtrl1 = ctrl;
+              },
+              cancel() {},
+            });
+            const writable = new WritableStream<UDPMessage>({
+              write() {
+                return new Promise<void>((resolve) => {
+                  releaseOldWrite = resolve;
+                });
+              },
+              abort() {},
+            });
+            return {
+              opened: Promise.resolve({
+                readable,
+                writable,
+                localAddress: "0.0.0.0",
+                localPort: 48003,
+              }),
+              closed: new Promise<void>(() => {}),
+              async close() {},
+            };
+          }
+          secondSocket = createMockSocket({ localAddress: "0.0.0.0", localPort: 48003 });
+          return secondSocket.socket;
+        },
+      });
+
+      const opened = await bridge.openSocket("udp4", "0.0.0.0", 0, () => {}, () => {});
+      // First packet stalls inside underlying #1 write
+      bridge.send(opened.id, new Uint8Array([1]), "198.51.100.10", 51820);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Fail underlying #1 via readable EOF while write promise is still stalled
+      rxCtrl1.close();
+      await vi.advanceTimersByTimeAsync(1500);
+      bridge.kickRecovery();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(attempt).toBe(2);
+
+      // Replacement underlying #2 must drain TX immediately even though old write never settled
+      bridge.send(opened.id, new Uint8Array([2, 3]), "198.51.100.10", 51820);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(secondSocket.written).toHaveLength(1);
+      expect(Array.from(new Uint8Array(secondSocket.written[0]!.data as ArrayBuffer))).toEqual([2, 3]);
+
+      releaseOldWrite();
+      await vi.advanceTimersByTimeAsync(0);
+      bridge.closeAll();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

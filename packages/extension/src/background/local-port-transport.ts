@@ -50,6 +50,7 @@ export class LocalPortTransport {
   private lastInboundAt = 0;
   private launchState: LocalIwaLaunchState = "idle";
   private pendingLaunchWinId: number | null = null;
+  private pendingLaunchPromise: Promise<{ ok: boolean; windowId?: number; error?: string }> | null = null;
   private launchVerifyTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalShutdown = false;
   private graceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -323,24 +324,18 @@ export class LocalPortTransport {
       return;
     }
 
-    this.clearLaunchVerifyTimer();
-    this.pendingLaunchWinId = null;
-    this.setLaunchState("idle");
-
-    if (this.graceTimer !== null) {
-      clearTimeout(this.graceTimer);
-      this.graceTimer = null;
-    }
-
     const prevWindowId = this.windowId;
     const prevTabId = this.tabId;
     const nextWindowId =
       typeof port.sender?.tab?.windowId === "number" ? port.sender.tab.windowId : null;
     const nextTabId = typeof port.sender?.tab?.id === "number" ? port.sender.tab.id : null;
 
-    if (this.port && this.port !== port) {
+    const oldPort = this.port && this.port !== port ? this.port : null;
+    this.port = port;
+    if (oldPort) {
+      this.rejectAllPending("Local engine port replaced");
       try {
-        this.port.disconnect();
+        oldPort.disconnect();
       } catch {
         // Ignore
       }
@@ -353,11 +348,10 @@ export class LocalPortTransport {
       }
     }
 
-    this.port = port;
     this.lastInboundAt = Date.now();
     this.intentionalShutdown = false;
+    this.windowId = nextWindowId;
     if (nextWindowId !== null) {
-      this.windowId = nextWindowId;
       this.lastKnownWindowId = nextWindowId;
       this.persistLastKnownWindowId(nextWindowId);
       this.syncWindowMinimizedState(nextWindowId);
@@ -367,6 +361,15 @@ export class LocalPortTransport {
     } else if (nextWindowId !== prevWindowId) {
       this.tabId = null;
     }
+
+    if (this.graceTimer !== null) {
+      clearTimeout(this.graceTimer);
+      this.graceTimer = null;
+    }
+    this.clearLaunchVerifyTimer();
+    this.pendingLaunchWinId = null;
+    this.setLaunchState("idle");
+
     this.startWatchdog();
 
     port.onMessage.addListener((raw: unknown) => {
@@ -405,6 +408,7 @@ export class LocalPortTransport {
   }
 
   private handleMessage(port: chrome.runtime.Port, msg: AdminPortInbound): void {
+    if (this.port !== port) return;
     if (!msg || typeof msg !== "object") return;
     this.lastInboundAt = Date.now();
     switch (msg.type) {
@@ -477,13 +481,23 @@ export class LocalPortTransport {
   async relaunchCrashedIwa(
     options?: { background?: boolean }
   ): Promise<{ ok: boolean; windowId?: number; error?: string }> {
+    if (this.pendingLaunchWinId !== null) {
+      return { ok: true, windowId: this.pendingLaunchWinId };
+    }
     if (this.lastKnownWindowId === null) {
       await this.loadPersistedWindowId();
     }
     const staleWinId = this.lastKnownWindowId;
+    if (staleWinId !== null && staleWinId === this.pendingLaunchWinId) {
+      return { ok: true, windowId: staleWinId };
+    }
     this.lastKnownWindowId = null;
     this.persistLastKnownWindowId(null);
-    if (staleWinId !== null && typeof chrome.windows?.remove === "function") {
+    if (
+      staleWinId !== null &&
+      staleWinId !== this.pendingLaunchWinId &&
+      typeof chrome.windows?.remove === "function"
+    ) {
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
         await Promise.race([
@@ -522,47 +536,67 @@ export class LocalPortTransport {
       }
     }
 
+    if (this.pendingLaunchPromise) {
+      return this.pendingLaunchPromise;
+    }
+
     if (this.pendingLaunchWinId !== null) {
       return { ok: true, windowId: this.pendingLaunchWinId };
     }
 
-    try {
-      this.clearLaunchVerifyTimer();
-      const win = await chrome.windows.create({
-        url: `${this.expectedIwaOrigin}/`,
-        type: "normal",
-        focused: false,
-        width: 500,
-        height: 455,
-      });
-      const winId = win?.id ?? null;
-      this.windowId = winId;
-      if (winId !== null) {
+    this.pendingLaunchPromise = (async () => {
+      try {
+        this.clearLaunchVerifyTimer();
+        const win = await chrome.windows.create({
+          url: `${this.expectedIwaOrigin}/`,
+          type: "normal",
+          focused: false,
+          width: 500,
+          height: 455,
+        });
+        const winId = win?.id ?? null;
+        if (this.port !== null) {
+          if (winId !== null && winId !== this.windowId && typeof chrome.windows?.remove === "function") {
+            void Promise.resolve(chrome.windows.remove(winId)).catch(() => {});
+          }
+          return { ok: true, windowId: this.windowId ?? winId ?? undefined };
+        }
+        if (winId === null) {
+          this.setLaunchState("not_installed");
+          this.callbacks.onLaunchNotInstalled();
+          return {
+            ok: false,
+            error: "Could not launch IWA (window id unavailable). Ensure the TsProxy IWA is installed in this profile.",
+          };
+        }
+        this.windowId = winId;
         this.lastKnownWindowId = winId;
         this.persistLastKnownWindowId(winId);
         if (options?.background && typeof chrome.windows?.update === "function") {
           void Promise.resolve(chrome.windows.update(winId, { state: "minimized" })).catch(() => {});
           this.lastWindowMinimized = true;
         }
-      }
-      this.pendingLaunchWinId = winId;
-      this.launchState = "launching";
-      this.callbacks.onLaunchStateChange("launching");
+        this.pendingLaunchWinId = winId;
+        this.launchState = "launching";
+        this.callbacks.onLaunchStateChange("launching");
 
-      if (winId !== null) {
         this.launchVerifyTimer = setTimeout(() => {
           void this.handleLaunchTimeout(winId);
         }, this.launchVerifyTimeoutMs);
+        return { ok: true, windowId: winId };
+      } catch (err) {
+        this.setLaunchState("not_installed");
+        this.callbacks.onLaunchNotInstalled();
+        return {
+          ok: false,
+          error: `Could not launch IWA (${(err as Error).message}). Ensure the TsProxy IWA is installed in this profile.`,
+        };
+      } finally {
+        this.pendingLaunchPromise = null;
       }
-      return { ok: true, windowId: win?.id };
-    } catch (err) {
-      this.setLaunchState("not_installed");
-      this.callbacks.onLaunchNotInstalled();
-      return {
-        ok: false,
-        error: `Could not launch IWA (${(err as Error).message}). Ensure the TsProxy IWA is installed in this profile.`,
-      };
-    }
+    })();
+
+    return this.pendingLaunchPromise;
   }
 
   private async handleLaunchTimeout(winId: number): Promise<void> {

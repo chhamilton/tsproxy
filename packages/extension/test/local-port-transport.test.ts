@@ -773,4 +773,77 @@ describe("LocalPortTransport liveness and crash recovery", () => {
     expect(env.windowsRemoved).toEqual([]);
     expect(sendResponse).toHaveBeenLastCalledWith({ closed: true });
   });
+
+  it("ignores stale port messages, rejects pending RPCs immediately on port replace, and handles launch races", async () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const onStatusUpdate = vi.fn();
+    const onLaunchStateChange = vi.fn();
+    const onLaunchNotInstalled = vi.fn();
+
+    const transport = new LocalPortTransport(
+      TEST_IWA_ORIGIN,
+      {
+        onAnnounce: vi.fn(),
+        onStatusUpdate,
+        onDisconnected: vi.fn(),
+        onLaunchStateChange,
+        onLaunchNotInstalled,
+      },
+      { launchVerifyTimeoutMs: 500 }
+    );
+
+    const port1 = env.connectMockPort(10);
+    const pendingRpc = transport.sendRpc({ method: "engine.getStatus" });
+    const rejected = expect(pendingRpc).rejects.toThrow("Local engine port replaced");
+
+    // Replacing port1 with port2 rejects pending RPC immediately without waiting for disconnectGraceMs
+    const port2 = env.connectMockPort(20);
+    await rejected;
+
+    // Stale port1 messages are ignored
+    port1.emitMessage({
+      type: "STATUS_UPDATE",
+      status: { instanceId: "stale" } as unknown as import("@tsproxy/shared").EngineStatus,
+    });
+    expect(onStatusUpdate).not.toHaveBeenCalled();
+
+    // Concurrent launchOrFocusIwa calls while windows.create is in flight share one promise
+    port2.emitMessage({ type: "SHUTTING_DOWN" });
+    port2.emitDisconnect();
+    let resolveCreate!: (w: chrome.windows.Window) => void;
+    env.chromeMock.windows.create.mockImplementationOnce(
+      () => new Promise<chrome.windows.Window>((r) => { resolveCreate = r; })
+    );
+    const l1 = transport.launchOrFocusIwa();
+    const l2 = transport.launchOrFocusIwa();
+    expect(env.chromeMock.windows.create).toHaveBeenCalledTimes(1);
+
+    // If a port connects before windows.create resolves, do not overwrite launchState and remove duplicate window
+    onLaunchStateChange.mockClear();
+    env.connectMockPort(30);
+    resolveCreate({ id: 31 } as chrome.windows.Window);
+    const [r1, r2] = await Promise.all([l1, l2]);
+    expect(r1).toEqual({ ok: true, windowId: 30 });
+    expect(r2).toEqual({ ok: true, windowId: 30 });
+    expect(env.windowsRemoved).toContain(31);
+    expect(onLaunchStateChange).not.toHaveBeenCalledWith("launching");
+
+    // Undefined win.id from windows.create triggers not_installed cleanly
+    const env2 = createMockChrome();
+    env2.chromeMock.windows.create.mockResolvedValueOnce({} as chrome.windows.Window);
+    (globalThis as { chrome?: unknown }).chrome = env2.chromeMock;
+    const onNotInstalled2 = vi.fn();
+    const t2 = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: onNotInstalled2,
+    });
+    const noIdRes = await t2.launchOrFocusIwa();
+    expect(noIdRes.ok).toBe(false);
+    expect(t2.getLaunchState()).toBe("not_installed");
+    expect(onNotInstalled2).toHaveBeenCalledTimes(1);
+  });
 });

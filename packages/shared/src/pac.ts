@@ -336,15 +336,37 @@ export function analyzeCombinedRoutes(engines: EngineStatus[]): CombinedAnalysis
     for (let j = i + 1; j < allSearch.length; j++) {
       const dB = allSearch[j]!;
       if (domainsOverlap(dA, dB)) {
-        collidingSearchDomains.add(dA);
-        collidingSearchDomains.add(dB);
         const merged = new Map<string, { id: string; label: string }>();
         for (const x of [...setA, ...searchMap.get(dB)!]) {
           merged.set(x.instanceId, { id: x.instanceId, label: x.label });
         }
+        if (merged.size > 1) {
+          collidingSearchDomains.add(dA);
+          collidingSearchDomains.add(dB);
+          conflicts.push({
+            kind: "search_domain",
+            value: `${dA} <-> ${dB}`,
+            engines: [...merged.values()],
+          });
+        }
+      }
+    }
+  }
+
+  // 2b. Cross-category overlap between MagicDNS suffixes and search/split DNS domains
+  for (const [suffix, eList] of suffixMap.entries()) {
+    for (const [searchDom, sSet] of searchMap.entries()) {
+      if (!domainsOverlap(suffix, searchDom)) continue;
+      const merged = new Map<string, { id: string; label: string }>();
+      for (const x of [...eList, ...sSet]) {
+        merged.set(x.instanceId, { id: x.instanceId, label: x.label });
+      }
+      if (merged.size > 1) {
+        collidingSuffixes.add(suffix);
+        collidingSearchDomains.add(searchDom);
         conflicts.push({
           kind: "search_domain",
-          value: `${dA} <-> ${dB}`,
+          value: suffix === searchDom ? suffix : `${suffix} <-> ${searchDom}`,
           engines: [...merged.values()],
         });
       }
@@ -689,10 +711,16 @@ export function generatePacScript(input: PacBuildInput): string {
         for (const s of Array.isArray(e.acceptedSubnets) ? e.acceptedSubnets : []) {
           if (typeof s === "string") subnets.add(s);
         }
-        for (const p of Array.isArray(e.peers) ? e.peers : []) {
+        const nodes = [
+          ...(e.selfNode && typeof e.selfNode === "object" ? [e.selfNode] : []),
+          ...(Array.isArray(e.peers) ? e.peers : []),
+        ];
+        for (const p of nodes) {
           if (!p || typeof p !== "object") continue;
           const sh = normalizeHost(getNodeShortName(p, e.magicDnsSuffix));
           if (sh && !sh.includes(".")) shortNames.add(sh);
+          const fqdn = normalizeHost(p.dnsName);
+          if (fqdn && fqdn.includes(".")) domains.add(fqdn);
         }
       }
       const { v4, v6 } = serializeCidrMatchers([...subnets]);
@@ -806,7 +834,8 @@ function FindProxyForURL(url, host) {
 
   if (input.mode === "tailnet") {
     const domains = new Set<string>(["ts.net"]);
-    if (engine.magicDnsSuffix) domains.add(normalizeHost(engine.magicDnsSuffix));
+    const magicSuffix = normalizeHost(engine.magicDnsSuffix);
+    if (magicSuffix) domains.add(magicSuffix);
     for (const sd of [...engine.searchDomains, ...(engine.splitDnsDomains ?? [])]) {
       const n = normalizeHost(sd);
       if (n) domains.add(n);

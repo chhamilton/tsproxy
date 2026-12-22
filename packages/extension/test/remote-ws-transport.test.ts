@@ -368,6 +368,7 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     );
     await flushMicrotasks();
     expect(onAuthError).toHaveBeenCalledWith(rec2.id, "Invalid server nonce");
+    expect(onAuthError).toHaveBeenCalledTimes(1);
     expect(ws2.closedWith).toEqual([{ code: 4003, reason: "Invalid server nonce" }]);
 
     // 3. Invalid pair.credentials closes with 4003 and does not persist
@@ -815,5 +816,129 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     expect(MockWebSocket.instances).toHaveLength(0);
     expect(transport.getAuthError()).toBe("Key revoked earlier");
     expect(onAuthError).toHaveBeenCalledWith(rec.id, "Key revoked earlier");
+  });
+
+  it("ignores stopped sockets mid-handshake/mid-pair-persist and closes with 1011 when onPairCredentials throws", async () => {
+    // 1. stop() while onPairCredentials is pending does not mark connected or emit state change
+    const pairSecret = randomBytes(32);
+    const rec: ImportedEngineRecord = {
+      id: "remote-pair-race",
+      clientId: "",
+      port: 61250,
+      secret: toBase64Url(pairSecret),
+      label: "Host",
+      addedAt: Date.now(),
+      pendingInviteSeq: 3,
+      pendingInviteExpiresAt: Date.now() + 60_000,
+    };
+    let resolvePersist!: () => void;
+    const onStateChange = vi.fn();
+    const transport = new RemoteWsTransport(rec, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: () =>
+        new Promise<void>((r) => {
+          resolvePersist = r;
+        }),
+      onStatusUpdate: vi.fn(),
+      onAuthError: vi.fn(),
+      onDisconnected: vi.fn(),
+      onStateChange,
+    });
+    transport.start();
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    const serverNonce = randomBytes(32);
+    ws.emitMessage(
+      JSON.stringify({
+        type: "hello",
+        v: 1,
+        instanceId: rec.id,
+        serverNonce: toBase64Url(serverNonce),
+      })
+    );
+    await waitForCondition(() => ws.sent.length >= 1, "pair msg sent");
+    const pairJson = JSON.parse(String(ws.sent[0])) as { clientNonce: string };
+    const clientNonce = fromBase64Url(pairJson.clientNonce);
+    const { computePairHandshakeMac } = await import("@tsproxy/shared");
+    const serverMac = await computePairHandshakeMac(
+      pairSecret,
+      "tsproxy-v2-pair-server",
+      clientNonce,
+      serverNonce,
+      rec.id,
+      rec.pendingInviteSeq!,
+      rec.pendingInviteExpiresAt!
+    );
+    ws.emitMessage(JSON.stringify({ type: "auth_ok", serverMac: toBase64Url(serverMac) }));
+    await flushMicrotasks();
+    const { s2cKey } = await deriveSessionKeys(pairSecret, clientNonce, serverNonce);
+    const credFrame = await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, 0, {
+      type: "pair.credentials",
+      clientId: "cid-race",
+      clientSecret: toBase64Url(randomBytes(32)),
+    });
+    ws.emitMessage(
+      credFrame.buffer.slice(credFrame.byteOffset, credFrame.byteOffset + credFrame.byteLength) as ArrayBuffer
+    );
+    await waitForCondition(() => Boolean(resolvePersist), "onPairCredentials started");
+    transport.stop();
+    resolvePersist();
+    await flushMicrotasks();
+    expect(transport.isConnected()).toBe(false);
+    expect(onStateChange).not.toHaveBeenCalled();
+
+    // 2. onPairCredentials throwing closes with 1011 (not 4003 auth error)
+    const onAuthError = vi.fn();
+    const rec2: ImportedEngineRecord = {
+      id: "remote-pair-throw",
+      clientId: "",
+      port: 61251,
+      secret: toBase64Url(pairSecret),
+      label: "Host",
+      addedAt: Date.now(),
+      pendingInviteSeq: 4,
+      pendingInviteExpiresAt: Date.now() + 60_000,
+    };
+    const transport2 = new RemoteWsTransport(rec2, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: async () => {
+        throw new Error("quota exceeded");
+      },
+      onStatusUpdate: vi.fn(),
+      onAuthError,
+      onDisconnected: vi.fn(),
+    });
+    transport2.start();
+    const ws2 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    const sn2 = randomBytes(32);
+    ws2.emitMessage(
+      JSON.stringify({ type: "hello", v: 1, instanceId: rec2.id, serverNonce: toBase64Url(sn2) })
+    );
+    await waitForCondition(() => ws2.sent.length >= 1, "pair msg 2 sent");
+    const cn2 = fromBase64Url((JSON.parse(String(ws2.sent[0])) as { clientNonce: string }).clientNonce);
+    const sm2 = await computePairHandshakeMac(
+      pairSecret,
+      "tsproxy-v2-pair-server",
+      cn2,
+      sn2,
+      rec2.id,
+      rec2.pendingInviteSeq!,
+      rec2.pendingInviteExpiresAt!
+    );
+    ws2.emitMessage(JSON.stringify({ type: "auth_ok", serverMac: toBase64Url(sm2) }));
+    await flushMicrotasks();
+    const { s2cKey: s2c2 } = await deriveSessionKeys(pairSecret, cn2, sn2);
+    const cf2 = await encryptJsonFrame(s2c2, DIR_SERVER_TO_CLIENT, 0, {
+      type: "pair.credentials",
+      clientId: "cid-throw",
+      clientSecret: toBase64Url(randomBytes(32)),
+    });
+    ws2.emitMessage(
+      cf2.buffer.slice(cf2.byteOffset, cf2.byteOffset + cf2.byteLength) as ArrayBuffer
+    );
+    await waitForCondition(() => ws2.closedWith.length === 1, "1011 close on persist failure");
+    expect(ws2.closedWith).toEqual([{ code: 1011, reason: "Failed to persist pair credentials" }]);
+    expect(onAuthError).not.toHaveBeenCalled();
+    expect(transport2.getLastConnectError()).toContain("Failed to persist pair credentials");
+    transport2.stop();
   });
 });

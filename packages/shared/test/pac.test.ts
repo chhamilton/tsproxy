@@ -508,4 +508,90 @@ describe("CIDR overlap & PAC routing", () => {
     });
     expect(evalPac(closedPac, "100.64.0.1")).toBe("SOCKS5 127.0.0.1:1");
   });
+
+  it("handles same-engine DNS overlap, cross-category conflicts, fail_closed selfNode/FQDNs, and bare dot magicDnsSuffix", () => {
+    // Same engine listing example.com in searchDomains and sub.example.com in splitDnsDomains is NOT a conflict
+    const sameEngine = makeEngine({
+      instanceId: "eng-1",
+      label: "One",
+      magicDnsSuffix: "alpha.ts.net",
+      searchDomains: ["corp.example"],
+      splitDnsDomains: ["sub.corp.example"],
+      socksPort: 40001,
+    });
+    const noSelfConflict = analyzeCombinedRoutes([sameEngine]);
+    expect(noSelfConflict.conflicts).toEqual([]);
+    expect(noSelfConflict.routes[0]?.domains).toEqual(
+      expect.arrayContaining(["alpha.ts.net", "corp.example", "sub.corp.example"])
+    );
+
+    // Cross-category conflict between engine A magicDnsSuffix and engine B searchDomains
+    const engA = makeEngine({
+      instanceId: "eng-a",
+      label: "A",
+      magicDnsSuffix: "team.internal",
+      searchDomains: [],
+      socksPort: 40001,
+    });
+    const engB = makeEngine({
+      instanceId: "eng-b",
+      label: "B",
+      magicDnsSuffix: "other.ts.net",
+      searchDomains: ["app.team.internal"],
+      socksPort: 40002,
+    });
+    const cross = analyzeCombinedRoutes([engA, engB]);
+    expect(cross.conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "search_domain",
+          value: "team.internal <-> app.team.internal",
+        }),
+      ])
+    );
+    expect(cross.routes.find((r) => r.engineId === "eng-a")?.domains).not.toContain("team.internal");
+    expect(cross.routes.find((r) => r.engineId === "eng-b")?.domains).not.toContain("app.team.internal");
+
+    // fail_closed includes selfNode short name and external peer FQDN
+    const fcPac = generatePacScript({
+      mode: "fail_closed",
+      failClosedTargetMode: "tailnet",
+      allEngines: [
+        makeEngine({
+          instanceId: "eng-fc",
+          magicDnsSuffix: "my.ts.net",
+          selfNode: {
+            id: "self",
+            hostName: "my-laptop",
+            dnsName: "my-laptop.my.ts.net.",
+            tailscaleIps: ["100.64.0.10"],
+            online: true,
+          },
+          peers: [
+            {
+              id: "p1",
+              hostName: "ext",
+              dnsName: "ext-service.custom.org.",
+              tailscaleIps: ["100.64.0.20"],
+              online: true,
+            },
+          ],
+        }),
+      ],
+    });
+    expect(evalPac(fcPac, "my-laptop")).toBe("SOCKS5 127.0.0.1:1");
+    expect(evalPac(fcPac, "ext-service.custom.org")).toBe("SOCKS5 127.0.0.1:1");
+
+    // tailnet mode ignores bare "." magicDnsSuffix so it does not match every host
+    const tailPac = generatePacScript({
+      mode: "tailnet",
+      activeEngine: makeEngine({
+        magicDnsSuffix: ".",
+        searchDomains: [],
+        peers: [],
+        socksPort: 40001,
+      }),
+    });
+    expect(evalPac(tailPac, "public.example.com")).toBe("DIRECT");
+  });
 });

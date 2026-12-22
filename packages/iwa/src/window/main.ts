@@ -609,9 +609,7 @@ let singletonLock: SingletonLockHandle | null = null;
 let workerFailed = false;
 let heartbeatTimer: number | null = null;
 
-function handleWorkerCrash(reason: string): void {
-  if (workerFailed) return;
-  workerFailed = true;
+function teardownEngine(errMessage: string, opts: { allowGracefulFlush: boolean }): boolean {
   if (heartbeatTimer !== null) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
@@ -620,30 +618,77 @@ function handleWorkerCrash(reason: string): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  const crashErr = new Error(`Engine worker crashed: ${reason}`);
+  if (inviteTickTimer !== null) {
+    clearInterval(inviteTickTimer);
+    inviteTickTimer = null;
+  }
+  const err = new Error(errMessage);
   for (const pending of pendingWindowRpcs.values()) {
-    pending.reject(crashErr);
+    pending.reject(err);
   }
   pendingWindowRpcs.clear();
-  console.error("[tsproxy-iwa] Engine worker failed:", reason);
-  ui.engineDot.className = "dot dot-err";
-  ui.engineState.textContent = "Worker crashed — restarting…";
-  ui.mainDot.className = "dot dot-off";
-  ui.mainLabel.textContent = "Reconnecting…";
   singletonLock?.release();
   singletonLock = null;
   const port = adminPort;
   adminPort = null;
   mainExtConnected = false;
   if (port) {
-    // Disconnect WITHOUT sending SHUTTING_DOWN so the extension treats this as
-    // an unexpected crash, asserts fail-closed, closes this window, and relaunches.
+    // Disconnect WITHOUT sending SHUTTING_DOWN so the extension keeps the new
+    // primary's desired state or triggers crash recovery.
     try {
       port.disconnect();
     } catch {
       // Ignore already-closed port
     }
   }
+  if (clockWorker) {
+    try {
+      clockWorker.terminate();
+    } catch {
+      // Ignore
+    }
+    clockWorker = null;
+  }
+  const worker = engineWorker;
+  engineWorker = null;
+  if (worker) {
+    worker.onerror = null;
+    worker.onmessageerror = null;
+    worker.onmessage = null;
+    if (opts.allowGracefulFlush) {
+      try {
+        worker.postMessage({ type: "shutdown" });
+      } catch {
+        // Ignore
+      }
+      window.setTimeout(() => {
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore
+        }
+      }, 200);
+    } else {
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function handleWorkerCrash(reason: string): void {
+  if (workerFailed) return;
+  workerFailed = true;
+  console.error("[tsproxy-iwa] Engine worker failed:", reason);
+  teardownEngine(`Engine worker crashed: ${reason}`, { allowGracefulFlush: false });
+  ui.engineDot.className = "dot dot-err";
+  ui.engineState.textContent = "Worker crashed — restarting…";
+  ui.mainDot.className = "dot dot-off";
+  ui.mainLabel.textContent = "Reconnecting…";
 }
 
 function requestCloseDuplicateWindow(): void {
@@ -668,60 +713,19 @@ function requestCloseDuplicateWindow(): void {
 function handleSingletonTakeover(): void {
   if (workerFailed) return;
   workerFailed = true;
-  if (heartbeatTimer !== null) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-  }
-  if (reconnectTimer !== null) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  const takeoverErr = new Error("Engine singleton lock taken over by another window");
-  for (const pending of pendingWindowRpcs.values()) {
-    pending.reject(takeoverErr);
-  }
-  pendingWindowRpcs.clear();
-  singletonLock?.release();
-  singletonLock = null;
-  if (engineWorker) {
-    try {
-      engineWorker.postMessage({ type: "shutdown" });
-    } catch {
-      // Ignore
-    }
-    try {
-      engineWorker.terminate();
-    } catch {
-      // Ignore
-    }
-    engineWorker = null;
-  }
-  if (clockWorker) {
-    try {
-      clockWorker.terminate();
-    } catch {
-      // Ignore
-    }
-    clockWorker = null;
-  }
-  const port = adminPort;
-  adminPort = null;
-  mainExtConnected = false;
-  if (port) {
-    // Disconnect WITHOUT sending SHUTTING_DOWN so the extension keeps the new
-    // primary's localEngineDesiredRunning = true.
-    try {
-      port.disconnect();
-    } catch {
-      // Ignore
-    }
-  }
+  const hadEngineWorker = teardownEngine("Engine singleton lock taken over by another window", {
+    allowGracefulFlush: true,
+  });
   ui.mainDot.className = "dot dot-warn";
   ui.mainLabel.textContent = "Replaced by another window";
   ui.engineDot.className = "dot dot-warn";
   ui.engineState.textContent = "Engine moved — closing…";
   ui.copyBtn.disabled = true;
-  requestCloseDuplicateWindow();
+  if (hadEngineWorker) {
+    window.setTimeout(requestCloseDuplicateWindow, 200);
+  } else {
+    requestCloseDuplicateWindow();
+  }
 }
 
 function sendToAdminPort(msg: AdminPortInbound): void {
@@ -816,6 +820,10 @@ async function bootEngine(): Promise<void> {
     ui.engineState.textContent = "Duplicate window — closing…";
     ui.copyBtn.disabled = true;
     requestCloseDuplicateWindow();
+    return;
+  }
+  if (workerFailed) {
+    lock.release();
     return;
   }
   singletonLock = lock;
@@ -936,4 +944,6 @@ async function bootEngine(): Promise<void> {
   window.addEventListener("pagehide", notifyShutdown);
 }
 
-void bootEngine();
+void bootEngine().catch((err) => {
+  handleWorkerCrash((err as Error)?.message || String(err));
+});
