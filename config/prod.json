@@ -2,6 +2,6 @@
   "iwaBundleId": "2si27jnzpdesnggfoqlc2juppt6linebv2g3avbbci74szmcqvoqaaic",
   "iwaOrigin": "isolated-app://2si27jnzpdesnggfoqlc2juppt6linebv2g3avbbci74szmcqvoqaaic",
   "extensionId": "mbiepipaplbijmeomgnooeihkmcalchl",
-  "extensionPublicKey": "",
+  "extensionPublicKey": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyS37dbhQihKJDwa4WvjniENru3SjEeVuzqirgxzMOkanSfpkrKy7M4ywJqBlH74x60M/Lhe2zmS855EVT9Fm2PvXdgh2RXTkMR+wSa83sGDb8Hi8B7xc/VgJfEh8CpW68umJ8MHkCdOYo4oEjjyzS+Mt7F0wwbv/e6DrWfCBj9fJ4LQLH+pbtR6JKVTe/VBEUnX0aY9mSUfEmA5Q6Fb96tRnEtR4vKIJIq6nFMRSUAqC/5Fs1ju22MKjb4/sZCRmMGZ7moYuR4u85alJcBuaev5eoN+j8jEdqNsMHRjwH71q8kUZce+5NL9ZHxU6BX7N5WFz6eaDuTMhLsWg4MdUnQIDAQAB",
   "updateManifestUrl": "https://chhamilton.github.io/tsproxy/update_manifest.json"
 }
