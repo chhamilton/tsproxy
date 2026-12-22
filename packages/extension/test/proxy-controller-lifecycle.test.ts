@@ -561,7 +561,7 @@ describe("ProxyController lifecycle hardening", () => {
     env.alarmsClear.mockClear();
 
     await controller.handleCommand({ type: "engine.launchLocal" });
-    await vi.advanceTimersByTimeAsync(4500);
+    await vi.advanceTimersByTimeAsync(8500);
     await flush();
 
     const snap = controller.getSnapshot();
@@ -939,7 +939,7 @@ describe("ProxyController lifecycle hardening", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(env2.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
 
-    // 3b. Relaunched window never connects -> launch verify timeout (4000ms) flushes early at +5500ms
+    // 3b. Relaunched window never connects -> launch verify timeout (8000ms) flushes early at +9500ms
     const env2b = createControllerEnv();
     (globalThis as { chrome?: unknown }).chrome = env2b.chromeMock;
     const c2b = new ProxyController();
@@ -958,7 +958,7 @@ describe("ProxyController lifecycle hardening", () => {
     expect(env2b.chromeMock.notifications.create).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1500); // auto-restart launches window; no port connects
     await flush();
-    await vi.advanceTimersByTimeAsync(3999);
+    await vi.advanceTimersByTimeAsync(7999);
     expect(env2b.chromeMock.notifications.create).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await flush();

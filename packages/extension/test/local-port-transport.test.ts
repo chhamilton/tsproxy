@@ -554,4 +554,158 @@ describe("LocalPortTransport liveness and crash recovery", () => {
     env.chromeMock.windows.update.mockRejectedValueOnce(new Error("window gone"));
     expect(await transport.minimizeIwa()).toBe(false);
   });
+
+  it("persists lastKnownWindowId in chrome.storage.session and removes stale window after SW restart", async () => {
+    const sessionMap = new Map<string, unknown>();
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = {
+      ...env.chromeMock,
+      storage: {
+        session: {
+          get: vi.fn(async (keys: string[]) => {
+            const out: Record<string, unknown> = {};
+            for (const k of keys) {
+              if (sessionMap.has(k)) out[k] = sessionMap.get(k);
+            }
+            return out;
+          }),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) sessionMap.set(k, v);
+          }),
+          remove: vi.fn(async (keys: string[]) => {
+            for (const k of keys) sessionMap.delete(k);
+          }),
+        },
+      },
+    };
+
+    const transport1 = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+    env.connectMockPort(88);
+    expect(sessionMap.get("tsproxyLocalIwaWindowId")).toBe(88);
+    expect(transport1.getWindowId()).toBe(88);
+
+    // Simulate MV3 SW restart with a fresh LocalPortTransport instance
+    const env2 = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = {
+      ...env2.chromeMock,
+      storage: {
+        session: {
+          get: vi.fn(async (keys: string[]) => {
+            const out: Record<string, unknown> = {};
+            for (const k of keys) {
+              if (sessionMap.has(k)) out[k] = sessionMap.get(k);
+            }
+            return out;
+          }),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) sessionMap.set(k, v);
+          }),
+          remove: vi.fn(async (keys: string[]) => {
+            for (const k of keys) sessionMap.delete(k);
+          }),
+        },
+      },
+    };
+    const transport2 = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+    await transport2.relaunchCrashedIwa();
+    expect(env2.windowsRemoved).toEqual([88]);
+  });
+
+  it("closes displaced window when a different windowId connects, but not on same-windowId reload", () => {
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+
+    const p1 = env.connectMockPort(10);
+    // Same-windowId reconnect does NOT close window 10
+    const p1Reload = env.connectMockPort(10);
+    expect(p1.disconnectCalls).toBe(1);
+    expect(env.windowsRemoved).toEqual([]);
+
+    // Different-windowId connection disconnects old port AND removes displaced window 10
+    env.connectMockPort(20);
+    expect(p1Reload.disconnectCalls).toBe(1);
+    expect(env.windowsRemoved).toEqual([10]);
+  });
+
+  it("handles onMessageExternal DUPLICATE_IWA_CLOSE safely", () => {
+    const extMsgListeners: Array<
+      (msg: unknown, sender: chrome.runtime.MessageSender, sendResponse: (r: unknown) => void) => void
+    > = [];
+    const env = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = {
+      ...env.chromeMock,
+      runtime: {
+        ...env.chromeMock.runtime,
+        onMessageExternal: {
+          addListener(
+            fn: (
+              msg: unknown,
+              sender: chrome.runtime.MessageSender,
+              sendResponse: (r: unknown) => void
+            ) => void
+          ) {
+            extMsgListeners.push(fn);
+          },
+        },
+      },
+    };
+
+    new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+    env.connectMockPort(42);
+    const listener = extMsgListeners[0]!;
+    const sendResponse = vi.fn();
+
+    // Spoofed origin ignored
+    listener(
+      { type: "DUPLICATE_IWA_CLOSE" },
+      { origin: "isolated-app://evil", tab: { windowId: 99 } as chrome.tabs.Tab },
+      sendResponse
+    );
+    expect(env.windowsRemoved).toEqual([]);
+    expect(sendResponse).not.toHaveBeenCalled();
+
+    // Refuses to close active primary windowId 42
+    listener(
+      { type: "DUPLICATE_IWA_CLOSE" },
+      { origin: TEST_IWA_ORIGIN, tab: { windowId: 42 } as chrome.tabs.Tab },
+      sendResponse
+    );
+    expect(env.windowsRemoved).toEqual([]);
+    expect(sendResponse).toHaveBeenLastCalledWith({ closed: false });
+
+    // Closes duplicate windowId 99
+    listener(
+      { type: "DUPLICATE_IWA_CLOSE" },
+      { origin: TEST_IWA_ORIGIN, tab: { windowId: 99 } as chrome.tabs.Tab },
+      sendResponse
+    );
+    expect(env.windowsRemoved).toEqual([99]);
+    expect(sendResponse).toHaveBeenLastCalledWith({ closed: true });
+  });
 });

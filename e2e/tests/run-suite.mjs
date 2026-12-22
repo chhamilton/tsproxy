@@ -2314,6 +2314,70 @@ async function runTests() {
         `Expected tsproxy-fail-closed clear after manual relaunch in 11D: ${JSON.stringify(post11DEvents)}`
       );
       log("PASS TEST 11D");
+
+      // 11E: Concurrent duplicate IWA windows coalesce via Web Locks singleton gate
+      log("TEST 11E: Spawning 2 duplicate IWA windows concurrently (3 total) in same profile");
+      const before11EState = await getExtState(p1Popup);
+      const before11EAdmin = before11EState.engines.find((e) => e.role === "admin");
+      assert.ok(before11EAdmin?.connected && before11EAdmin.status?.backendState === "Running");
+      const primaryInstanceId = before11EAdmin.status.instanceId;
+      const primarySocksPort = before11EAdmin.status.socksPort;
+      await resetNotifRecorder(profile1.ctx);
+
+      await p1Popup.evaluate(
+        (url) => Promise.all([chrome.windows.create({ url }), chrome.windows.create({ url })]),
+        `${IWA_ORIGIN}/`
+      );
+      try {
+        await waitFor(
+          "duplicate IWA windows self-close down to 1",
+          async () => {
+            const iwaPages = profile1.ctx.pages().filter((p) => p.url().startsWith(IWA_ORIGIN));
+            return iwaPages.length === 1 ? iwaPages : null;
+          },
+          10_000,
+          200
+        );
+      } catch (err) {
+        const remaining = profile1.ctx.pages().filter((p) => p.url().startsWith(IWA_ORIGIN));
+        const diag = [];
+        for (const p of remaining) {
+          let text = "";
+          try {
+            text = await p.locator("body").innerText({ timeout: 2_000 });
+          } catch (e) {
+            text = `<err: ${e.message}>`;
+          }
+          diag.push({ url: p.url(), text: text.slice(0, 300) });
+        }
+        log(`TEST 11E diagnostic remaining IWA pages (${remaining.length}): ${JSON.stringify(diag)}`);
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 2_000));
+      const pagesAfter11E = profile1.ctx.pages().filter((p) => p.url().startsWith(IWA_ORIGIN));
+      assert.equal(
+        pagesAfter11E.length,
+        1,
+        `Expected exactly 1 IWA page after settling, found ${pagesAfter11E.length}`
+      );
+      const after11EState = await getExtState(p1Popup);
+      const after11EAdmin = after11EState.engines.find((e) => e.role === "admin");
+      assert.equal(after11EAdmin?.connected, true);
+      assert.equal(after11EAdmin?.status?.backendState, "Running");
+      assert.equal(after11EAdmin?.status?.instanceId, primaryInstanceId);
+      assert.equal(after11EAdmin?.status?.socksPort, primarySocksPort);
+      assert.ok(!after11EState.failClosedAlert?.active);
+      const notif11E = (await getNotifEvents(profile1.ctx)).filter(
+        (e) => e.op === "create" && e.id === "tsproxy-fail-closed"
+      );
+      assert.equal(
+        notif11E.length,
+        0,
+        `Expected zero fail-closed toasts during duplicate window coalescing: ${JSON.stringify(notif11E)}`
+      );
+      const peer11E = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/");
+      assert.equal(peer11E.peer, "peer-alpha");
+      log("PASS TEST 11E");
       log("PASS TEST 11");
     } finally {
       if (frozenPid !== null) {

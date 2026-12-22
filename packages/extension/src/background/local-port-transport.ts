@@ -32,7 +32,8 @@ interface PendingRpc {
 }
 
 const DEFAULT_DISCONNECT_GRACE_MS = 2500;
-const DEFAULT_LAUNCH_VERIFY_TIMEOUT_MS = 4000;
+const DEFAULT_LAUNCH_VERIFY_TIMEOUT_MS = 8000;
+const LOCAL_IWA_WIN_ID_STORAGE_KEY = "tsproxyLocalIwaWindowId";
 // Keep worst-case watchdog detection (17s + 8s + 3s = 28s) strictly under Chrome's 30s MV3 SW idle limit.
 const DEFAULT_WATCHDOG_INTERVAL_MS = 8_000;
 const DEFAULT_STALE_THRESHOLD_MS = 17_000;
@@ -77,12 +78,32 @@ export class LocalPortTransport {
     chrome.runtime.onConnectExternal.addListener((port) => {
       this.handleExternalConnect(port);
     });
+    if (typeof chrome.runtime?.onMessageExternal?.addListener === "function") {
+      chrome.runtime.onMessageExternal.addListener((raw, sender, sendResponse) => {
+        const msg = raw as { type?: string } | null;
+        if (sender.origin !== this.expectedIwaOrigin || msg?.type !== "DUPLICATE_IWA_CLOSE") {
+          return;
+        }
+        const winId = typeof sender.tab?.windowId === "number" ? sender.tab.windowId : null;
+        if (
+          winId !== null &&
+          winId !== this.windowId &&
+          typeof chrome.windows?.remove === "function"
+        ) {
+          void Promise.resolve(chrome.windows.remove(winId)).catch(() => {});
+          sendResponse?.({ closed: true });
+          return;
+        }
+        sendResponse?.({ closed: false });
+      });
+    }
     chrome.windows.onRemoved.addListener((closedId) => {
       if (closedId === this.windowId) {
         this.windowId = null;
       }
       if (closedId === this.lastKnownWindowId) {
         this.lastKnownWindowId = null;
+        this.persistLastKnownWindowId(null);
       }
       if (closedId === this.pendingLaunchWinId) {
         this.clearLaunchVerifyTimer();
@@ -124,6 +145,38 @@ export class LocalPortTransport {
     this.windowId = id;
     if (id !== null) {
       this.lastKnownWindowId = id;
+      this.persistLastKnownWindowId(id);
+    }
+  }
+
+  private persistLastKnownWindowId(id: number | null): void {
+    const session = chrome.storage?.session;
+    if (!session) return;
+    try {
+      const p =
+        id === null
+          ? session.remove?.([LOCAL_IWA_WIN_ID_STORAGE_KEY])
+          : session.set?.({ [LOCAL_IWA_WIN_ID_STORAGE_KEY]: id });
+      if (p && typeof p.catch === "function") {
+        void p.catch(() => {});
+      }
+    } catch {
+      // Ignore storage errors in restricted/mock environments
+    }
+  }
+
+  async loadPersistedWindowId(): Promise<void> {
+    if (this.lastKnownWindowId !== null) return;
+    const session = chrome.storage?.session;
+    if (!session?.get) return;
+    try {
+      const data = await session.get([LOCAL_IWA_WIN_ID_STORAGE_KEY]);
+      const stored = data?.[LOCAL_IWA_WIN_ID_STORAGE_KEY];
+      if (typeof stored === "number" && Number.isFinite(stored)) {
+        this.lastKnownWindowId = stored;
+      }
+    } catch {
+      // Ignore storage errors in restricted/mock environments
     }
   }
 
@@ -235,6 +288,7 @@ export class LocalPortTransport {
     }
     if (this.windowId !== null) {
       this.lastKnownWindowId = this.windowId;
+      this.persistLastKnownWindowId(this.windowId);
     }
     const oldPort = this.port;
     this.port = null;
@@ -270,21 +324,34 @@ export class LocalPortTransport {
       this.graceTimer = null;
     }
 
+    const prevWindowId = this.windowId;
+    const nextWindowId =
+      typeof port.sender?.tab?.windowId === "number" ? port.sender.tab.windowId : null;
+
     if (this.port && this.port !== port) {
       try {
         this.port.disconnect();
       } catch {
         // Ignore
       }
+      if (
+        prevWindowId !== null &&
+        nextWindowId !== null &&
+        prevWindowId !== nextWindowId &&
+        typeof chrome.windows?.remove === "function"
+      ) {
+        void Promise.resolve(chrome.windows.remove(prevWindowId)).catch(() => {});
+      }
     }
 
     this.port = port;
     this.lastInboundAt = Date.now();
     this.intentionalShutdown = false;
-    if (typeof port.sender?.tab?.windowId === "number") {
-      this.windowId = port.sender.tab.windowId;
-      this.lastKnownWindowId = port.sender.tab.windowId;
-      this.syncWindowMinimizedState(port.sender.tab.windowId);
+    if (nextWindowId !== null) {
+      this.windowId = nextWindowId;
+      this.lastKnownWindowId = nextWindowId;
+      this.persistLastKnownWindowId(nextWindowId);
+      this.syncWindowMinimizedState(nextWindowId);
     }
     this.startWatchdog();
 
@@ -297,6 +364,7 @@ export class LocalPortTransport {
       this.stopWatchdog();
       if (this.windowId !== null) {
         this.lastKnownWindowId = this.windowId;
+        this.persistLastKnownWindowId(this.windowId);
       }
       this.port = null;
       this.rejectAllPending("Local engine port disconnected");
@@ -305,6 +373,7 @@ export class LocalPortTransport {
         this.status = null;
         this.windowId = null;
         this.lastKnownWindowId = null;
+        this.persistLastKnownWindowId(null);
         this.callbacks.onDisconnected("IWA window closed", true);
         return;
       }
@@ -393,8 +462,12 @@ export class LocalPortTransport {
   async relaunchCrashedIwa(
     options?: { background?: boolean }
   ): Promise<{ ok: boolean; windowId?: number; error?: string }> {
+    if (this.lastKnownWindowId === null) {
+      await this.loadPersistedWindowId();
+    }
     const staleWinId = this.lastKnownWindowId;
     this.lastKnownWindowId = null;
+    this.persistLastKnownWindowId(null);
     if (staleWinId !== null && typeof chrome.windows?.remove === "function") {
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
@@ -451,6 +524,7 @@ export class LocalPortTransport {
       this.windowId = winId;
       if (winId !== null) {
         this.lastKnownWindowId = winId;
+        this.persistLastKnownWindowId(winId);
         if (options?.background && typeof chrome.windows?.update === "function") {
           void Promise.resolve(chrome.windows.update(winId, { state: "minimized" })).catch(() => {});
           this.lastWindowMinimized = true;

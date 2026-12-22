@@ -116,6 +116,7 @@ export class ProxyController {
     const [localData, sessionData] = await Promise.all([
       chrome.storage.local.get(["tsproxyConfig"]),
       chrome.storage.session.get(["failClosedAlert"]),
+      this.localTransport.loadPersistedWindowId(),
     ]);
 
     if (localData.tsproxyConfig) {
@@ -286,7 +287,9 @@ export class ProxyController {
         this.clearDeferredStartupWindow();
         this.autoRestartPolicy.reset();
         this.pendingMinimizeOnAutoRestart = false;
-        const res = await this.localTransport.launchOrFocusIwa();
+        const res = this.localTransport.isConnected()
+          ? await this.localTransport.launchOrFocusIwa()
+          : await this.localTransport.relaunchCrashedIwa();
         if (!res.ok) {
           this.lastError = res.error ?? "Failed to launch IWA";
         }
@@ -414,7 +417,9 @@ export class ProxyController {
           this.clearDeferredStartupWindow();
           this.autoRestartPolicy.reset();
           this.pendingMinimizeOnAutoRestart = false;
-          const res = await this.localTransport.launchOrFocusIwa();
+          const res = this.localTransport.isConnected()
+            ? await this.localTransport.launchOrFocusIwa()
+            : await this.localTransport.relaunchCrashedIwa();
           if (!res.ok) {
             this.lastError = res.error ?? "Failed to relaunch IWA";
           }
@@ -456,7 +461,11 @@ export class ProxyController {
       this.clearDeferredStartupWindow();
       this.autoRestartPolicy.reset();
       this.pendingMinimizeOnAutoRestart = false;
-      await this.localTransport.launchOrFocusIwa();
+      if (this.localTransport.isConnected()) {
+        await this.localTransport.launchOrFocusIwa();
+      } else {
+        await this.localTransport.relaunchCrashedIwa();
+      }
     } else {
       await this.setProxyMode(action);
     }

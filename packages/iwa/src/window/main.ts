@@ -11,6 +11,7 @@ import {
   queryLocalNetworkPermissionState,
   requestLocalNetworkPermissionProbe,
 } from "../net/local-network-permission.js";
+import { SingletonLockHandle, acquireEngineSingletonLock } from "./singleton-lock.js";
 
 let trustedPolicy: TrustedTypePolicyLike | null = null;
 
@@ -456,7 +457,7 @@ function triggerLocalNetworkPermissionPrompt(
   const attempt = (async () => {
     try {
       const state = await requestLocalNetworkPermissionProbe();
-      engineWorker.postMessage({ type: "local-network-permission", state });
+      engineWorker?.postMessage({ type: "local-network-permission", state });
       return state;
     } finally {
       permissionPromptInFlight = null;
@@ -533,12 +534,16 @@ function copyTextToClipboard(text: string, okMsg: string): void {
 }
 
 function callWorkerRpc<T = unknown>(req: AdminRpcRequest): Promise<T> {
+  if (!engineWorker) {
+    return Promise.reject(new Error("Engine worker is not running"));
+  }
+  const worker = engineWorker;
   return new Promise<T>((resolve, reject) => {
     pendingWindowRpcs.set(req.reqId, {
       resolve: (v) => resolve(v as T),
       reject,
     });
-    engineWorker.postMessage({ type: "rpc", req });
+    worker.postMessage({ type: "rpc", req });
   });
 }
 
@@ -583,7 +588,7 @@ ui.permActionBtn.addEventListener("click", () => {
     ui.permActionBtn.textContent = "Checking…";
     void queryLocalNetworkPermissionState()
       .then((state) => {
-        engineWorker.postMessage({ type: "local-network-permission", state });
+        engineWorker?.postMessage({ type: "local-network-permission", state });
       })
       .finally(() => {
         renderPermissionCallout();
@@ -593,20 +598,9 @@ ui.permActionBtn.addEventListener("click", () => {
   void triggerLocalNetworkPermissionPrompt(true);
 });
 
-// Start anti-throttling Clock Worker + Engine Dedicated Worker
-const clockSab =
-  typeof SharedArrayBuffer !== "undefined" ? new SharedArrayBuffer(32) : null;
-
-if (clockSab) {
-  const clockWorker = createTrustedWorker(
-    new URL("/workers/clock-worker.js", self.location.origin)
-  );
-  clockWorker.postMessage({ sab: clockSab, intervalMs: 250 });
-}
-
-const engineWorker = createTrustedWorker(
-  new URL("/workers/engine-worker.js", self.location.origin)
-);
+let clockWorker: Worker | null = null;
+let engineWorker: Worker | null = null;
+let singletonLock: SingletonLockHandle | null = null;
 let workerFailed = false;
 let heartbeatTimer: number | null = null;
 
@@ -631,6 +625,8 @@ function handleWorkerCrash(reason: string): void {
   ui.engineState.textContent = "Worker crashed — restarting…";
   ui.mainDot.className = "dot dot-off";
   ui.mainLabel.textContent = "Reconnecting…";
+  singletonLock?.release();
+  singletonLock = null;
   const port = adminPort;
   adminPort = null;
   mainExtConnected = false;
@@ -645,12 +641,83 @@ function handleWorkerCrash(reason: string): void {
   }
 }
 
-engineWorker.onerror = (ev) => {
-  handleWorkerCrash(ev.message || "Unhandled worker error");
-};
-engineWorker.onmessageerror = () => {
-  handleWorkerCrash("Worker message deserialization error");
-};
+function requestCloseDuplicateWindow(): void {
+  const rt = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.runtime;
+  if (typeof rt?.sendMessage === "function") {
+    try {
+      const res = rt.sendMessage(__TSPROXY_CONFIG__.extensionId, { type: "DUPLICATE_IWA_CLOSE" });
+      if (res && typeof (res as Promise<unknown>).catch === "function") {
+        void (res as Promise<unknown>).catch(() => {});
+      }
+    } catch {
+      // Ignore if extension is unavailable
+    }
+  }
+  try {
+    window.close();
+  } catch {
+    // Ignore if programmatic close is blocked
+  }
+}
+
+function handleSingletonTakeover(): void {
+  if (workerFailed) return;
+  workerFailed = true;
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  const takeoverErr = new Error("Engine singleton lock taken over by another window");
+  for (const pending of pendingWindowRpcs.values()) {
+    pending.reject(takeoverErr);
+  }
+  pendingWindowRpcs.clear();
+  singletonLock?.release();
+  singletonLock = null;
+  if (engineWorker) {
+    try {
+      engineWorker.postMessage({ type: "shutdown" });
+    } catch {
+      // Ignore
+    }
+    try {
+      engineWorker.terminate();
+    } catch {
+      // Ignore
+    }
+    engineWorker = null;
+  }
+  if (clockWorker) {
+    try {
+      clockWorker.terminate();
+    } catch {
+      // Ignore
+    }
+    clockWorker = null;
+  }
+  const port = adminPort;
+  adminPort = null;
+  mainExtConnected = false;
+  if (port) {
+    // Disconnect WITHOUT sending SHUTTING_DOWN so the extension keeps the new
+    // primary's localEngineDesiredRunning = true.
+    try {
+      port.disconnect();
+    } catch {
+      // Ignore
+    }
+  }
+  ui.mainDot.className = "dot dot-warn";
+  ui.mainLabel.textContent = "Replaced by another window";
+  ui.engineDot.className = "dot dot-warn";
+  ui.engineState.textContent = "Engine moved — closing…";
+  ui.copyBtn.disabled = true;
+  requestCloseDuplicateWindow();
+}
 
 function sendToAdminPort(msg: AdminPortInbound): void {
   if (!adminPort) return;
@@ -700,7 +767,7 @@ function connectAdminPort(): void {
           });
           return;
         }
-        engineWorker.postMessage({ type: "rpc", req: msg.req });
+        engineWorker?.postMessage({ type: "rpc", req: msg.req });
       }
     });
 
@@ -724,93 +791,137 @@ function connectAdminPort(): void {
   }
 }
 
-engineWorker.onmessage = (ev: MessageEvent<AdminPortInbound>) => {
-  const msg = ev.data;
-  if (msg.type === "RPC_RESPONSE" && msg.reqId.startsWith("iwa-win-")) {
-    const pending = pendingWindowRpcs.get(msg.reqId);
-    if (pending) {
-      pendingWindowRpcs.delete(msg.reqId);
-      if (msg.ok) {
-        pending.resolve(msg.result);
-      } else {
-        pending.reject(new Error(msg.error));
-      }
-    }
-    return;
-  }
-  if (msg.type === "ANNOUNCE" || msg.type === "STATUS_UPDATE") {
-    latestStatus = msg.status;
-    renderUi();
-  }
-  sendToAdminPort(msg);
-};
-
-engineWorker.postMessage({
-  type: "init",
-  clockSab,
-  extensionId: __TSPROXY_CONFIG__.extensionId,
-});
-
-connectAdminPort();
-
-let lastHiddenAt: number | null = null;
-
 const triggerWindowReconnect = () => {
+  if (workerFailed) return;
   if (!mainExtConnected) {
     backoffMs = 300;
     connectAdminPort();
   }
 };
 
-window.addEventListener("focus", () => {
-  maybeAutoPromptLocalNetwork();
-});
-
-window.addEventListener("online", () => {
-  triggerWindowReconnect();
-  engineWorker.postMessage({ type: "network-event", reason: "online" });
-});
-
-window.addEventListener("offline", () => {
-  engineWorker.postMessage({ type: "network-event", reason: "offline" });
-});
-
-window.addEventListener("resume", () => {
-  triggerWindowReconnect();
-  engineWorker.postMessage({ type: "network-event", reason: "resume" });
-});
-
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") {
-    lastHiddenAt = Date.now();
+async function bootEngine(): Promise<void> {
+  const lock = await acquireEngineSingletonLock({
+    onDuplicatePing: () => triggerWindowReconnect(),
+    onTakeover: () => handleSingletonTakeover(),
+  });
+  if (!lock.acquired) {
+    ui.mainDot.className = "dot dot-ok";
+    ui.mainLabel.textContent = "Running in another window";
+    ui.engineDot.className = "dot dot-warn";
+    ui.engineState.textContent = "Duplicate window — closing…";
+    ui.copyBtn.disabled = true;
+    requestCloseDuplicateWindow();
     return;
   }
-  const hiddenMs = lastHiddenAt !== null ? Date.now() - lastHiddenAt : 0;
-  lastHiddenAt = null;
-  triggerWindowReconnect();
-  if (hiddenMs > 30_000) {
-    engineWorker.postMessage({ type: "network-event", reason: "visible" });
+  singletonLock = lock;
+
+  // Start anti-throttling Clock Worker + Engine Dedicated Worker
+  const clockSab =
+    typeof SharedArrayBuffer !== "undefined" ? new SharedArrayBuffer(32) : null;
+
+  if (clockSab) {
+    clockWorker = createTrustedWorker(
+      new URL("/workers/clock-worker.js", self.location.origin)
+    );
+    clockWorker.postMessage({ sab: clockSab, intervalMs: 250 });
   }
-});
 
-navigator.connection?.addEventListener("change", () => {
-  triggerWindowReconnect();
-  engineWorker.postMessage({ type: "network-event", reason: "connection-change" });
-});
+  const worker = createTrustedWorker(
+    new URL("/workers/engine-worker.js", self.location.origin)
+  );
+  engineWorker = worker;
 
-// Keep MV3 Service Worker active across 30s idle limit
-heartbeatTimer = window.setInterval(() => {
-  if (workerFailed) return;
-  sendToAdminPort({ type: "HEARTBEAT", ts: Date.now() });
-}, 12_000);
+  worker.onerror = (ev) => {
+    handleWorkerCrash(ev.message || "Unhandled worker error");
+  };
+  worker.onmessageerror = () => {
+    handleWorkerCrash("Worker message deserialization error");
+  };
+  worker.onmessage = (ev: MessageEvent<AdminPortInbound>) => {
+    const msg = ev.data;
+    if (msg.type === "RPC_RESPONSE" && msg.reqId.startsWith("iwa-win-")) {
+      const pending = pendingWindowRpcs.get(msg.reqId);
+      if (pending) {
+        pendingWindowRpcs.delete(msg.reqId);
+        if (msg.ok) {
+          pending.resolve(msg.result);
+        } else {
+          pending.reject(new Error(msg.error));
+        }
+      }
+      return;
+    }
+    if (msg.type === "ANNOUNCE" || msg.type === "STATUS_UPDATE") {
+      latestStatus = msg.status;
+      renderUi();
+    }
+    sendToAdminPort(msg);
+  };
 
-let shutdownNotified = false;
-const notifyShutdown = () => {
-  if (shutdownNotified) return;
-  shutdownNotified = true;
-  sendToAdminPort({ type: "SHUTTING_DOWN" });
-  engineWorker.postMessage({ type: "shutdown" });
-};
-// Avoid registering beforeunload: Chromium waits for a renderer reply before closing
-// hung/frozen windows, which blocks chrome.windows.remove() during crash recovery.
-window.addEventListener("pagehide", notifyShutdown);
+  worker.postMessage({
+    type: "init",
+    clockSab,
+    extensionId: __TSPROXY_CONFIG__.extensionId,
+  });
+
+  connectAdminPort();
+
+  let lastHiddenAt: number | null = null;
+
+  window.addEventListener("focus", () => {
+    maybeAutoPromptLocalNetwork();
+  });
+
+  window.addEventListener("online", () => {
+    triggerWindowReconnect();
+    engineWorker?.postMessage({ type: "network-event", reason: "online" });
+  });
+
+  window.addEventListener("offline", () => {
+    engineWorker?.postMessage({ type: "network-event", reason: "offline" });
+  });
+
+  window.addEventListener("resume", () => {
+    triggerWindowReconnect();
+    engineWorker?.postMessage({ type: "network-event", reason: "resume" });
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      lastHiddenAt = Date.now();
+      return;
+    }
+    const hiddenMs = lastHiddenAt !== null ? Date.now() - lastHiddenAt : 0;
+    lastHiddenAt = null;
+    triggerWindowReconnect();
+    if (hiddenMs > 30_000) {
+      engineWorker?.postMessage({ type: "network-event", reason: "visible" });
+    }
+  });
+
+  navigator.connection?.addEventListener("change", () => {
+    triggerWindowReconnect();
+    engineWorker?.postMessage({ type: "network-event", reason: "connection-change" });
+  });
+
+  // Keep MV3 Service Worker active across 30s idle limit
+  heartbeatTimer = window.setInterval(() => {
+    if (workerFailed) return;
+    sendToAdminPort({ type: "HEARTBEAT", ts: Date.now() });
+  }, 12_000);
+
+  let shutdownNotified = false;
+  const notifyShutdown = () => {
+    if (shutdownNotified) return;
+    shutdownNotified = true;
+    sendToAdminPort({ type: "SHUTTING_DOWN" });
+    engineWorker?.postMessage({ type: "shutdown" });
+    singletonLock?.release();
+    singletonLock = null;
+  };
+  // Avoid registering beforeunload: Chromium waits for a renderer reply before closing
+  // hung/frozen windows, which blocks chrome.windows.remove() during crash recovery.
+  window.addEventListener("pagehide", notifyShutdown);
+}
+
+void bootEngine();
