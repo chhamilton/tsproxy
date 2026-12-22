@@ -1045,10 +1045,10 @@ func (e *wasmEngine) refreshNetwork(reason string, forceReset bool) (string, err
 
 	changed := false
 	hasIP := true
-	if e.udpListener != nil {
-		changed, hasIP = e.udpListener.refreshLocalInterfaces(ctrlURL)
-	} else if reason == "offline" {
+	if reason == "offline" {
 		hasIP = false
+	} else if e.udpListener != nil {
+		changed, hasIP = e.udpListener.refreshLocalInterfaces(ctrlURL)
 	}
 
 	if e.netMon != nil && (changed || forceReset || reason == "online" || reason == "offline") {

@@ -447,6 +447,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  color: var(--text);
   font-size: 11px;
   font-weight: 600;
   padding: 2px 7px;
@@ -733,6 +734,16 @@ body {
 .copyable {
   cursor: pointer;
   text-decoration: underline dotted var(--copy-underline);
+}
+
+.inline-link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  display: inline;
 }
 
 .conflict-box {

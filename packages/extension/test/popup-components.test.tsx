@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EngineStatus, defaultTailscalePrefs } from "@tsproxy/shared";
 import { createInitialPreflight } from "../src/background/preflight.js";
 import { App } from "../src/popup/App.js";
+import { InstallGuide } from "../src/popup/components/InstallGuide.js";
 import { NodeCopyControls } from "../src/popup/components/NodeCopyControls.js";
 import { SettingsTab } from "../src/popup/components/SettingsTab.js";
 import { SharingTab } from "../src/popup/components/SharingTab.js";
@@ -1177,5 +1178,289 @@ describe("Popup utilities and Preact components", () => {
     const pill = container.querySelector(".card-title .pill");
     expect(pill?.textContent?.trim()).toBe("Offline");
     expect(pill?.querySelector(".dot-warn")).not.toBeNull();
+  });
+
+  it("App dismisses snapshot.lastError via ui.clearError command", async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = installChromeMock(makeSnapshot({ lastError: "Backend rejected command" }));
+      render(<App />, container);
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+
+      expect(container.textContent).toContain("Backend rejected command");
+      const dismissBtn = container.querySelector(
+        'button[aria-label="Dismiss error"]'
+      ) as HTMLButtonElement | null;
+      expect(dismissBtn).not.toBeNull();
+      dismissBtn!.click();
+      await flush();
+
+      expect(mock.commands).toContainEqual({ type: "ui.clearError" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("App renders error banner with Retry when initial popup.getState fails and recovers on Retry", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const snap = makeSnapshot();
+      const chromeMock = {
+        runtime: {
+          connect: vi.fn(() => ({
+            onMessage: { addListener: vi.fn() },
+            onDisconnect: { addListener: vi.fn() },
+            disconnect: vi.fn(),
+          })),
+          sendMessage: vi.fn(async (raw: PopupCommand) => {
+            if (raw.type === "popup.getState") {
+              calls += 1;
+              if (calls === 1) {
+                return { ok: false, error: "Service worker unavailable" };
+              }
+            }
+            return { ok: true, data: snap };
+          }),
+        },
+        tabs: { create: vi.fn(async () => ({})) },
+      };
+      (globalThis as { chrome?: unknown }).chrome = chromeMock;
+
+      render(<App />, container);
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+
+      expect(container.textContent).toContain("Failed to Load TsProxy");
+      expect(container.textContent).toContain("Service worker unavailable");
+      expect(container.textContent).not.toContain("Loading TsProxy…");
+
+      const retryBtn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Retry"
+      ) as HTMLButtonElement | undefined;
+      expect(retryBtn).toBeDefined();
+      retryBtn!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+
+      expect(calls).toBe(2);
+      expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("SharingTab reports non-copied notice when clipboard fails and reports error on removeRemote failure", async () => {
+    const onNotice = vi.fn();
+    const onError = vi.fn();
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => { throw new Error("Denied"); }) },
+    });
+    const origExec = Object.getOwnPropertyDescriptor(document, "execCommand");
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: vi.fn(() => false),
+    });
+
+    try {
+      const snap = makeSnapshot({
+        engines: [
+          {
+            id: "local-1",
+            label: "Local IWA",
+            role: "admin",
+            connected: true,
+            authError: null,
+            status: makeStatus(),
+          },
+          {
+            id: "remote-1",
+            label: "Remote Host",
+            role: "readonly",
+            connected: false,
+            authError: null,
+            status: null,
+            port: 49999,
+            clientId: "cid-1",
+          },
+        ],
+      });
+      const chromeMock = {
+        runtime: {
+          connect: vi.fn(() => ({
+            onMessage: { addListener: vi.fn() },
+            onDisconnect: { addListener: vi.fn() },
+            disconnect: vi.fn(),
+          })),
+          sendMessage: vi.fn(async (raw: PopupCommand) => {
+            if (raw.type === "engine.adminRpc" && raw.req.method === "engine.createInvite") {
+              return {
+                ok: true,
+                data: {
+                  invite: {
+                    seq: 1,
+                    uri: "tsproxy://127.0.0.1:49999?token=abc",
+                    expiresAt: Date.now() + 300_000,
+                  },
+                },
+              };
+            }
+            if (raw.type === "engine.removeRemote") {
+              return { ok: false, error: "Remove failed" };
+            }
+            return { ok: true, data: snap };
+          }),
+        },
+        tabs: { create: vi.fn(async () => ({})) },
+      };
+      (globalThis as { chrome?: unknown }).chrome = chromeMock;
+
+      render(
+        <SharingTab
+          snapshot={snap}
+          localAdminEngine={snap.engines[0]}
+          onNotice={onNotice}
+          onError={onError}
+        />,
+        container
+      );
+      await flush();
+
+      const genBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Generate")
+      ) as HTMLButtonElement | undefined;
+      expect(genBtn).toBeDefined();
+      genBtn!.click();
+      await flush();
+
+      expect(onNotice).toHaveBeenCalledWith(
+        "Generated 5-minute single-use key. Click Copy Key to copy it."
+      );
+
+      const removeBtn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Remove"
+      ) as HTMLButtonElement | undefined;
+      expect(removeBtn).toBeDefined();
+      removeBtn!.click();
+      await flush();
+
+      expect(onError).toHaveBeenCalledWith("Remove failed");
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(navigator, "clipboard", origClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+      if (origExec) {
+        Object.defineProperty(document, "execCommand", origExec);
+      } else {
+        delete (document as { execCommand?: unknown }).execCommand;
+      }
+    }
+  });
+
+  it("App resets StatusTab peerSearch when activeEngineId changes and exposes accessibility roles/labels", async () => {
+    vi.useFakeTimers();
+    try {
+      const snap1 = makeSnapshot({
+        activeEngineId: "local-1",
+        engines: [
+          {
+            id: "local-1",
+            label: "Local IWA",
+            role: "admin",
+            connected: true,
+            authError: null,
+            status: makeStatus({
+              acceptedSubnets: ["10.0.0.0/24"],
+              peers: [
+                {
+                  id: "peer-1",
+                  hostName: "alpha",
+                  dnsName: "alpha.tail.ts.net",
+                  tailscaleIps: ["100.64.0.2"],
+                  os: "linux",
+                  online: true,
+                  exitNodeOption: false,
+                  exitNodeActive: false,
+                  primaryRoutes: ["192.168.1.0/24"],
+                },
+              ],
+            }),
+          },
+          {
+            id: "remote-1",
+            label: "Remote IWA",
+            role: "readonly",
+            connected: true,
+            authError: null,
+            status: makeStatus({ instanceId: "remote-1", label: "Remote IWA", peers: [] }),
+          },
+        ],
+      });
+      const mock = installChromeMock(snap1);
+      render(<App />, container);
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+
+      const tablist = container.querySelector('[role="tablist"]');
+      expect(tablist).not.toBeNull();
+      const tabs = container.querySelectorAll('[role="tab"]');
+      expect(tabs.length).toBe(3);
+      expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+      expect(tabs[1]?.getAttribute("aria-selected")).toBe("false");
+      expect(container.querySelector('select[aria-label="Active engine"]')).not.toBeNull();
+      expect(container.querySelector('select[aria-label="Exit node"]')).not.toBeNull();
+
+      const subnetChip = container.querySelector('button[aria-label="Copy subnet 10.0.0.0/24"]');
+      expect(subnetChip?.tagName).toBe("BUTTON");
+      const routeChip = container.querySelector('button[aria-label="Copy route 192.168.1.0/24"]');
+      expect(routeChip?.tagName).toBe("BUTTON");
+
+      const searchInput = container.querySelector(
+        'input[aria-label="Search machines or IPs"]'
+      ) as HTMLInputElement | null;
+      expect(searchInput).not.toBeNull();
+      searchInput!.value = "alpha";
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      await flush();
+      expect(searchInput!.value).toBe("alpha");
+
+      mock.pushSnapshot({ ...snap1, activeEngineId: "remote-1" });
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+
+      const nextSearch = container.querySelector(
+        'input[aria-label="Search machines or IPs"]'
+      ) as HTMLInputElement | null;
+      expect(nextSearch).not.toBeNull();
+      expect(nextSearch!.value).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("InstallGuide renders 'within 8s' and button copy chip for chrome://policy", async () => {
+    installChromeMock(makeSnapshot({ localIwaLaunchState: "not_installed" }));
+    render(
+      <InstallGuide
+        snapshot={makeSnapshot({ localIwaLaunchState: "not_installed" })}
+        onClose={vi.fn()}
+        onNotice={vi.fn()}
+        onError={vi.fn()}
+      />,
+      container
+    );
+    await flush();
+
+    expect(container.textContent).toContain("within 8s");
+    const policyBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "chrome://policy"
+    );
+    expect(policyBtn).toBeDefined();
+    expect(policyBtn?.getAttribute("type")).toBe("button");
   });
 });

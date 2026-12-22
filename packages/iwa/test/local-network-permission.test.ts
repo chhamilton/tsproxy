@@ -210,4 +210,38 @@ describe("local-network-permission", () => {
     ).toBe("prompt");
     expect(close).toHaveBeenCalledTimes(2);
   });
+
+  it("detaches previous listener on repeated start() and bounds hanging sock.close() in probe", async () => {
+    const st1 = createFakeStatus("prompt");
+    const st2 = createFakeStatus("prompt");
+    let current = st1.status;
+    const api: PermissionsLike = {
+      query: vi.fn(async () => current),
+    };
+    const onChange = vi.fn();
+    const monitor = new LocalNetworkPermissionMonitor({ permissions: api, onChange });
+
+    await monitor.start();
+    expect(st1.listenerCount()).toBe(1);
+    current = st2.status;
+    await monitor.start();
+    expect(st1.listenerCount()).toBe(0);
+    expect(st2.listenerCount()).toBe(1);
+    monitor.stop();
+
+    vi.useFakeTimers();
+    try {
+      const hangClose = vi.fn(() => new Promise<void>(() => {}));
+      const probePromise = requestLocalNetworkPermissionProbe({
+        permissions: { query: vi.fn(async () => createFakeStatus("prompt").status) },
+        factory: () => ({ opened: Promise.resolve({}), close: hangClose }),
+        isAvailable: () => true,
+      });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(await probePromise).toBe("granted");
+      expect(hangClose).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

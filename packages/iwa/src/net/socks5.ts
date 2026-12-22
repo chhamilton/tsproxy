@@ -84,6 +84,9 @@ export function parseSocks5ConnectRequest(buf: Uint8Array): ConnectParseResult {
     if (buf.length < total) return { status: "need_more" };
     const host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
     const port = (buf[8]! << 8) | buf[9]!;
+    if (port === 0) {
+      return { status: "error", replyCode: SOCKS_REP_GENERAL_FAILURE, reason: "Invalid port 0" };
+    }
     return { status: "ok", host, port, atyp, bytesConsumed: total };
   }
 
@@ -97,6 +100,9 @@ export function parseSocks5ConnectRequest(buf: Uint8Array): ConnectParseResult {
     if (buf.length < total) return { status: "need_more" };
     const host = textDecoder.decode(buf.subarray(5, 5 + len));
     const port = (buf[5 + len]! << 8) | buf[6 + len]!;
+    if (port === 0) {
+      return { status: "error", replyCode: SOCKS_REP_GENERAL_FAILURE, reason: "Invalid port 0" };
+    }
     return { status: "ok", host, port, atyp, bytesConsumed: total };
   }
 
@@ -105,6 +111,9 @@ export function parseSocks5ConnectRequest(buf: Uint8Array): ConnectParseResult {
     if (buf.length < total) return { status: "need_more" };
     const host = formatIpv6(buf.subarray(4, 20));
     const port = (buf[20]! << 8) | buf[21]!;
+    if (port === 0) {
+      return { status: "error", replyCode: SOCKS_REP_GENERAL_FAILURE, reason: "Invalid port 0" };
+    }
     return { status: "ok", host, port, atyp, bytesConsumed: total };
   }
 
@@ -268,18 +277,28 @@ export class Socks5Server {
     // Omit localPort so Direct Sockets allocates an OS ephemeral port cleanly.
     const server = new TCPServerSocket("127.0.0.1");
     this.serverSocket = server;
-    const { readable, localPort } = await server.opened;
-    if (!localPort) {
-      throw new Error("TCPServerSocket opened without localPort");
+    let opened: { readable: ReadableStream<TCPSocket>; localPort?: number };
+    try {
+      opened = await server.opened;
+      if (!opened.localPort) {
+        throw new Error("TCPServerSocket opened without localPort");
+      }
+    } catch (err) {
+      if (this.serverSocket === server) {
+        this.serverSocket = null;
+      }
+      void server.close().catch(() => {});
+      throw err;
     }
+    const { readable, localPort } = opened;
     this.running = true;
-    this.port = localPort;
+    this.port = localPort!;
     this.lastError = null;
     this.lastErrorAt = null;
     this.emitStats();
 
     this.acceptDone = this.acceptLoop(readable, server);
-    return localPort;
+    return localPort!;
   }
 
   async stop(): Promise<void> {

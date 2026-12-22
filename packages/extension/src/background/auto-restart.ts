@@ -61,6 +61,21 @@ export class AutoRestartPolicy {
     this.attempts = [];
   }
 
+  loadAttempts(raw: unknown, nowMs = Date.now()): void {
+    if (!Array.isArray(raw)) {
+      return;
+    }
+    this.attempts = raw.filter(
+      (ts): ts is number => typeof ts === "number" && Number.isFinite(ts) && ts > 0
+    );
+    this.prune(nowMs);
+  }
+
+  exportAttempts(nowMs = Date.now()): number[] {
+    this.prune(nowMs);
+    return [...this.attempts];
+  }
+
   getRecentAttemptCount(nowMs = Date.now()): number {
     this.prune(nowMs);
     return this.attempts.length;

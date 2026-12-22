@@ -538,3 +538,34 @@ func TestDNSResponseSecurityAndBlockedDialIPs(t *testing.T) {
 		t.Fatal("expected error for mismatched DNS transaction ID")
 	}
 }
+
+func TestQuerySingleTCPDNSUnblocksOnContextCancel(t *testing.T) {
+	resolver := netip.MustParseAddrPort("1.1.1.1:53")
+	fqdn := dnsname.FQDN("slow.example.")
+
+	stalledDial := func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+		client, server := net.Pipe()
+		// Drain the query bytes without responding, then wait for close.
+		go func() {
+			defer server.Close()
+			_, _ = io.Copy(io.Discard, server)
+		}()
+		return client, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err := querySingleTCPDNS(ctx, stalledDial, resolver, fqdn, dnsmessage.TypeA)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error when parent context is canceled")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected prompt unblock on context cancel, took %v", elapsed)
+	}
+}

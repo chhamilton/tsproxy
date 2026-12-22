@@ -447,6 +447,35 @@ describe("Socks5Server and DirectTcpDialer hardening", () => {
       expect(server.getPort()).toBeNull();
       expect(clientCloseSpy).toHaveBeenCalled();
       expect(serverCloseSpy).toHaveBeenCalledTimes(1);
+
+      // Port 0 rejected across IPv4, Domain, and IPv6
+      expect(
+        parseSocks5ConnectRequest(new Uint8Array([0x05, 0x01, 0x00, 0x01, 10, 0, 0, 1, 0, 0]))
+      ).toMatchObject({ status: "error", replyCode: SOCKS_REP_GENERAL_FAILURE });
+      expect(
+        parseSocks5ConnectRequest(
+          new Uint8Array([0x05, 0x01, 0x00, 0x03, 3, 97, 46, 98, 0, 0])
+        )
+      ).toMatchObject({ status: "error", replyCode: SOCKS_REP_GENERAL_FAILURE });
+      expect(
+        parseSocks5ConnectRequest(
+          new Uint8Array([0x05, 0x01, 0x00, 0x04, ...new Array(16).fill(0), 0, 0])
+        )
+      ).toMatchObject({ status: "error", replyCode: SOCKS_REP_GENERAL_FAILURE });
+
+      // Partial start() failure closes server and allows retry
+      const failedCloseSpy = vi.fn(async () => {});
+      (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = class {
+        opened = Promise.resolve({
+          localPort: 0,
+          readable: new ReadableStream<TCPSocket>(),
+        });
+        close = failedCloseSpy;
+      };
+      const badServer = new Socks5Server({ dial: async () => { throw new Error("unused"); } });
+      await expect(badServer.start()).rejects.toThrow("localPort");
+      expect(failedCloseSpy).toHaveBeenCalledTimes(1);
+      expect(badServer.getPort()).toBeNull();
     } finally {
       if (orig === undefined) {
         delete (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;

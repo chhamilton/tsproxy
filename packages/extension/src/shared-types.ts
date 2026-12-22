@@ -113,4 +113,5 @@ export type PopupCommand =
   | { type: "engine.adminRpc"; req: AdminRpcBody }
   | { type: "failClosed.recover"; action: "relaunch" | "start" | "default" | "direct" }
   | { type: "ui.setTheme"; theme: ThemePreference }
+  | { type: "ui.clearError" }
   | { type: "preflight.recheck" };

@@ -1,4 +1,5 @@
 import { LocalNetworkPermissionState } from "@tsproxy/shared";
+import { withTimeout } from "./net-utils.js";
 
 export interface PermissionStatusLike {
   readonly state: string;
@@ -85,6 +86,7 @@ export class LocalNetworkPermissionMonitor {
 
   async start(): Promise<LocalNetworkPermissionState> {
     this.stopped = false;
+    this.detach();
     const status = await queryLocalNetworkPermissionStatus(this.permissions);
     if (this.stopped) {
       return this.state;
@@ -192,7 +194,7 @@ export async function requestLocalNetworkPermissionProbe(options?: {
     return await queryLocalNetworkPermissionState(permissions);
   } finally {
     if (sock) {
-      await sock.close().catch(() => {});
+      await withTimeout(sock.close(), 500, "UDP permission probe close").catch(() => {});
     }
   }
 }

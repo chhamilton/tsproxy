@@ -60,13 +60,31 @@ export function SharingTab({
         type: "engine.adminRpc",
         req: { method: "engine.createInvite" },
       });
-      await writeClipboardText(res.invite.uri).catch(() => {});
+      let copied = false;
+      try {
+        await writeClipboardText(res.invite.uri);
+        copied = true;
+      } catch {
+        copied = false;
+      }
       setNowMs(Date.now());
-      onNotice("Generated and copied 5-minute single-use key.");
+      onNotice(
+        copied
+          ? "Generated and copied 5-minute single-use key."
+          : "Generated 5-minute single-use key. Click Copy Key to copy it."
+      );
     } catch (err) {
       onError((err as Error).message);
     } finally {
       setGeneratingKey(false);
+    }
+  };
+
+  const handleRemoveRemote = async (engineId: string) => {
+    try {
+      await sendCommand({ type: "engine.removeRemote", engineId });
+    } catch (err) {
+      onError((err as Error).message);
     }
   };
 
@@ -215,9 +233,12 @@ export function SharingTab({
       <div class="card">
         <div class="card-title">Connect to Another Profile&apos;s IWA</div>
         <div class="field">
-          <span class="field-label">Client Name for This Profile (sent to remote host)</span>
+          <label class="field-label" htmlFor="sharing-profile-label">
+            Client Name for This Profile (sent to remote host)
+          </label>
           <div class="row">
             <input
+              id="sharing-profile-label"
               class="input"
               type="text"
               placeholder="e.g. Work Profile"
@@ -237,8 +258,11 @@ export function SharingTab({
 
         <form onSubmit={(e) => void handleImport(e)} style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
           <div class="field">
-            <span class="field-label">Paste Client Key (tsproxy://v2/…)</span>
+            <label class="field-label" htmlFor="sharing-import-uri">
+              Paste Client Key (tsproxy://v2/…)
+            </label>
             <input
+              id="sharing-import-uri"
               class="input mono"
               type="text"
               autoComplete="off"
@@ -252,6 +276,7 @@ export function SharingTab({
             <input
               class="input"
               type="text"
+              aria-label="Custom engine nickname"
               placeholder="Custom nickname (optional)"
               value={importLabel}
               onInput={(e) => setImportLabel((e.currentTarget as HTMLInputElement).value)}
@@ -291,7 +316,7 @@ export function SharingTab({
                 <button
                   type="button"
                   class="btn btn-sm btn-danger"
-                  onClick={() => void sendCommand({ type: "engine.removeRemote", engineId: eng.id })}
+                  onClick={() => void handleRemoveRemote(eng.id)}
                 >
                   Remove
                 </button>

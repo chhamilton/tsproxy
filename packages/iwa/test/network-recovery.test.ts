@@ -294,6 +294,37 @@ describe("NetworkRecoveryScheduler", () => {
       { reason: "third", forceReset: true },
     ]);
 
+    // Queued offline clears forceReset from an earlier queued online, and queued refresh error resolves null without failing first caller
+    const callsErr: { reason: string; forceReset: boolean }[] = [];
+    let releaseFirstErr!: (r: NetworkRefreshResult) => void;
+    const errScheduler = new NetworkRecoveryScheduler({
+      refresh: vi.fn((reason: string, forceReset: boolean) => {
+        callsErr.push({ reason, forceReset });
+        if (callsErr.length === 1) {
+          return new Promise<NetworkRefreshResult>((r) => {
+            releaseFirstErr = r;
+          });
+        }
+        return Promise.reject(new Error("boom"));
+      }),
+      isRunning: () => true,
+      pollIntervalMs: 0,
+    });
+    const f1 = errScheduler.triggerImmediate("first", false);
+    const f2 = errScheduler.triggerImmediate("online", true);
+    const f3 = errScheduler.triggerImmediate("offline", false);
+    releaseFirstErr({ changed: false, hasIP: true, resetRan: false, healthy: true });
+    expect(await Promise.all([f1, f2, f3])).toEqual([
+      { changed: false, hasIP: true, resetRan: false, healthy: true },
+      null,
+      null,
+    ]);
+    expect(callsErr).toEqual([
+      { reason: "first", forceReset: false },
+      { reason: "offline", forceReset: false },
+    ]);
+    errScheduler.stop();
+
     // stop() while queued resolves pending waiter with null
     const calls2: { reason: string; forceReset: boolean }[] = [];
     let release2!: (r: NetworkRefreshResult) => void;

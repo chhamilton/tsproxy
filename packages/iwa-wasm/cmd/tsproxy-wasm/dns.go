@@ -336,6 +336,10 @@ func querySingleTCPDNS(
 		return nil, err
 	}
 	defer conn.Close()
+	stopClose := context.AfterFunc(dialCtx, func() {
+		_ = conn.Close()
+	})
+	defer stopClose()
 
 	if deadline, ok := dialCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)

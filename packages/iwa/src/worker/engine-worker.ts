@@ -78,6 +78,7 @@ let udpProbeError: string | null = null;
 let localNetworkPermission: LocalNetworkPermissionState = "unknown";
 let networkOffline = typeof navigator !== "undefined" && navigator.onLine === false;
 let pendingUdpUpgrade = false;
+let storeInitialized = false;
 let isShuttingDown = false;
 let wasmRuntimeLoadPromise: Promise<void> | null = null;
 let networkListenersAttached = false;
@@ -120,9 +121,10 @@ const networkRecovery = new NetworkRecoveryScheduler({
         return null;
       }
       const res = JSON.parse(raw) as NetworkRefreshResult;
-      if (reason === "offline" || !res.hasIP) {
+      const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+      if (reason === "offline" || browserOffline || (!res.hasIP && !res.healthy)) {
         setNetworkOffline(true);
-      } else if (res.hasIP && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+      } else if (res.hasIP || res.healthy) {
         setNetworkOffline(false);
       }
       return res;
@@ -168,17 +170,18 @@ function postInbound(msg: WorkerOutbound): void {
 function readClockStats(): ClockStats | undefined {
   if (!clockSab) return undefined;
   const i32 = new Int32Array(clockSab, 0, 4);
-  const f64 = new Float64Array(clockSab, 16, 2);
+  const i64 = new BigInt64Array(clockSab, 16, 2);
+  const lastTick = Number(Atomics.load(i64, 0));
   return {
     ticks: Atomics.load(i32, 1),
     maxDriftMs: Atomics.load(i32, 2),
-    lastTickAt: f64[0] || Date.now(),
+    lastTickAt: lastTick || Date.now(),
   };
 }
 
 function handleLocalNetworkPermissionUpdate(next: LocalNetworkPermissionState): void {
   localNetworkPermission = next;
-  if (isShuttingDown) {
+  if (isShuttingDown || !storeInitialized) {
     return;
   }
   const directUdpPref = store.getState().prefs.directUdp ?? true;
@@ -517,6 +520,7 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
 async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promise<void> {
   clockSab = msg.clockSab;
   const st = await store.init();
+  storeInitialized = true;
   syncedProxyMode = st.lastProxyMode;
   syncedFailClosed = false;
 
@@ -620,7 +624,10 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
     }
   }
 
-  localNetworkPermission = await localNetPermMonitor.start();
+  const monitoredPerm = await localNetPermMonitor.start();
+  if (monitoredPerm !== "unknown" || localNetworkPermission === "unknown") {
+    localNetworkPermission = monitoredPerm;
+  }
 
   // Announce immediately so the extension launch handshake completes well within its timeout
   // while Go/WASM loads and initializes asynchronously.
@@ -800,17 +807,25 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
                 excludePorts,
               });
             } catch (err) {
-              if (allowFallback) {
-                await store.updateSshRelayConfig({ enabled: true });
-              }
+              sshRelayServer.setEnabledState(cur.enabled);
               broadcastAll();
               throw err;
             }
           }
-          const updated = await store.updateSshRelayConfig({
-            enabled: true,
-            port: boundPort,
-          });
+          let updated;
+          try {
+            updated = await store.updateSshRelayConfig({
+              enabled: true,
+              port: boundPort,
+            });
+          } catch (err) {
+            if (!cur.enabled && sshRelayServer) {
+              sshRelayServer.setEnabledState(false);
+              await sshRelayServer.stop().catch(() => {});
+            }
+            broadcastAll();
+            throw err;
+          }
           broadcastAll();
           result = { config: updated, diag: sshRelayServer?.getDiagnostics() };
         } else {

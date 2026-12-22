@@ -9,6 +9,7 @@ import {
   toBase64Url,
 } from "@tsproxy/shared";
 import { FAIL_CLOSED_NOTIF_ID } from "../src/background/fail-closed-manager.js";
+import { FAIL_CLOSED_NOTIFIER_STORAGE_KEY } from "../src/background/fail-closed-notifier.js";
 import { KEEPALIVE_ALARM_NAME, ProxyController } from "../src/background/proxy-controller.js";
 
 const TEST_IWA_ORIGIN = "isolated-app://testbundleid";
@@ -175,6 +176,7 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
 
     for (const fn of onConnectListeners) fn(port);
     return {
+      port,
       posted,
       emit(msg: AdminPortInbound) {
         for (const fn of msgListeners) fn(msg);
@@ -196,6 +198,7 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
   return {
     chromeMock,
     storageLocal,
+    storageSession,
     alarmsCreate,
     alarmsClear,
     windowsCreate,
@@ -1272,7 +1275,12 @@ describe("ProxyController lifecycle hardening", () => {
     await flush();
     expect(env.windowsCreate).toHaveBeenCalledTimes(1);
     expect(env.chromeMock.windows.update).toHaveBeenCalledWith(200, { state: "minimized" });
-    expect(onCreatedListeners.length).toBe(0);
+    // Top-level MV3 listener stays registered, and a second onCreated event does not relaunch.
+    expect(onCreatedListeners.length).toBe(1);
+    onCreatedListeners[0]!({ id: 2 } as chrome.windows.Window);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flush();
+    expect(env.windowsCreate).toHaveBeenCalledTimes(1);
   });
 
   it("holds fail-closed toast indefinitely while zero windows exist at boot, starts fresh 12s grace on first window, and fires if unrecovered", async () => {
@@ -1694,5 +1702,401 @@ describe("ProxyController lifecycle hardening", () => {
     await flush();
     expect(env.chromeMock.proxy.settings.set).toHaveBeenCalledTimes(1);
     expect(wsInstances.length).toBeGreaterThanOrEqual(0);
+  });
+
+  it("restores autoRestartAttempts, startupDeferredReason, and failClosedNotifierState across SW wake", async () => {
+    const now = Date.now();
+    const onCreatedListeners: Array<(win: chrome.windows.Window) => void> = [];
+    const env = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    env.storageSession.set("autoRestartAttempts", [now - 5_000, now - 4_000, now - 3_000]);
+    env.storageSession.set("startupDeferredReason", "Engine offline before SW sleep");
+    env.storageSession.set("failClosedAlert", {
+      active: true,
+      reason: "Engine offline before SW sleep",
+      targetMode: "tailnet",
+      at: now - 10_000,
+    });
+    env.storageSession.set(FAIL_CLOSED_NOTIFIER_STORAGE_KEY, {
+      shown: true,
+      shownSpec: {
+        message: "Engine offline before SW sleep. Targeted traffic is blocked.",
+        primaryAction: "relaunch",
+        hasLocalEngine: true,
+        updateKey: "default:Engine offline before SW sleep",
+      },
+      lastAlertAt: now - 10_000,
+    });
+    (globalThis as { chrome?: unknown }).chrome = {
+      ...env.chromeMock,
+      windows: {
+        ...env.chromeMock.windows,
+        getAll: vi.fn(async () => [] as chrome.windows.Window[]),
+        onCreated: {
+          addListener: (fn: (win: chrome.windows.Window) => void) => {
+            onCreatedListeners.push(fn);
+          },
+          removeListener: (fn: (win: chrome.windows.Window) => void) => {
+            const idx = onCreatedListeners.indexOf(fn);
+            if (idx >= 0) onCreatedListeners.splice(idx, 1);
+          },
+        },
+      },
+    };
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    // Already-shown persisted notification should not be re-created on wake.
+    expect(env.chromeMock.notifications.create).not.toHaveBeenCalled();
+    expect(onCreatedListeners.length).toBe(1);
+
+    // Firing windows.onCreated consumes restored startupDeferredReason and hits exhausted autoRestartAttempts.
+    onCreatedListeners[0]!({ id: 1 } as chrome.windows.Window);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flush();
+
+    expect(env.windowsCreate).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().localAutoRestart?.status).toBe("exhausted");
+    expect(env.storageSession.has("startupDeferredReason")).toBe(false);
+    // Escalates persisted notification to exhausted copy via specChanged(updateKey).
+    expect(env.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+    const notifOpts = env.chromeMock.notifications.create.mock.calls[0]?.[1] as {
+      message?: string;
+    };
+    expect(notifOpts.message).toContain("Automatic recovery paused after 3 crashes");
+
+    // Verify fresh controller also relaunches on windows.onCreated when attempts are not exhausted.
+    const env2 = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    const onCreated2: Array<(win: chrome.windows.Window) => void> = [];
+    env2.storageSession.set("startupDeferredReason", "Deferred across wake");
+    (globalThis as { chrome?: unknown }).chrome = {
+      ...env2.chromeMock,
+      windows: {
+        ...env2.chromeMock.windows,
+        getAll: vi.fn(async () => [] as chrome.windows.Window[]),
+        onCreated: {
+          addListener: (fn: (win: chrome.windows.Window) => void) => {
+            onCreated2.push(fn);
+          },
+          removeListener: vi.fn(),
+        },
+      },
+    };
+    const controller2 = new ProxyController();
+    await controller2.handleCommand({ type: "popup.getState" });
+    onCreated2[0]!({ id: 10 } as chrome.windows.Window);
+    await vi.advanceTimersByTimeAsync(2_500);
+    await flush();
+    expect(env2.windowsCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds localEngineBooting grace to 5s on ANNOUNCE(Stopped) before switching notification to Start Engine", async () => {
+    const env = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    // Activate fail-closed (via 3s wake timer).
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flush();
+    expect(controller.getSnapshot().failClosedAlert?.active).toBe(true);
+
+    // Local IWA announces Stopped (e.g. cold boot before Go/WASM enters Starting).
+    const iwa = env.connectLocalIwa(70);
+    iwa.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Stopped", socksPort: null }),
+    });
+    await flush();
+
+    // During the 5s boot grace, notification stays suppressed (not "Start Engine" yet).
+    expect(env.chromeMock.notifications.create).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    await flush();
+    expect(env.chromeMock.notifications.create).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(env.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+    const notifOpts = env.chromeMock.notifications.create.mock.calls[0]?.[1] as {
+      buttons?: Array<{ title: string }>;
+      message?: string;
+    };
+    expect(notifOpts.buttons?.[0]?.title).toBe("Start Engine");
+    expect(notifOpts.message).toContain("paused");
+
+    // Also verify ANNOUNCE(Starting) -> STATUS_UPDATE(Stopped) starts a single non-extended 5s grace
+    // and recovers cleanly with 0 toasts when Running arrives within 5s.
+    const env2 = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    (globalThis as { chrome?: unknown }).chrome = env2.chromeMock;
+    const c2 = new ProxyController();
+    await c2.handleCommand({ type: "popup.getState" });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flush();
+    expect(c2.getSnapshot().failClosedAlert?.active).toBe(true);
+
+    const iwa2 = env2.connectLocalIwa(71);
+    iwa2.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Starting", socksPort: null }),
+    });
+    await flush();
+    iwa2.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Stopped", socksPort: null }),
+    });
+    await flush();
+    await vi.advanceTimersByTimeAsync(2_000);
+    // Second Stopped heartbeat must not extend the 5s grace timer.
+    iwa2.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Stopped", socksPort: null }),
+    });
+    await flush();
+    expect(env2.chromeMock.notifications.create).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(2_999);
+    await flush();
+    expect(env2.chromeMock.notifications.create).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(env2.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+    const notifOpts2 = env2.chromeMock.notifications.create.mock.calls[0]?.[1] as {
+      buttons?: Array<{ title: string }>;
+    };
+    expect(notifOpts2.buttons?.[0]?.title).toBe("Start Engine");
+
+    // Third controller: ANNOUNCE(Starting) -> STATUS_UPDATE(Stopped) -> Running within 5s -> 0 toasts.
+    const env3 = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    (globalThis as { chrome?: unknown }).chrome = env3.chromeMock;
+    const c3 = new ProxyController();
+    await c3.handleCommand({ type: "popup.getState" });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flush();
+    const iwa3 = env3.connectLocalIwa(72);
+    iwa3.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Starting", socksPort: null }),
+    });
+    await flush();
+    iwa3.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Stopped", socksPort: null }),
+    });
+    await flush();
+    await vi.advanceTimersByTimeAsync(1_500);
+    iwa3.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Running", socksPort: 41234 }),
+    });
+    await flush();
+    expect(env3.chromeMock.notifications.create).not.toHaveBeenCalled();
+  });
+
+  it("holds pendingTailnetAutoSwitch until engine reaches Running with valid socksPort", async () => {
+    const env = createControllerEnv({
+      proxyMode: "default",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+
+    await controller.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("default");
+    expect(env.windowsCreate).toHaveBeenCalledTimes(1);
+
+    const iwa = env.connectLocalIwa(200);
+    iwa.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Stopped", socksPort: null }),
+    });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("default");
+    expect(controller.getSnapshot().failClosedAlert).toBeNull();
+
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Starting", socksPort: null }),
+    });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("default");
+    expect(controller.getSnapshot().failClosedAlert).toBeNull();
+
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Running", socksPort: 41234 }),
+    });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("tailnet");
+    expect(controller.getSnapshot().failClosedAlert).toBeNull();
+  });
+
+  it("handles ui.clearError, pendingOpenLoginUrl reset on RPC error, notification button RPC error, and preflight coalescing", async () => {
+    const env = createControllerEnv({
+      proxyMode: "tailnet",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {},
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+
+    // 1. ui.clearError clears lastError and broadcasts to popup ports
+    const postedToPopup: unknown[] = [];
+    const popupPort = {
+      name: "popup",
+      onMessage: { addListener: vi.fn() },
+      onDisconnect: { addListener: vi.fn() },
+      postMessage: (m: unknown) => postedToPopup.push(m),
+    } as unknown as chrome.runtime.Port;
+    controller.attachPopupPort(popupPort);
+    await flush();
+
+    // Advance past 250ms coalesce window, then fire attachPopupPort + popup.getState simultaneously.
+    await vi.advanceTimersByTimeAsync(300);
+    env.chromeMock.proxy.settings.get.mockClear();
+    const popupPort2 = {
+      name: "popup",
+      onMessage: { addListener: vi.fn() },
+      onDisconnect: { addListener: vi.fn() },
+      postMessage: vi.fn(),
+    } as unknown as chrome.runtime.Port;
+    controller.attachPopupPort(popupPort2);
+    const getStatePromise = controller.handleCommand({ type: "popup.getState" });
+    await getStatePromise;
+    await flush();
+    expect(env.chromeMock.proxy.settings.get).toHaveBeenCalledTimes(1);
+
+    // After >250ms, a new popup.getState probes again.
+    await vi.advanceTimersByTimeAsync(300);
+    await controller.handleCommand({ type: "popup.getState" });
+    expect(env.chromeMock.proxy.settings.get).toHaveBeenCalledTimes(2);
+
+    // Trigger an error via proxy.setMode in a disconnected state, then clear via ui.clearError.
+    await controller.handleCommand({ type: "proxy.setMode", mode: "exit_node" });
+    expect(controller.getSnapshot().lastError).toBeTruthy();
+    postedToPopup.length = 0;
+    await controller.handleCommand({ type: "ui.clearError" });
+    expect(controller.getSnapshot().lastError).toBeNull();
+    expect(postedToPopup.length).toBeGreaterThanOrEqual(1);
+
+    // 2. Connect local IWA, reject engine.login RPC, verify browseToUrl does not auto-open tab.
+    const iwa = env.connectLocalIwa(88);
+    iwa.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Running", socksPort: 41234 }),
+    });
+    await flush();
+
+    const respondNextRpcWithError = (reqId: string, error: string) => {
+      iwa.emit({ type: "RPC_RESPONSE", reqId, ok: false, error });
+    };
+    const origPost = iwa.port.postMessage;
+    iwa.port.postMessage = vi.fn((msg: unknown) => {
+      origPost(msg);
+      const m = msg as { type?: string; req?: { reqId?: string; method?: string } };
+      if (m.type === "RPC_REQUEST" && m.req?.reqId && m.req.method === "engine.login") {
+        queueMicrotask(() => respondNextRpcWithError(m.req!.reqId!, "login RPC failed"));
+      } else if (m.type === "RPC_REQUEST" && m.req?.reqId && m.req.method === "engine.up") {
+        queueMicrotask(() => respondNextRpcWithError(m.req!.reqId!, "up RPC failed"));
+      }
+    });
+
+    await expect(
+      controller.handleCommand({ type: "engine.adminRpc", req: { method: "engine.login" } })
+    ).rejects.toThrow("login RPC failed");
+
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({
+        instanceId: "local-inst-1",
+        backendState: "NeedsLogin",
+        browseToUrl: "https://login.tailscale.com/a/deadbeef",
+        socksPort: null,
+      }),
+    });
+    await flush();
+    expect(env.chromeMock.tabs.create).not.toHaveBeenCalled();
+
+    // 3. Pause engine so fail-closed shows "Start Engine", click notification btn 0, reject engine.up.
+    iwa.emit({
+      type: "STATUS_UPDATE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Stopped", socksPort: null }),
+    });
+    await flush();
+    env.emitNotificationClick(FAIL_CLOSED_NOTIF_ID, 0);
+    await flush();
+    expect(controller.getSnapshot().lastError).toContain("up RPC failed");
   });
 });

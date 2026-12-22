@@ -154,7 +154,7 @@ export class NetworkRecoveryScheduler {
       return new Promise<NetworkRefreshResult | null>((resolve) => {
         if (this.queued) {
           this.queued.reason = reason;
-          this.queued.forceReset = forceReset || this.queued.forceReset;
+          this.queued.forceReset = reason === "offline" ? false : forceReset || this.queued.forceReset;
           this.queued.waiters.push(resolve);
         } else {
           this.queued = {
@@ -178,6 +178,8 @@ export class NetworkRecoveryScheduler {
         let nextResult: NetworkRefreshResult | null = null;
         try {
           nextResult = await this.opts.refresh(next.reason, next.forceReset);
+        } catch {
+          nextResult = null;
         } finally {
           for (const resolve of next.waiters) {
             resolve(nextResult);

@@ -34,20 +34,44 @@ export function App() {
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const prevLaunchState = useRef<LocalIwaLaunchState>("idle");
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  const loadSnapshot = () => {
+    setErrorMsg(null);
+    void sendCommand<ExtensionStateSnapshot>({ type: "popup.getState" })
+      .then((s) => {
+        if (mountedRef.current) {
+          setSnapshot(s);
+        }
+      })
+      .catch((err) => {
+        if (mountedRef.current) {
+          setErrorMsg((err as Error).message || "Failed to load extension state");
+        }
+      });
+  };
 
   useEffect(() => {
+    mountedRef.current = true;
+    let cancelled = false;
     const port = chrome.runtime.connect({ name: "popup" });
     port.onMessage.addListener((raw: unknown) => {
+      if (cancelled) return;
       const msg = raw as { type?: string; state?: ExtensionStateSnapshot };
       if (msg?.type === "STATE_SNAPSHOT" && msg.state) {
         setSnapshot(msg.state);
       }
     });
-    void sendCommand<ExtensionStateSnapshot>({ type: "popup.getState" })
-      .then((s) => setSnapshot(s))
-      .catch((err) => setErrorMsg((err as Error).message));
+    loadSnapshot();
 
     return () => {
+      cancelled = true;
+      mountedRef.current = false;
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
       try {
         port.disconnect();
       } catch {
@@ -91,13 +115,35 @@ export function App() {
   const flashNotice = (msg: string) => {
     setNotice(msg);
     setErrorMsg(null);
-    setTimeout(() => setNotice((cur) => (cur === msg ? null : cur)), 3000);
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null;
+      if (mountedRef.current) {
+        setNotice((cur) => (cur === msg ? null : cur));
+      }
+    }, 3000);
   };
 
   if (!snapshot) {
     return (
       <div class="app" style={{ padding: "16px" }}>
-        <div class="muted">Loading TsProxy…</div>
+        {errorMsg ? (
+          <div class="banner banner-danger banner-card" role="alert">
+            <div class="banner-title">
+              <span>Failed to Load TsProxy</span>
+            </div>
+            <div>{errorMsg}</div>
+            <div class="banner-actions">
+              <button type="button" class="btn btn-sm btn-primary" onClick={loadSnapshot}>
+                Retry
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div class="muted">Loading TsProxy…</div>
+        )}
       </div>
     );
   }
@@ -148,10 +194,36 @@ export function App() {
     }
   };
 
+  const handleDismissError = () => {
+    setErrorMsg(null);
+    if (snapshot.lastError) {
+      void sendCommand<ExtensionStateSnapshot>({ type: "ui.clearError" })
+        .then((next) => {
+          if (mountedRef.current) {
+            setSnapshot(next);
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
   const handleCloseInstallGuide = () => {
     setShowInstallGuide(false);
     if (snapshot.localIwaLaunchState === "not_installed") {
-      void sendCommand({ type: "engine.clearLaunchState" });
+      void sendCommand({ type: "engine.clearLaunchState" }).catch(() => {});
+    }
+  };
+
+  const handleHeaderLocalAction = async (cmd: { type: "engine.minimizeLocal" } | { type: "engine.launchLocal" }) => {
+    try {
+      const res = (await sendCommand<{ ok?: boolean; error?: string }>(cmd)) as
+        | { ok?: boolean; error?: string }
+        | undefined;
+      if (res && res.ok === false && res.error) {
+        setErrorMsg(res.error);
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message || String(err));
     }
   };
 
@@ -198,7 +270,7 @@ export function App() {
   return (
     <div class="app">
       {snapshot.failClosedAlert?.active && (
-        <div class="banner banner-danger">
+        <div class="banner banner-danger" role="alert">
           <div class="banner-title">
             <span>FAIL-CLOSED: Targeted Traffic Blocked</span>
           </div>
@@ -259,7 +331,7 @@ export function App() {
       )}
 
       {!preflight.canControlProxy && preflight.proxyStatus === "error" && (
-        <div class="banner banner-danger">
+        <div class="banner banner-danger" role="alert">
           <div class="banner-title">
             {preflight.proxyLevelOfControl === "not_controllable"
               ? "Proxy Locked by Enterprise Policy"
@@ -313,10 +385,15 @@ export function App() {
       )}
 
       {displayedError && (
-        <div class="banner banner-danger">
+        <div class="banner banner-danger" role="alert">
           <div class="banner-title">
             <span>Error</span>
-            <button type="button" class="btn btn-sm" onClick={() => setErrorMsg(null)}>
+            <button
+              type="button"
+              class="btn btn-sm"
+              aria-label="Dismiss error"
+              onClick={handleDismissError}
+            >
               ×
             </button>
           </div>
@@ -325,7 +402,7 @@ export function App() {
       )}
 
       {notice && (
-        <div class="banner banner-notice">
+        <div class="banner banner-notice" role="status">
           <div>{notice}</div>
         </div>
       )}
@@ -334,6 +411,7 @@ export function App() {
         <div class="header-top">
           <select
             class="engine-select"
+            aria-label="Active engine"
             value={activeEngine?.id ?? ""}
             onChange={(e) => void handleEngineChange((e.currentTarget as HTMLSelectElement).value)}
           >
@@ -362,7 +440,7 @@ export function App() {
             <button
               type="button"
               class="btn btn-sm"
-              onClick={() => void sendCommand({ type: "engine.minimizeLocal" })}
+              onClick={() => void handleHeaderLocalAction({ type: "engine.minimizeLocal" })}
               title="Minimize IWA window"
             >
               Minimize IWA
@@ -375,7 +453,7 @@ export function App() {
             <button
               type="button"
               class="btn btn-sm btn-primary"
-              onClick={() => void sendCommand({ type: "engine.launchLocal" })}
+              onClick={() => void handleHeaderLocalAction({ type: "engine.launchLocal" })}
             >
               Launch IWA
             </button>
@@ -390,7 +468,7 @@ export function App() {
           )}
         </div>
 
-        <div class="mode-bar">
+        <div class="mode-bar" role="group" aria-label="Proxy mode">
           {MODES.map((m) => {
             const isProxyBlocked = m.id !== "default" && !preflight.canControlProxy;
             const isExitBlocked = m.id === "exit_node" && !exitNodeReady;
@@ -413,6 +491,7 @@ export function App() {
                     ? `mode-btn mode-${m.id} active`
                     : `mode-btn mode-${m.id}`
                 }
+                aria-pressed={snapshot.proxyMode === m.id}
                 disabled={disabled}
                 title={title}
                 onClick={() => void handleModeClick(m.id)}
@@ -451,9 +530,11 @@ export function App() {
         )}
       </header>
 
-      <nav class="tabs">
+      <nav class="tabs" role="tablist" aria-label="TsProxy sections">
         <button
           type="button"
+          role="tab"
+          aria-selected={!showInstallGuide && tab === "status"}
           class={!showInstallGuide && tab === "status" ? "tab-btn active" : "tab-btn"}
           onClick={() => selectTab("status")}
         >
@@ -461,6 +542,8 @@ export function App() {
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={!showInstallGuide && tab === "sharing"}
           class={!showInstallGuide && tab === "sharing" ? "tab-btn active" : "tab-btn"}
           onClick={() => selectTab("sharing")}
         >
@@ -468,6 +551,8 @@ export function App() {
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={!showInstallGuide && tab === "settings"}
           class={!showInstallGuide && tab === "settings" ? "tab-btn active" : "tab-btn"}
           onClick={() => selectTab("settings")}
         >
@@ -487,6 +572,7 @@ export function App() {
           <>
             {tab === "status" && (
               <StatusTab
+                key={activeEngine?.id ?? "none"}
                 engine={activeEngine}
                 localIwaKnownInstalled={snapshot.localIwaKnownInstalled}
                 localIwaLaunchState={snapshot.localIwaLaunchState}

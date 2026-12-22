@@ -40,12 +40,19 @@ export class FailClosedManager {
   }
 
   notifyFailOpen(reason: string): void {
-    chrome.notifications.create(FAIL_OPEN_NOTIF_ID, {
-      type: "basic",
-      iconUrl: "icons/icon-128.png",
-      title: "TsProxy: Reverted to Default Proxy",
-      message: `${reason}. Fail-open policy restored default browser proxy.`,
-    });
+    try {
+      const p = chrome.notifications.create(FAIL_OPEN_NOTIF_ID, {
+        type: "basic",
+        iconUrl: "icons/icon-128.png",
+        title: "TsProxy: Reverted to Default Proxy",
+        message: `${reason}. Fail-open policy restored default browser proxy.`,
+      }) as unknown as Promise<unknown> | undefined;
+      if (p && typeof p.catch === "function") {
+        void p.catch(() => {});
+      }
+    } catch {
+      // Ignore notification errors in restricted/mock environments
+    }
   }
 
   async clear(): Promise<void> {

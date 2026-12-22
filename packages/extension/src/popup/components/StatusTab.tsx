@@ -96,6 +96,21 @@ export function StatusTab({
     }
   };
 
+  const handleLocalAction = async (
+    cmd: { type: "engine.launchLocal" } | { type: "engine.focusLocal"; requestLocalNetworkPermission?: boolean }
+  ) => {
+    try {
+      const res = (await sendCommand<{ ok?: boolean; error?: string }>(cmd)) as
+        | { ok?: boolean; error?: string }
+        | undefined;
+      if (res && res.ok === false && res.error) {
+        onError(res.error);
+      }
+    } catch (err) {
+      onError((err as Error).message || String(err));
+    }
+  };
+
   const handleToggleUp = () => {
     if (!isAdmin) return;
     if (st?.backendState === "Running") {
@@ -203,7 +218,7 @@ export function StatusTab({
               <button
                 type="button"
                 class="btn btn-primary"
-                onClick={() => void sendCommand({ type: "engine.launchLocal" })}
+                onClick={() => void handleLocalAction({ type: "engine.launchLocal" })}
               >
                 Launch Engine
               </button>
@@ -330,7 +345,7 @@ export function StatusTab({
                 type="button"
                 class="btn btn-sm btn-primary"
                 onClick={() =>
-                  void sendCommand({
+                  void handleLocalAction({
                     type: "engine.focusLocal",
                     requestLocalNetworkPermission: true,
                   })
@@ -342,7 +357,7 @@ export function StatusTab({
               <button
                 type="button"
                 class="btn btn-sm"
-                onClick={() => void sendCommand({ type: "engine.focusLocal" })}
+                onClick={() => void handleLocalAction({ type: "engine.focusLocal" })}
               >
                 Open Engine Window
               </button>
@@ -351,7 +366,7 @@ export function StatusTab({
                 type="button"
                 class="btn btn-sm"
                 onClick={() =>
-                  void sendCommand({
+                  void handleLocalAction({
                     type: "engine.focusLocal",
                     requestLocalNetworkPermission: true,
                   })
@@ -508,6 +523,7 @@ export function StatusTab({
               <input
                 class="input mono"
                 type="password"
+                aria-label="Pre-auth key"
                 autoComplete="off"
                 spellcheck={false}
                 placeholder="tskey-auth-..."
@@ -566,13 +582,16 @@ export function StatusTab({
           </div>
           <div class="chip-row">
             {st.acceptedSubnets.map((cidr) => (
-              <span
+              <button
                 key={cidr}
+                type="button"
                 class="pill mono copyable"
+                title={`Copy subnet ${cidr}`}
+                aria-label={`Copy subnet ${cidr}`}
                 onClick={() => copyText(cidr, cidr)}
               >
                 {cidr}
-              </span>
+              </button>
             ))}
           </div>
         </div>
@@ -587,6 +606,7 @@ export function StatusTab({
           <>
             <select
               class="engine-select"
+              aria-label="Exit node"
               value={st.prefs.exitNodeId ?? ""}
               onChange={(e) => handleSetExitNode((e.currentTarget as HTMLSelectElement).value)}
             >
@@ -625,6 +645,7 @@ export function StatusTab({
         <input
           class="input"
           type="text"
+          aria-label="Search machines or IPs"
           placeholder="Search machines or IPs…"
           value={peerSearch}
           onInput={(e) => setPeerSearch((e.currentTarget as HTMLInputElement).value)}
@@ -696,13 +717,16 @@ export function StatusTab({
                 {(peer.primaryRoutes.length > 0 || (peer.tags && peer.tags.length > 0)) && (
                   <div class="chip-row">
                     {peer.primaryRoutes.map((route) => (
-                      <span
+                      <button
                         key={route}
+                        type="button"
                         class="chip-xs mono copyable"
+                        title={`Copy route ${route}`}
+                        aria-label={`Copy route ${route}`}
                         onClick={() => copyText(route, route)}
                       >
                         {route}
-                      </span>
+                      </button>
                     ))}
                     {(peer.tags ?? []).map((tag) => (
                       <span key={tag} class="chip-xs mono">

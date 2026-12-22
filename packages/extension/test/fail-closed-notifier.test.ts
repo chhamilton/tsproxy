@@ -302,4 +302,83 @@ describe("FailClosedNotifier", () => {
     expect(notifier.resolveNotificationAction(0, true)).toBe("default");
     expect(notifier.resolveNotificationAction(1, true)).toBe("direct");
   });
+
+  it("updates shown notification on spec/action escalation, skips 1s countdown re-shows, supports custom maxAttempts, persists across wake, and catches notification rejections", async () => {
+    const sessionStore = new Map<string, unknown>();
+    const notifCreate = vi.fn(() => Promise.reject(new Error("notif rejected")));
+    const notifClear = vi.fn(() => Promise.reject(new Error("clear rejected")));
+    (globalThis as { chrome?: unknown }).chrome = {
+      notifications: { create: notifCreate, clear: notifClear },
+      storage: {
+        session: {
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(obj)) sessionStore.set(k, structuredClone(v));
+          }),
+          remove: vi.fn(async (keys: string[]) => {
+            for (const k of keys) sessionStore.delete(k);
+          }),
+        },
+      },
+    };
+
+    // Custom maxAttempts: 2 warns immediately on attempt #2
+    const planMax2 = deriveFailClosedNotification(
+      makeCtx({
+        autoRestart: { status: "scheduled", attempt: 2, maxAttempts: 2, retryAt: 105_000 },
+        nowMs: 100_000,
+      })
+    );
+    expect(planMax2.kind).toBe("immediate");
+
+    const notifier = new FailClosedNotifier();
+    const pSched10 = deriveFailClosedNotification(
+      makeCtx({
+        autoRestart: { status: "scheduled", attempt: 3, maxAttempts: 3, retryAt: 110_000 },
+        nowMs: 100_000,
+      })
+    );
+    const pSched9 = deriveFailClosedNotification(
+      makeCtx({
+        autoRestart: { status: "scheduled", attempt: 3, maxAttempts: 3, retryAt: 110_000 },
+        nowMs: 101_000,
+      })
+    );
+    const pRelaunch = deriveFailClosedNotification(
+      makeCtx({
+        autoRestart: { status: "relaunching", attempt: 3, maxAttempts: 3, retryAt: null },
+      })
+    );
+    const pExhausted = deriveFailClosedNotification(
+      makeCtx({
+        autoRestart: { status: "exhausted", attempt: 3, maxAttempts: 3, retryAt: null },
+      })
+    );
+    const pPaused = deriveFailClosedNotification(makeCtx({ localEnginePaused: true }));
+
+    notifier.sync(pSched10);
+    expect(notifCreate).toHaveBeenCalledTimes(1);
+
+    // 1s countdown tick with same updateKey does NOT re-show
+    notifier.sync(pSched9);
+    expect(notifCreate).toHaveBeenCalledTimes(1);
+
+    // Escalation scheduled -> relaunching -> exhausted -> paused updates shown notification
+    notifier.sync(pRelaunch);
+    expect(notifCreate).toHaveBeenCalledTimes(2);
+    notifier.sync(pExhausted);
+    expect(notifCreate).toHaveBeenCalledTimes(3);
+    notifier.sync(pPaused);
+    expect(notifCreate).toHaveBeenCalledTimes(4);
+
+    // Simulated SW wake restores shown state & primaryAction without duplicate create
+    const restored = new FailClosedNotifier();
+    restored.loadPersistedState(sessionStore.get("failClosedNotifierState"));
+    expect(restored.resolveNotificationAction(0, false)).toBe("start");
+    restored.sync(pPaused);
+    expect(notifCreate).toHaveBeenCalledTimes(4);
+
+    restored.sync({ kind: "none" });
+    expect(notifClear).toHaveBeenCalledWith(FAIL_CLOSED_NOTIF_ID);
+    await Promise.resolve();
+  });
 });

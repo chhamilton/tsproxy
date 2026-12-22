@@ -51,7 +51,7 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
         <div class="banner banner-warn banner-card">
           <div class="banner-title">Local IWA Not Installed</div>
           <div>
-            TsProxy IWA did not respond within 4s (not installed in this profile). The empty window
+            TsProxy IWA did not respond within 8s (not installed in this profile). The empty window
             was closed automatically.
           </div>
         </div>
@@ -179,12 +179,13 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
           <strong>Blocked by policy?</strong> Extensions cannot read enterprise IWA policies. Check{" "}
           <span class="mono">IsolatedWebAppUserInstallationEnabled</span> and{" "}
           <span class="mono">IsolatedWebAppsDeveloperModeAllowed</span> in{" "}
-          <span
-            class="mono copyable"
+          <button
+            type="button"
+            class="mono copyable inline-link-btn"
             onClick={() => copyText("chrome://policy", "chrome://policy")}
           >
             chrome://policy
-          </span>
+          </button>
           .
           <div class="banner-actions" style={{ marginTop: "6px" }}>
             <button

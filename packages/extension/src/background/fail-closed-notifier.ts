@@ -6,10 +6,24 @@ import {
 
 export type FailClosedNotificationAction = "relaunch" | "start" | "default" | "direct";
 
+export const FAIL_CLOSED_NOTIFIER_STORAGE_KEY = "failClosedNotifierState";
+
 export interface FailClosedNotificationSpec {
   message: string;
   primaryAction: "relaunch" | "start" | null;
   hasLocalEngine: boolean;
+  updateKey?: string;
+}
+
+function safeNotifCall(fn: () => unknown): void {
+  try {
+    const p = fn();
+    if (p && typeof (p as Promise<unknown>).catch === "function") {
+      void (p as Promise<unknown>).catch(() => {});
+    }
+  } catch {
+    // Ignore notification errors in restricted/mock environments
+  }
 }
 
 export type NotificationPlan =
@@ -45,6 +59,7 @@ export function deriveFailClosedNotification(
     message: `${ctx.alert.reason}. Targeted traffic is blocked until you relaunch or switch proxy mode.`,
     primaryAction: ctx.hasLocalEngine ? "relaunch" : null,
     hasLocalEngine: ctx.hasLocalEngine,
+    updateKey: `default:${ctx.alert.reason}`,
   };
 
   if (ctx.localEnginePaused) {
@@ -54,7 +69,12 @@ export function deriveFailClosedNotification(
         : "Active engine is paused. Targeted traffic is blocked until you start the engine or switch proxy mode.";
     return {
       kind: "immediate",
-      spec: { message, primaryAction: "start", hasLocalEngine: true },
+      spec: {
+        message,
+        primaryAction: "start",
+        hasLocalEngine: true,
+        updateKey: `paused:${ctx.alert.targetMode}`,
+      },
     };
   }
 
@@ -66,10 +86,12 @@ export function deriveFailClosedNotification(
           message: `${ctx.alert.reason}. Automatic recovery paused after ${ctx.autoRestart.maxAttempts} crashes. Targeted traffic is blocked until you relaunch or switch proxy mode.`,
           primaryAction: ctx.hasLocalEngine ? "relaunch" : null,
           hasLocalEngine: ctx.hasLocalEngine,
+          updateKey: `exhausted:${ctx.alert.reason}`,
         },
       };
     }
-    if (ctx.autoRestart.attempt >= 3) {
+    const notifyThreshold = Math.max(1, Math.min(3, ctx.autoRestart.maxAttempts));
+    if (ctx.autoRestart.attempt >= notifyThreshold) {
       const message =
         ctx.autoRestart.status === "scheduled"
           ? `${ctx.alert.reason}. Retrying automatically in ${Math.max(
@@ -83,6 +105,7 @@ export function deriveFailClosedNotification(
           message,
           primaryAction: ctx.hasLocalEngine ? "relaunch" : null,
           hasLocalEngine: ctx.hasLocalEngine,
+          updateKey: `retry-${ctx.autoRestart.status}:${ctx.autoRestart.attempt}:${ctx.alert.reason}`,
         },
       };
     }
@@ -115,6 +138,85 @@ export class FailClosedNotifier {
   private shown = false;
   private shownSpec: FailClosedNotificationSpec | null = null;
 
+  loadPersistedState(raw: unknown): void {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return;
+    }
+    const data = raw as {
+      shown?: unknown;
+      shownSpec?: unknown;
+      lastAlertAt?: unknown;
+    };
+    const shown = data.shown === true;
+    let shownSpec: FailClosedNotificationSpec | null = null;
+    if (
+      data.shownSpec &&
+      typeof data.shownSpec === "object" &&
+      !Array.isArray(data.shownSpec)
+    ) {
+      const s = data.shownSpec as Partial<FailClosedNotificationSpec>;
+      if (
+        typeof s.message === "string" &&
+        typeof s.hasLocalEngine === "boolean" &&
+        (s.primaryAction === "relaunch" || s.primaryAction === "start" || s.primaryAction === null)
+      ) {
+        shownSpec = {
+          message: s.message,
+          primaryAction: s.primaryAction,
+          hasLocalEngine: s.hasLocalEngine,
+          ...(typeof s.updateKey === "string" ? { updateKey: s.updateKey } : {}),
+        };
+      }
+    }
+    this.shown = shown;
+    this.shownSpec = shown ? shownSpec : null;
+    this.lastAlertAt =
+      typeof data.lastAlertAt === "number" && Number.isFinite(data.lastAlertAt)
+        ? data.lastAlertAt
+        : null;
+    this.lastKind = this.shown ? "immediate" : "none";
+  }
+
+  private persistState(): void {
+    const session = chrome.storage?.session;
+    if (!session) {
+      return;
+    }
+    try {
+      const p = this.shown
+        ? session.set?.({
+            [FAIL_CLOSED_NOTIFIER_STORAGE_KEY]: {
+              shown: this.shown,
+              shownSpec: this.shownSpec,
+              lastAlertAt: this.lastAlertAt,
+            },
+          })
+        : session.remove?.([FAIL_CLOSED_NOTIFIER_STORAGE_KEY]);
+      if (p && typeof p.catch === "function") {
+        void p.catch(() => {});
+      }
+    } catch {
+      // Ignore storage errors in restricted/mock environments
+    }
+  }
+
+  private specChanged(
+    prev: FailClosedNotificationSpec | null,
+    next: FailClosedNotificationSpec
+  ): boolean {
+    if (!prev) return true;
+    if (
+      prev.primaryAction !== next.primaryAction ||
+      prev.hasLocalEngine !== next.hasLocalEngine
+    ) {
+      return true;
+    }
+    if (prev.updateKey && next.updateKey) {
+      return prev.updateKey !== next.updateKey;
+    }
+    return prev.message !== next.message;
+  }
+
   private clearTimer(): void {
     if (this.timer !== null) {
       clearTimeout(this.timer);
@@ -127,17 +229,20 @@ export class FailClosedNotifier {
     this.shown = true;
     this.shownSpec = spec;
     this.pendingSpec = null;
+    this.persistState();
     const primaryTitle = spec.primaryAction === "start" ? "Start Engine" : "Relaunch Engine";
-    chrome.notifications.create(FAIL_CLOSED_NOTIF_ID, {
-      type: "basic",
-      iconUrl: "icons/icon-128.png",
-      title: "TsProxy: Tunnel Disconnected (Fail-Closed)",
-      message: spec.message,
-      requireInteraction: true,
-      buttons: spec.hasLocalEngine
-        ? [{ title: primaryTitle }, { title: "Switch to Default" }]
-        : [{ title: "Switch to Default" }, { title: "Switch to Direct" }],
-    });
+    safeNotifCall(() =>
+      chrome.notifications.create(FAIL_CLOSED_NOTIF_ID, {
+        type: "basic",
+        iconUrl: "icons/icon-128.png",
+        title: "TsProxy: Tunnel Disconnected (Fail-Closed)",
+        message: spec.message,
+        requireInteraction: true,
+        buttons: spec.hasLocalEngine
+          ? [{ title: primaryTitle }, { title: "Switch to Default" }]
+          : [{ title: "Switch to Default" }, { title: "Switch to Direct" }],
+      })
+    );
   }
 
   sync(plan: NotificationPlan, nowMs = Date.now()): void {
@@ -152,11 +257,8 @@ export class FailClosedNotifier {
         this.shown = false;
         this.shownSpec = null;
         if (wasActive) {
-          try {
-            chrome.notifications.clear(FAIL_CLOSED_NOTIF_ID);
-          } catch {
-            // Ignore
-          }
+          this.persistState();
+          safeNotifCall(() => chrome.notifications.clear(FAIL_CLOSED_NOTIF_ID));
         }
         return;
       }
@@ -169,10 +271,14 @@ export class FailClosedNotifier {
       }
       case "grace": {
         if (this.lastAlertAt !== null && this.lastAlertAt !== plan.alertAt) {
+          const wasShown = this.shown;
           this.clearTimer();
           this.shown = false;
           this.shownSpec = null;
           this.graceStartedAt = null;
+          if (wasShown) {
+            this.persistState();
+          }
         }
         this.lastAlertAt = plan.alertAt;
         this.pendingSpec = plan.spec;
@@ -205,7 +311,7 @@ export class FailClosedNotifier {
         this.graceStartedAt = null;
         this.pendingSpec = null;
         this.lastKind = "immediate";
-        if (!this.shown) {
+        if (!this.shown || this.specChanged(this.shownSpec, plan.spec)) {
           this.show(plan.spec);
         }
         return;

@@ -438,7 +438,9 @@ export class CorpRelayV4Server {
   async start(requestedPort: number, options: CorpRelayStartOptions = {}): Promise<number> {
     if (!Number.isInteger(requestedPort) || requestedPort < SSH_RELAY_PORT_MIN || requestedPort > SSH_RELAY_PORT_MAX) {
       const msg = `SSH relay port must be between ${SSH_RELAY_PORT_MIN} and ${SSH_RELAY_PORT_MAX}`;
-      this.enabled = true;
+      if (this.running) {
+        this.enabled = true;
+      }
       this.recordError(msg);
       throw new Error(msg);
     }
@@ -472,34 +474,37 @@ export class CorpRelayV4Server {
     let lastErr: unknown = null;
 
     for (const candidate of candidates) {
+      let srv: TCPServerSocket | null = null;
       try {
-        const srv = new TCPServerSocket("127.0.0.1", { localPort: candidate });
+        srv = new TCPServerSocket("127.0.0.1", { localPort: candidate });
         const { readable, localPort } = await srv.opened;
         newSrv = srv;
         newReadable = readable;
         boundPort = localPort ?? candidate;
         break;
       } catch (err) {
+        if (srv) {
+          void srv.close().catch(() => {});
+        }
         lastErr = err;
       }
     }
 
     if (!newSrv && options.allowFallback) {
+      let srv: TCPServerSocket | null = null;
       try {
-        const srv = new TCPServerSocket("127.0.0.1");
+        srv = new TCPServerSocket("127.0.0.1");
         const { readable, localPort } = await srv.opened;
         if (!localPort) {
-          try {
-            await srv.close();
-          } catch {
-            // Ignore
-          }
           throw new Error("TCPServerSocket opened without localPort");
         }
         newSrv = srv;
         newReadable = readable;
         boundPort = localPort;
       } catch (err) {
+        if (srv) {
+          void srv.close().catch(() => {});
+        }
         lastErr = err;
       }
     }

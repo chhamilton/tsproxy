@@ -1384,21 +1384,21 @@ async function runTests() {
     await p1Popup.getByRole("button", { name: "Add Engine" }).click();
     const malformedBanner = p1Popup.locator(".banner-danger");
     await malformedBanner.waitFor({ state: "visible" });
-    await malformedBanner.getByRole("button", { name: "×" }).click();
+    await malformedBanner.getByRole("button", { name: "Dismiss error" }).click();
 
     // Sad path: legacy tsproxy://v1/ URI rejected inline
     await p1ImportInput.fill(makeLegacyV1Uri(shareUri));
     await p1Popup.getByRole("button", { name: "Add Engine" }).click();
     const legacyBanner = p1Popup.locator(".banner-danger", { hasText: /legacy tsproxy:\/\/v1\//i });
     await legacyBanner.waitFor({ state: "visible" });
-    await legacyBanner.getByRole("button", { name: "×" }).click();
+    await legacyBanner.getByRole("button", { name: "Dismiss error" }).click();
 
     // Sad path: expired tsproxy://v2/ URI rejected inline
     await p1ImportInput.fill(makeExpiredShareUri(shareUri));
     await p1Popup.getByRole("button", { name: "Add Engine" }).click();
     const expiredBanner = p1Popup.locator(".banner-danger", { hasText: /expired/i });
     await expiredBanner.waitFor({ state: "visible" });
-    await expiredBanner.getByRole("button", { name: "×" }).click();
+    await expiredBanner.getByRole("button", { name: "Dismiss error" }).click();
 
     // Sad path: importing Profile 1's own same-profile share URI
     await p1ImportInput.fill(shareUri);
@@ -1407,7 +1407,7 @@ async function runTests() {
       hasText: "already connected automatically as Admin",
     });
     await selfImportBanner.waitFor({ state: "visible" });
-    await selfImportBanner.getByRole("button", { name: "×" }).click();
+    await selfImportBanner.getByRole("button", { name: "Dismiss error" }).click();
 
     profile2 = await launchProfile("profile2-secondary", { installIwa: false });
     const p2Popup = await openPopup(profile2.ctx);

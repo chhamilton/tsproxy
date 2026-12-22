@@ -603,11 +603,23 @@ ui.permActionBtn.addEventListener("click", () => {
   void triggerLocalNetworkPermissionPrompt(true);
 });
 
+let clockSab: SharedArrayBuffer | null = null;
 let clockWorker: Worker | null = null;
 let engineWorker: Worker | null = null;
 let singletonLock: SingletonLockHandle | null = null;
 let workerFailed = false;
 let heartbeatTimer: number | null = null;
+
+function signalClockStop(): void {
+  if (!clockSab) return;
+  try {
+    const i32 = new Int32Array(clockSab, 0, 4);
+    Atomics.store(i32, 0, 1);
+    Atomics.notify(i32, 0, 1);
+  } catch {
+    // Ignore
+  }
+}
 
 function teardownEngine(errMessage: string, opts: { allowGracefulFlush: boolean }): boolean {
   if (heartbeatTimer !== null) {
@@ -642,6 +654,7 @@ function teardownEngine(errMessage: string, opts: { allowGracefulFlush: boolean 
     }
   }
   if (clockWorker) {
+    signalClockStop();
     try {
       clockWorker.terminate();
     } catch {
@@ -829,7 +842,7 @@ async function bootEngine(): Promise<void> {
   singletonLock = lock;
 
   // Start anti-throttling Clock Worker + Engine Dedicated Worker
-  const clockSab =
+  clockSab =
     typeof SharedArrayBuffer !== "undefined" ? new SharedArrayBuffer(32) : null;
 
   if (clockSab) {
@@ -934,6 +947,7 @@ async function bootEngine(): Promise<void> {
   const notifyShutdown = () => {
     if (shutdownNotified) return;
     shutdownNotified = true;
+    signalClockStop();
     sendToAdminPort({ type: "SHUTTING_DOWN" });
     engineWorker?.postMessage({ type: "shutdown" });
     singletonLock?.release();

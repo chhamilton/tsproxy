@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   DEFAULT_CONTROL_URL,
   FailSafeMode,
@@ -49,6 +49,16 @@ export function SettingsTab({
   );
   const [showPortEditor, setShowPortEditor] = useState(false);
   const [sshRelayBusy, setSshRelayBusy] = useState(false);
+  const logoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (logoutTimerRef.current !== null) {
+        clearTimeout(logoutTimerRef.current);
+        logoutTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!st) return;
@@ -169,8 +179,18 @@ export function SettingsTab({
   const handleLogout = async () => {
     if (!confirmLogout) {
       setConfirmLogout(true);
-      setTimeout(() => setConfirmLogout(false), 4000);
+      if (logoutTimerRef.current !== null) {
+        clearTimeout(logoutTimerRef.current);
+      }
+      logoutTimerRef.current = setTimeout(() => {
+        logoutTimerRef.current = null;
+        setConfirmLogout(false);
+      }, 4000);
       return;
+    }
+    if (logoutTimerRef.current !== null) {
+      clearTimeout(logoutTimerRef.current);
+      logoutTimerRef.current = null;
     }
     setConfirmLogout(false);
     try {
@@ -345,10 +365,15 @@ export function SettingsTab({
                 {preflight.platformOs} · Chrome {preflight.chromeMajorVersion ?? "?"} · {iwaStatusLabel}.{" "}
                 Extensions cannot query enterprise IWA policy — verify in{" "}
                 <span
-                  class="mono copyable"
-                  onClick={() => void openChromeUrl("chrome://policy", "chrome://policy")}
+                  class="mono"
                 >
-                  chrome://policy
+                  <button
+                    type="button"
+                    class="mono copyable inline-link-btn"
+                    onClick={() => void openChromeUrl("chrome://policy", "chrome://policy")}
+                  >
+                    chrome://policy
+                  </button>
                 </span>
                 .
               </div>
@@ -388,8 +413,11 @@ export function SettingsTab({
         <form class="card" onSubmit={(e) => void handleSaveNodePrefs(e)}>
           <div class="card-title">Local Engine &amp; Tailnet Preferences</div>
           <div class="field">
-            <span class="field-label">Engine Display Label</span>
+            <label class="field-label" htmlFor="settings-engine-label">
+              Engine Display Label
+            </label>
             <input
+              id="settings-engine-label"
               class="input"
               type="text"
               value={label}
@@ -397,8 +425,11 @@ export function SettingsTab({
             />
           </div>
           <div class="field">
-            <span class="field-label">Control Server URL (Headscale override)</span>
+            <label class="field-label" htmlFor="settings-control-url">
+              Control Server URL (Headscale override)
+            </label>
             <input
+              id="settings-control-url"
               class="input mono"
               type="url"
               placeholder={DEFAULT_CONTROL_URL}
@@ -412,8 +443,11 @@ export function SettingsTab({
             </span>
           </div>
           <div class="field">
-            <span class="field-label">Device Hostname</span>
+            <label class="field-label" htmlFor="settings-hostname">
+              Device Hostname
+            </label>
             <input
+              id="settings-hostname"
               class="input mono"
               type="text"
               value={hostname}
@@ -648,12 +682,13 @@ export function SettingsTab({
         )}
         <div class="muted">
           Chrome extensions cannot silently install IWAs. For first-time setup in this profile, open{" "}
-          <span
-            class="mono copyable"
+          <button
+            type="button"
+            class="mono copyable inline-link-btn"
             onClick={() => void openChromeUrl("chrome://iwa-dev", "chrome://iwa-dev")}
           >
             chrome://iwa-dev
-          </span>
+          </button>
           , enable <strong>Developer mode</strong>, and click <strong>Install → Update Manifest</strong>{" "}
           (or <strong>Signed Bundle</strong> for <span class="mono">.swbn</span> files).
         </div>
