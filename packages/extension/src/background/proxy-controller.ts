@@ -270,6 +270,20 @@ export class ProxyController {
         this.broadcastState();
         return res;
       }
+      case "engine.focusLocal": {
+        this.pendingMinimizeOnAutoRestart = false;
+        const res = await this.localTransport.launchOrFocusIwa();
+        if (!res.ok) {
+          this.lastError = res.error ?? "Failed to focus IWA";
+        }
+        if (res.ok && cmd.requestLocalNetworkPermission && this.localTransport.isConnected()) {
+          void this.localTransport
+            .sendRpc({ method: "engine.requestLocalNetworkPermission" })
+            .catch(() => {});
+        }
+        this.broadcastState();
+        return res;
+      }
       case "engine.clearLaunchState": {
         this.localTransport.clearLaunchState();
         return this.getSnapshot();
@@ -609,7 +623,12 @@ export class ProxyController {
     }
     if (this.pendingMinimizeOnAutoRestart) {
       this.pendingMinimizeOnAutoRestart = false;
-      void this.localTransport.minimizeIwa();
+      const awaitingLocalNetPerm =
+        status.prefs.directUdp !== false &&
+        status.udpDiag?.localNetworkPermission === "prompt";
+      if (!awaitingLocalNetPerm) {
+        void this.localTransport.minimizeIwa();
+      }
     }
     this.healthyStabilityTimer = setTimeout(() => {
       this.healthyStabilityTimer = null;

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"io"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -254,6 +257,7 @@ func TestHasTransportRecoveryWarning(t *testing.T) {
 		tsconst.HealthWarnableDERPTimedOut,
 		tsconst.HealthWarnableMapResponseTimeout,
 		tsconst.HealthWarnableNetworkStatus,
+		tsconst.HealthWarnableNoUDP4Bind,
 	} {
 		hs := &health.State{
 			Warnings: map[health.WarnableCode]health.UnhealthyState{code: {}},
@@ -261,5 +265,41 @@ func TestHasTransportRecoveryWarning(t *testing.T) {
 		if !hasTransportRecoveryWarning(ipn.Running, hs) {
 			t.Errorf("expected %s to trigger recovery", code)
 		}
+	}
+}
+
+func TestClosedPacketConnErr(t *testing.T) {
+	bridgeErr := closedPacketConnErr(true)
+	if !errors.Is(bridgeErr, io.ErrClosedPipe) {
+		t.Fatalf("expected closedPacketConnErr(true) to match io.ErrClosedPipe, got %v", bridgeErr)
+	}
+	if errors.Is(bridgeErr, net.ErrClosed) {
+		t.Fatalf("expected closedPacketConnErr(true) NOT to match net.ErrClosed, got %v", bridgeErr)
+	}
+
+	callerErr := closedPacketConnErr(false)
+	if !errors.Is(callerErr, net.ErrClosed) {
+		t.Fatalf("expected closedPacketConnErr(false) to match net.ErrClosed, got %v", callerErr)
+	}
+	if errors.Is(callerErr, io.ErrClosedPipe) {
+		t.Fatalf("expected closedPacketConnErr(false) NOT to match io.ErrClosedPipe, got %v", callerErr)
+	}
+}
+
+func TestHasAuthenticatedSelfNode(t *testing.T) {
+	if hasAuthenticatedSelfNode(nil) {
+		t.Fatal("expected nil self node to be false")
+	}
+	if hasAuthenticatedSelfNode(&ipnstate.PeerStatus{HostName: "js", InNetworkMap: false}) {
+		t.Fatal("expected pre-auth js self node to be false")
+	}
+	if !hasAuthenticatedSelfNode(&ipnstate.PeerStatus{InNetworkMap: true}) {
+		t.Fatal("expected InNetworkMap=true self node to be true")
+	}
+	if !hasAuthenticatedSelfNode(&ipnstate.PeerStatus{TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}) {
+		t.Fatal("expected self node with TailscaleIPs to be true")
+	}
+	if !hasAuthenticatedSelfNode(&ipnstate.PeerStatus{DNSName: "chromebook.tail-test.ts.net."}) {
+		t.Fatal("expected self node with DNSName to be true")
 	}
 }

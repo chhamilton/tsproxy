@@ -95,6 +95,7 @@ export type PopupCommand =
   | { type: "proxy.setFailSafeMode"; mode: FailSafeMode }
   | { type: "engine.selectActive"; engineId: string }
   | { type: "engine.launchLocal" }
+  | { type: "engine.focusLocal"; requestLocalNetworkPermission?: boolean }
   | { type: "engine.clearLaunchState" }
   | { type: "engine.minimizeLocal" }
   | { type: "engine.importRemote"; uri: string; customLabel?: string }

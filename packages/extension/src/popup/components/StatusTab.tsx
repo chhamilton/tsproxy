@@ -273,10 +273,85 @@ export function StatusTab({
     });
   const selfDisplayName = st.selfNode
     ? getNodeTailnetName(st.selfNode, st.magicDnsSuffix)
-    : st.prefs.hostname;
+    : "";
+
+  const udpDiag = isAdmin ? st.udpDiag : undefined;
+  const udpPerm = udpDiag?.localNetworkPermission;
+  const udpWaitingForStartup = Boolean(
+    udpDiag &&
+      st.prefs.directUdp !== false &&
+      !udpDiag.enabled &&
+      udpDiag.lastError === null &&
+      udpPerm !== "prompt" &&
+      udpPerm !== "denied"
+  );
+  const udpNeedsAttention = Boolean(
+    udpDiag &&
+      st.prefs.directUdp !== false &&
+      !udpDiag.enabled &&
+      (udpPerm === "prompt" || udpPerm === "denied" || udpDiag.lastError !== null)
+  );
 
   return (
     <>
+      {udpNeedsAttention && udpDiag && (
+        <div class="banner banner-card banner-warn">
+          <div class="banner-title">
+            <span>
+              {udpPerm === "prompt"
+                ? "Local Network Permission Needed"
+                : udpPerm === "denied"
+                  ? "Local Network Permission Blocked"
+                  : "Direct UDP Unavailable (Using DERP)"}
+            </span>
+          </div>
+          <div>
+            {udpPerm === "prompt"
+              ? "Direct P2P UDP is currently relaying via DERP until Local Network Access is granted in the TsProxy Engine window."
+              : udpPerm === "denied"
+                ? "Direct P2P UDP is blocked (relaying via DERP). Enable Local Network Access in the Engine window's site permissions, or disable Direct UDP in Settings."
+                : `Direct P2P UDP could not start (${udpDiag.lastError ?? "unavailable"}).`}
+          </div>
+          <div class="banner-actions">
+            {udpPerm === "prompt" ? (
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                onClick={() =>
+                  void sendCommand({
+                    type: "engine.focusLocal",
+                    requestLocalNetworkPermission: true,
+                  })
+                }
+              >
+                Grant Permission
+              </button>
+            ) : udpPerm === "denied" ? (
+              <button
+                type="button"
+                class="btn btn-sm"
+                onClick={() => void sendCommand({ type: "engine.focusLocal" })}
+              >
+                Open Engine Window
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="btn btn-sm"
+                onClick={() =>
+                  void sendCommand({
+                    type: "engine.focusLocal",
+                    requestLocalNetworkPermission: true,
+                  })
+                }
+              >
+                Retry in Engine Window
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div class="card">
         <div class="card-title">
           <span>Engine State ({isAdmin ? "Admin" : "Read-Only"})</span>
@@ -313,7 +388,7 @@ export function StatusTab({
 
         {isAdmin && st.udpDiag && (
           <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-            <div class="muted mono">
+            <div class={udpNeedsAttention ? "muted mono text-warn" : "muted mono"}>
               Direct UDP:{" "}
               {st.udpDiag.enabled
                 ? `active · ${st.udpDiag.activeSockets} sock · TX ${st.udpDiag.txPackets} / RX ${st.udpDiag.rxPackets}${
@@ -323,7 +398,13 @@ export function StatusTab({
                   }`
                 : st.prefs.directUdp === false
                   ? "disabled (DERP-only)"
-                  : `DERP-only (${st.udpDiag.lastError ?? "unavailable"})`}
+                  : udpWaitingForStartup
+                    ? "starting…"
+                    : udpPerm === "prompt"
+                      ? "DERP-only (local network permission needed)"
+                      : udpPerm === "denied"
+                        ? "DERP-only (local network permission denied)"
+                        : `DERP-only (${st.udpDiag.lastError ?? "unavailable"})`}
             </div>
             {st.udpDiag.enabled && st.udpDiag.lastError && (
               <div class="muted mono text-warn" style={{ wordBreak: "break-word" }}>
@@ -421,28 +502,28 @@ export function StatusTab({
         </div>
       )}
 
-      <div class="card">
-        <div class="card-title">
-          <span>This Device</span>
-          <span class="mono">{selfDisplayName}</span>
-        </div>
-        {(st.tailnetName || st.magicDnsSuffix) && (
-          <div class="muted">
-            {st.tailnetName ? (
-              <>
-                Tailnet: <strong>{st.tailnetName}</strong>
-              </>
-            ) : (
-              <>
-                MagicDNS: <span class="mono">{st.magicDnsSuffix}</span>
-              </>
-            )}
-            {st.tailnetName && st.magicDnsSuffix ? (
-              <span class="mono"> · {st.magicDnsSuffix}</span>
-            ) : null}
+      {st.selfNode && (
+        <div class="card">
+          <div class="card-title">
+            <span>This Device</span>
+            <span class="mono">{selfDisplayName}</span>
           </div>
-        )}
-        {st.selfNode ? (
+          {(st.tailnetName || st.magicDnsSuffix) && (
+            <div class="muted">
+              {st.tailnetName ? (
+                <>
+                  Tailnet: <strong>{st.tailnetName}</strong>
+                </>
+              ) : (
+                <>
+                  MagicDNS: <span class="mono">{st.magicDnsSuffix}</span>
+                </>
+              )}
+              {st.tailnetName && st.magicDnsSuffix ? (
+                <span class="mono"> · {st.magicDnsSuffix}</span>
+              ) : null}
+            </div>
+          )}
           <NodeCopyControls
             nodeKey="self"
             nodeName={selfDisplayName}
@@ -454,10 +535,8 @@ export function StatusTab({
             copiedId={copiedId}
             onCopy={(id, val, lbl) => copyText(val, lbl, id)}
           />
-        ) : (
-          <div class="muted">Not signed in.</div>
-        )}
-      </div>
+        </div>
+      )}
 
       {st.acceptedSubnets.length > 0 && (
         <div class="card">

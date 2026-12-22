@@ -874,4 +874,159 @@ describe("Popup utilities and Preact components", () => {
       "fd7a:115c:a1e0::10"
     );
   });
+
+  it("StatusTab renders local-network permission banners and dispatches engine.focusLocal actions", async () => {
+    const snap = makeSnapshot();
+    const mock = installChromeMock(snap);
+    const makeUdpDiag = (
+      overrides: Partial<NonNullable<EngineStatus["udpDiag"]>>
+    ): NonNullable<EngineStatus["udpDiag"]> => ({
+      available: true,
+      enabled: false,
+      activeSockets: 0,
+      txPackets: 0,
+      rxPackets: 0,
+      txDropped: 0,
+      rxDropped: 0,
+      txErrors: 0,
+      rebinds: 0,
+      lastError: null,
+      ...overrides,
+    });
+
+    const renderStatus = (status: EngineStatus) => {
+      render(
+        <StatusTab
+          engine={{
+            id: "local-1",
+            label: "Local IWA",
+            role: "admin",
+            connected: true,
+            authError: null,
+            status,
+          }}
+          localIwaKnownInstalled={true}
+          localIwaLaunchState="idle"
+          onOpenInstallGuide={vi.fn()}
+          onNotice={vi.fn()}
+          onError={vi.fn()}
+        />,
+        container
+      );
+    };
+
+    // Prompt state: warning banner + Grant Permission button
+    renderStatus(
+      makeStatus({
+        udpDiag: makeUdpDiag({
+          localNetworkPermission: "prompt",
+          lastError: "Local network permission required for direct P2P",
+        }),
+      })
+    );
+    await flush();
+    expect(container.textContent).toContain("Local Network Permission Needed");
+    expect(container.textContent).toContain("DERP-only (local network permission needed)");
+    const grantBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Grant Permission"
+    )!;
+    grantBtn.click();
+    await flush();
+    expect(mock.commands).toContainEqual({
+      type: "engine.focusLocal",
+      requestLocalNetworkPermission: true,
+    });
+
+    // Denied state: warning banner + Open Engine Window button without auto-prompt flag
+    mock.commands.length = 0;
+    renderStatus(
+      makeStatus({
+        udpDiag: makeUdpDiag({
+          localNetworkPermission: "denied",
+          lastError: "Local network permission denied",
+        }),
+      })
+    );
+    await flush();
+    expect(container.textContent).toContain("Local Network Permission Blocked");
+    expect(container.textContent).toContain("DERP-only (local network permission denied)");
+    const openBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Open Engine Window"
+    )!;
+    openBtn.click();
+    await flush();
+    expect(mock.commands).toContainEqual({ type: "engine.focusLocal" });
+
+    // No banner when directUdp is disabled
+    renderStatus(
+      makeStatus({
+        prefs: { ...defaultTailscalePrefs(), directUdp: false },
+        udpDiag: makeUdpDiag({ localNetworkPermission: "prompt" }),
+      })
+    );
+    await flush();
+    expect(container.querySelector(".banner-warn")).toBeNull();
+    expect(container.textContent).toContain("disabled (DERP-only)");
+
+    // No banner when Direct UDP is enabled
+    renderStatus(
+      makeStatus({
+        udpDiag: makeUdpDiag({
+          enabled: true,
+          activeSockets: 2,
+          localNetworkPermission: "granted",
+        }),
+      })
+    );
+    await flush();
+    expect(container.querySelector(".banner-warn")).toBeNull();
+    expect(container.textContent).toContain("Direct UDP: active");
+
+    // No banner during initial startup before probe resolves
+    renderStatus(
+      makeStatus({
+        udpDiag: makeUdpDiag({
+          enabled: false,
+          localNetworkPermission: "granted",
+          lastError: null,
+        }),
+      })
+    );
+    await flush();
+    expect(container.querySelector(".banner-warn")).toBeNull();
+    expect(container.textContent).toContain("Direct UDP: starting…");
+  });
+
+  it("StatusTab hides This Device card when selfNode is null and renders it when authenticated", async () => {
+    installChromeMock(makeSnapshot());
+    const renderStatus = (status: EngineStatus) => {
+      render(
+        <StatusTab
+          engine={{
+            id: "local-1",
+            label: "Local IWA",
+            role: "admin",
+            connected: true,
+            authError: null,
+            status,
+          }}
+          localIwaKnownInstalled={true}
+          localIwaLaunchState="idle"
+          onOpenInstallGuide={vi.fn()}
+          onNotice={vi.fn()}
+          onError={vi.fn()}
+        />,
+        container
+      );
+    };
+
+    renderStatus(makeStatus({ backendState: "NeedsLogin", selfNode: null }));
+    await flush();
+    expect(container.textContent).not.toContain("This Device");
+
+    renderStatus(makeStatus());
+    await flush();
+    expect(container.textContent).toContain("This Device");
+    expect(container.textContent).toContain("chromebook");
+  });
 });

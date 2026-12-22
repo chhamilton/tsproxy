@@ -337,4 +337,52 @@ describe("NetworkRecoveryScheduler", () => {
     expect(calls).toEqual([{ reason: "offline", forceReset: false }]);
     scheduler.stop();
   });
+
+  it("handles non-forced triggerRecovery('visible', false) without settle when healthy and preserves forced flag when coalesced", async () => {
+    const calls: { reason: string; forceReset: boolean }[] = [];
+    let healthy = true;
+    const scheduler = new NetworkRecoveryScheduler({
+      refresh: async (reason, forceReset) => {
+        calls.push({ reason, forceReset });
+        return { changed: false, hasIP: true, resetRan: forceReset, healthy };
+      },
+      isRunning: () => true,
+      debounceMs: 250,
+      settleDelaysMs: [2500, 6500],
+      pollIntervalMs: 0,
+    });
+
+    // Healthy & unchanged -> non-forced refresh, no settle follow-ups
+    scheduler.triggerRecovery("visible", false);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(calls).toEqual([{ reason: "visible", forceReset: false }]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls).toHaveLength(1);
+
+    // Unhealthy -> non-forced refresh triggers settle retry
+    healthy = false;
+    scheduler.triggerRecovery("visible", false);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(calls).toEqual([
+      { reason: "visible", forceReset: false },
+      { reason: "visible", forceReset: false },
+    ]);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(calls).toEqual([
+      { reason: "visible", forceReset: false },
+      { reason: "visible", forceReset: false },
+      { reason: "settle", forceReset: true },
+    ]);
+
+    // Coalescing visible(false) after connection-change(true) must NOT downgrade forceReset
+    calls.length = 0;
+    healthy = true;
+    scheduler.triggerRecovery("connection-change", true);
+    await vi.advanceTimersByTimeAsync(100);
+    scheduler.triggerRecovery("visible", false);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(calls).toEqual([{ reason: "visible", forceReset: true }]);
+
+    scheduler.stop();
+  });
 });

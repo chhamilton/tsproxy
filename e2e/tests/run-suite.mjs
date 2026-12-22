@@ -128,6 +128,60 @@ async function getBadgeText(popup) {
   return popup.evaluate(() => chrome.action.getBadgeText({}));
 }
 
+function getTsProxySw(ctx) {
+  const sw = ctx.serviceWorkers().find((w) => w.url().startsWith(`chrome-extension://${EXT_ID}/`));
+  assert.ok(sw, `Could not find TsProxy MV3 service worker for extension ${EXT_ID}`);
+  return sw;
+}
+
+async function resetNotifRecorder(ctx) {
+  const sw = getTsProxySw(ctx);
+  await sw.evaluate(() => {
+    if (!globalThis.__e2eNotifInstalled) {
+      const origCreate = chrome.notifications.create.bind(chrome.notifications);
+      const origClear = chrome.notifications.clear.bind(chrome.notifications);
+      globalThis.__e2eNotifEvents = [];
+      chrome.notifications.create = function (...args) {
+        const hasId = typeof args[0] === "string";
+        const id = hasId ? args[0] : "";
+        const opts = (hasId ? args[1] : args[0]) || {};
+        globalThis.__e2eNotifEvents.push({
+          op: "create",
+          id,
+          title: opts.title ?? "",
+          message: opts.message ?? "",
+          buttons: Array.isArray(opts.buttons) ? opts.buttons.map((b) => b.title) : [],
+          ts: Date.now(),
+        });
+        return origCreate(...args);
+      };
+      chrome.notifications.clear = function (...args) {
+        const id = typeof args[0] === "string" ? args[0] : "";
+        globalThis.__e2eNotifEvents.push({
+          op: "clear",
+          id,
+          title: "",
+          message: "",
+          buttons: [],
+          ts: Date.now(),
+        });
+        return origClear(...args);
+      };
+      globalThis.__e2eNotifInstalled = true;
+    }
+    globalThis.__e2eNotifEvents = [];
+  });
+}
+
+async function getNotifEvents(ctx) {
+  const sw = getTsProxySw(ctx);
+  return sw.evaluate(() => globalThis.__e2eNotifEvents ?? []);
+}
+
+async function getActiveNotifications(popup) {
+  return popup.evaluate(() => new Promise((resolve) => chrome.notifications.getAll(resolve)));
+}
+
 function createCompetingProxyExt() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tsproxy-competing-ext-"));
   fs.writeFileSync(
@@ -267,9 +321,10 @@ function listChromiumRendererPids() {
       const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8");
       if (!cmdline.includes("--type=renderer")) continue;
       const isExtension = cmdline.includes("--extension-process");
+      const isIwa = cmdline.includes("--enable-isolated-web-apps-in-renderer");
       const status = fs.readFileSync(`/proc/${pid}/status`, "utf-8");
       const m = status.match(/^VmRSS:\s+(\d+)\s+kB/m);
-      out.set(pid, { rssKb: m ? Number(m[1]) : 0, isExtension });
+      out.set(pid, { rssKb: m ? Number(m[1]) : 0, isExtension, isIwa });
     } catch {
       // Process exited while scanning /proc
     }
@@ -278,13 +333,24 @@ function listChromiumRendererPids() {
 }
 
 async function triggerPageCrash(ctx, page) {
-  const cdp = await ctx.newCDPSession(page);
+  const withTimeout = (p, ms, label) =>
+    Promise.race([
+      p,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`triggerPageCrash timeout: ${label} after ${ms}ms`)), ms)
+      ),
+    ]);
+  const cdp = await withTimeout(ctx.newCDPSession(page), 10_000, "newCDPSession");
   const crashed = new Promise((r) => page.once("crash", r));
   try {
-    await cdp.send("Page.crash").catch(() => {});
+    await withTimeout(cdp.send("Page.crash"), 10_000, "Page.crash").catch((err) => {
+      if (String(err?.message || err).includes("triggerPageCrash timeout")) {
+        throw err;
+      }
+    });
     await Promise.race([crashed, new Promise((r) => setTimeout(r, 5_000))]);
   } finally {
-    await cdp.detach().catch(() => {});
+    await withTimeout(cdp.detach(), 5_000, "cdp.detach").catch(() => {});
   }
 }
 
@@ -1448,11 +1514,27 @@ async function runTests() {
     await clickTab(p1Popup, "Status");
     const iwaPage = profile1.ctx.pages().find((p) => p.url().startsWith(IWA_ORIGIN));
     assert.ok(iwaPage, `Could not find open IWA page matching ${IWA_ORIGIN}`);
+    await resetNotifRecorder(profile1.ctx);
     await iwaPage.close();
 
     await p1Popup.locator(".banner-danger", { hasText: "FAIL-CLOSED: Targeted Traffic Blocked" }).waitFor({
       timeout: 15_000,
     });
+    assert.equal(await getBadgeText(p1Popup), "!");
+    const test8CreateEvt = await waitFor(
+      "immediate tsproxy-fail-closed notification create on intentional close",
+      async () => {
+        const events = await getNotifEvents(profile1.ctx);
+        return events.find((e) => e.op === "create" && e.id === "tsproxy-fail-closed") ?? null;
+      },
+      5_000,
+      100
+    );
+    assert.ok(
+      test8CreateEvt.buttons.includes("Relaunch Engine"),
+      `Expected 'Relaunch Engine' button in fail-closed notification, got: ${JSON.stringify(test8CreateEvt.buttons)}`
+    );
+    log(`TEST 8 active notifications: ${JSON.stringify(await getActiveNotifications(p1Popup))}`);
     await expectFetchBlocked(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/", 5_000);
 
     await p1Popup.getByRole("button", { name: "Relaunch Engine" }).click();
@@ -1464,6 +1546,13 @@ async function runTests() {
         return !s.failClosedAlert?.active && st?.backendState === "Running" ? st : null;
       },
       35_000
+    );
+    const test8EventsAfter = await getNotifEvents(profile1.ctx);
+    assert.ok(
+      test8EventsAfter.some(
+        (e) => e.op === "clear" && e.id === "tsproxy-fail-closed" && e.ts >= test8CreateEvt.ts
+      ),
+      `Expected tsproxy-fail-closed clear after relaunch, got: ${JSON.stringify(test8EventsAfter)}`
     );
     const recoveredRes = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/");
     assert.equal(recoveredRes.peer, "peer-alpha");
@@ -1750,6 +1839,7 @@ async function runTests() {
 
     const iwaPage1c = profile1.ctx.pages().find((p) => p.url().startsWith(IWA_ORIGIN));
     assert.ok(iwaPage1c, `Could not find open IWA page on Profile 1 matching ${IWA_ORIGIN}`);
+    await resetNotifRecorder(profile1.ctx);
     await iwaPage1c.close();
 
     await waitFor(
@@ -1759,6 +1849,15 @@ async function runTests() {
         return s.proxyMode === "default" && !s.failClosedAlert?.active ? s : null;
       },
       15_000
+    );
+    await waitFor(
+      "tsproxy-fail-open notification create",
+      async () => {
+        const events = await getNotifEvents(profile1.ctx);
+        return events.find((e) => e.op === "create" && e.id === "tsproxy-fail-open") ?? null;
+      },
+      5_000,
+      100
     );
     const failOpenPub = await fetchJson(profile1.ctx, "http://public.e2e.test/");
     assert.equal(failOpenPub.clientIp, "198.51.100.20");
@@ -1937,10 +2036,11 @@ async function runTests() {
     log("TEST 11: Unintentional IWA crash (Tailnet, Default) and silent-zombie SIGSTOP watchdog");
     let frozenPid = null;
     try {
-      // 11A: Page.crash in Tailnet mode + SSH Proxy recovery
+      // 11A: Page.crash in Tailnet mode + SSH Proxy recovery (attempt #1 -> silent recovery, zero toast)
       log("TEST 11A: Page.crash in Tailnet mode");
       const iwaPage1 = profile1.ctx.pages().find((p) => p.url().startsWith(IWA_ORIGIN));
       assert.ok(iwaPage1, `Could not find open IWA page matching ${IWA_ORIGIN}`);
+      await resetNotifRecorder(profile1.ctx);
       await triggerPageCrash(profile1.ctx, iwaPage1);
 
       await waitFor(
@@ -1948,6 +2048,14 @@ async function runTests() {
         async () => ((await getExtState(p1Popup)).failClosedAlert?.active ? true : null),
         10_000,
         200
+      );
+      const tFailClosed11A = Date.now();
+      assert.equal(await getBadgeText(p1Popup), "!");
+      const early11AEvents = await getNotifEvents(profile1.ctx);
+      assert.equal(
+        early11AEvents.filter((e) => e.op === "create" && e.id === "tsproxy-fail-closed").length,
+        0,
+        `Unexpected immediate fail-closed toast on attempt #1: ${JSON.stringify(early11AEvents)}`
       );
 
       const iwaPage2 = await waitFor(
@@ -1972,6 +2080,14 @@ async function runTests() {
         },
         45_000
       );
+      const recoveryMs11A = Date.now() - tFailClosed11A;
+      const post11AEvents = await getNotifEvents(profile1.ctx);
+      log(`TEST 11A recovery elapsed=${recoveryMs11A}ms notifEvents=${JSON.stringify(post11AEvents)}`);
+      assert.equal(
+        post11AEvents.filter((e) => e.op === "create" && e.id === "tsproxy-fail-closed").length,
+        0,
+        `Expected zero fail-closed toasts during attempt #1 auto-recovery (${recoveryMs11A}ms): ${JSON.stringify(post11AEvents)}`
+      );
       const peer11A = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/");
       assert.equal(peer11A.peer, "peer-alpha");
       const relay11A = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
@@ -1986,6 +2102,7 @@ async function runTests() {
         const st = s.engines.find((e) => e.role === "admin")?.status;
         return s.proxyMode === "default" && st?.effectiveProxyMode === "default" ? true : null;
       });
+      await resetNotifRecorder(profile1.ctx);
       await triggerPageCrash(profile1.ctx, iwaPage2);
       await new Promise((r) => setTimeout(r, 500));
       const renderersBeforeRelaunch = listChromiumRendererPids();
@@ -2011,12 +2128,18 @@ async function runTests() {
         },
         45_000
       );
+      const post11BEvents = await getNotifEvents(profile1.ctx);
+      assert.equal(
+        post11BEvents.filter((e) => e.op === "create" && e.id === "tsproxy-fail-closed").length,
+        0,
+        `Unexpected fail-closed toast in Default mode crash: ${JSON.stringify(post11BEvents)}`
+      );
       const relay11B = await corpRelayFetchHttpJson(relayPort, "public.e2e.test", 80);
       assert.equal(relay11B.json.name, "public-target");
       assert.equal(relay11B.json.clientIp, "198.51.100.20");
       log("PASS TEST 11B");
 
-      // 11C: Silent Zombie Port (SIGSTOP on IWA renderer -> autonomous 15s/25s heartbeat watchdog)
+      // 11C: Silent Zombie Port (SIGSTOP on IWA renderer -> autonomous 15s/25s heartbeat watchdog, attempt #3)
       log("TEST 11C: Silent-zombie SIGSTOP heartbeat watchdog");
       await clickMode(p1Popup, "Tailnet");
       await waitFor("proxyMode=tailnet and effectiveProxyMode=tailnet for TEST 11C", async () => {
@@ -2031,11 +2154,15 @@ async function runTests() {
           pid,
           rssKb: info.rssKb,
           isExtension: info.isExtension,
+          isIwa: info.isIwa,
           isNew: !prev,
           rssDeltaKb: info.rssKb - (prev?.rssKb ?? 0),
         };
       });
       const nonExtRenderers = allRenderers.filter((r) => !r.isExtension);
+      const iwaRenderers = nonExtRenderers
+        .filter((r) => r.isIwa)
+        .sort((a, b) => b.rssKb - a.rssKb);
       const newNonExtRenderers = nonExtRenderers
         .filter((r) => r.isNew)
         .sort((a, b) => b.rssKb - a.rssKb);
@@ -2043,10 +2170,11 @@ async function runTests() {
         (a, b) => b.rssDeltaKb - a.rssDeltaKb || b.rssKb - a.rssKb
       );
       log(`TEST 11C renderer candidates: ${JSON.stringify(allRenderers)}`);
-      const targetRenderer = newNonExtRenderers[0] ?? byDeltaRenderers[0];
+      const targetRenderer = iwaRenderers[0] ?? newNonExtRenderers[0] ?? byDeltaRenderers[0];
       assert.ok(targetRenderer, "Expected at least one non-extension Chromium renderer PID in TEST 11C");
       frozenPid = targetRenderer.pid;
-      log(`TEST 11C freezing renderer PID ${frozenPid} (isNew=${targetRenderer.isNew}, rssKb=${targetRenderer.rssKb}, rssDeltaKb=${targetRenderer.rssDeltaKb})`);
+      log(`TEST 11C freezing renderer PID ${frozenPid} (isIwa=${targetRenderer.isIwa}, isNew=${targetRenderer.isNew}, rssKb=${targetRenderer.rssKb}, rssDeltaKb=${targetRenderer.rssDeltaKb})`);
+      await resetNotifRecorder(profile1.ctx);
       process.kill(frozenPid, "SIGSTOP");
 
       await new Promise((r) => setTimeout(r, 1_500));
@@ -2060,8 +2188,9 @@ async function runTests() {
 
       // Do NOT call getExtState() here — it triggers popup.getState -> checkLivenessIfStale(12s).
       // Poll ONLY profile1.ctx.pages() so the autonomous 15s/25s background watchdog is exercised.
+      let iwaPage4;
       try {
-        await waitFor(
+        iwaPage4 = await waitFor(
           "autonomous watchdog closed frozen IWA and relaunched fresh IWA",
           () => {
             if (!iwaPage3.isClosed()) return null;
@@ -2104,10 +2233,87 @@ async function runTests() {
         },
         45_000
       );
+      const post11CEvents = await getNotifEvents(profile1.ctx);
+      log(`TEST 11C notifEvents=${JSON.stringify(post11CEvents)}`);
+      const create11CEvt = post11CEvents.find(
+        (e) => e.op === "create" && e.id === "tsproxy-fail-closed"
+      );
+      assert.ok(
+        create11CEvt,
+        `Expected immediate tsproxy-fail-closed toast on attempt #3 (SIGSTOP): ${JSON.stringify(post11CEvents)}`
+      );
+      assert.ok(
+        post11CEvents.some(
+          (e) => e.op === "clear" && e.id === "tsproxy-fail-closed" && e.ts >= create11CEvt.ts
+        ),
+        `Expected tsproxy-fail-closed clear after attempt #3 recovery: ${JSON.stringify(post11CEvents)}`
+      );
       const peer11C = await fetchJson(profile1.ctx, "http://peer-alpha.tail-e2e.ts.net/");
       assert.equal(peer11C.peer, "peer-alpha");
       const relay11C = await corpRelayFetchHttpJson(relayPort, "peer-alpha.tail-e2e.ts.net", 80);
       assert.equal(relay11C.json.peer, "peer-alpha");
+      log("PASS TEST 11C");
+
+      // 11D: Attempt #4 budget exhausted (immediate toast, no auto-relaunch, manual relaunch recovers)
+      log("TEST 11D: Attempt #4 budget exhausted (immediate toast, no auto-relaunch)");
+      await Promise.race([
+        resetNotifRecorder(profile1.ctx),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("TEST 11D resetNotifRecorder timed out")), 10_000)),
+      ]);
+      const iwaRenderers11D = [...listChromiumRendererPids().entries()]
+        .filter(([, info]) => info.isIwa && !info.isExtension)
+        .sort((a, b) => b[1].rssKb - a[1].rssKb);
+      assert.ok(
+        iwaRenderers11D.length > 0,
+        `Expected at least one live IWA renderer PID in TEST 11D, got: ${JSON.stringify([...listChromiumRendererPids().entries()])}`
+      );
+      const [iwa4Pid, iwa4Info] = iwaRenderers11D[0];
+      log(`TEST 11D: sending SIGKILL to IWA renderer PID ${iwa4Pid} (rssKb=${iwa4Info.rssKb})`);
+      process.kill(iwa4Pid, "SIGKILL");
+      await waitFor(
+        "failClosedAlert active after attempt #4 SIGKILL",
+        async () => ((await getExtState(p1Popup)).failClosedAlert?.active ? true : null),
+        10_000,
+        200
+      );
+      assert.equal(await getBadgeText(p1Popup), "!");
+      const create11DEvt = await waitFor(
+        "immediate tsproxy-fail-closed toast on attempt #4 budget exhausted",
+        async () => {
+          const events = await getNotifEvents(profile1.ctx);
+          return events.find((e) => e.op === "create" && e.id === "tsproxy-fail-closed") ?? null;
+        },
+        5_000,
+        100
+      );
+      log(`TEST 11D: got immediate toast ${JSON.stringify(create11DEvt)}; waiting 3s to confirm no auto-relaunch`);
+      await new Promise((r) => setTimeout(r, 3_000));
+      const autoLaunched11D = profile1.ctx
+        .pages()
+        .filter((p) => p.url().startsWith(IWA_ORIGIN) && p !== iwaPage4);
+      assert.equal(
+        autoLaunched11D.length,
+        0,
+        `Expected no auto-relaunch after attempt #4 budget exhausted, found ${autoLaunched11D.length} page(s)`
+      );
+      await p1Popup.locator(".banner-danger").getByRole("button", { name: "Relaunch Engine" }).click();
+      await waitFor(
+        "manual relaunch recovered after attempt #4 budget exhausted",
+        async () => {
+          const s = await getExtState(p1Popup);
+          const st = s.engines.find((e) => e.role === "admin")?.status;
+          return !s.failClosedAlert?.active && st?.backendState === "Running" ? st : null;
+        },
+        35_000
+      );
+      const post11DEvents = await getNotifEvents(profile1.ctx);
+      assert.ok(
+        post11DEvents.some(
+          (e) => e.op === "clear" && e.id === "tsproxy-fail-closed" && e.ts >= create11DEvt.ts
+        ),
+        `Expected tsproxy-fail-closed clear after manual relaunch in 11D: ${JSON.stringify(post11DEvents)}`
+      );
+      log("PASS TEST 11D");
       log("PASS TEST 11");
     } finally {
       if (frozenPid !== null) {

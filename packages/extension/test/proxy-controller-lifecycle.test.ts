@@ -932,4 +932,115 @@ describe("ProxyController lifecycle hardening", () => {
     expect(c4.getSnapshot().failClosedAlert?.active).toBe(true);
     expect(env4.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
   });
+
+  it("focuses local IWA and sends requestLocalNetworkPermission RPC on engine.focusLocal", async () => {
+    const env = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa = env.connectLocalIwa(77);
+    iwa.emit({ type: "ANNOUNCE", status: makeStatus() });
+    await flush();
+
+    const focusPromise = controller.handleCommand({
+      type: "engine.focusLocal",
+      requestLocalNetworkPermission: true,
+    });
+    await flush();
+    const res = await focusPromise;
+
+    expect(res).toEqual({ ok: true, windowId: 77 });
+    expect(env.chromeMock.windows.update).toHaveBeenCalledWith(77, {
+      focused: true,
+      state: "normal",
+    });
+    expect(iwa.posted).toContainEqual(
+      expect.objectContaining({
+        type: "RPC_REQUEST",
+        req: expect.objectContaining({ method: "engine.requestLocalNetworkPermission" }),
+      })
+    );
+  });
+
+  it("skips auto-minimize on restart when local-network permission is prompt, but minimizes when granted", async () => {
+    const env1 = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env1.chromeMock;
+    const c1 = new ProxyController();
+    await c1.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa1 = env1.connectLocalIwa(60);
+    iwa1.emit({ type: "ANNOUNCE", status: makeStatus() });
+    await flush();
+    // Minimize once so auto-restart sets pendingMinimizeOnAutoRestart = true
+    await c1.handleCommand({ type: "engine.minimizeLocal" });
+    env1.chromeMock.windows.update.mockClear();
+
+    iwa1.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(4000);
+    await flush();
+    expect(env1.windowsCreate).toHaveBeenCalledTimes(1);
+    const iwa1Recovered = env1.connectLocalIwa(61);
+    iwa1Recovered.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({
+        udpDiag: {
+          available: true,
+          enabled: false,
+          activeSockets: 0,
+          txPackets: 0,
+          rxPackets: 0,
+          txDropped: 0,
+          rxDropped: 0,
+          txErrors: 0,
+          rebinds: 0,
+          localNetworkPermission: "prompt",
+          lastError: "Local network permission required for direct P2P",
+        },
+      }),
+    });
+    await flush();
+    expect(env1.chromeMock.windows.update).not.toHaveBeenCalledWith(61, { state: "minimized" });
+
+    // Contrast: when local-network permission is granted, auto-minimize still runs
+    const env2 = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env2.chromeMock;
+    const c2 = new ProxyController();
+    await c2.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa2 = env2.connectLocalIwa(70);
+    iwa2.emit({ type: "ANNOUNCE", status: makeStatus() });
+    await flush();
+    await c2.handleCommand({ type: "engine.minimizeLocal" });
+    env2.chromeMock.windows.update.mockClear();
+
+    iwa2.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(4000);
+    await flush();
+    expect(env2.windowsCreate).toHaveBeenCalledTimes(1);
+    const iwa2Recovered = env2.connectLocalIwa(71);
+    iwa2Recovered.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({
+        udpDiag: {
+          available: true,
+          enabled: true,
+          activeSockets: 2,
+          txPackets: 1,
+          rxPackets: 1,
+          txDropped: 0,
+          rxDropped: 0,
+          txErrors: 0,
+          rebinds: 0,
+          localNetworkPermission: "granted",
+          lastError: null,
+        },
+      }),
+    });
+    await flush();
+    expect(env2.chromeMock.windows.update).toHaveBeenCalledWith(71, { state: "minimized" });
+  });
 });

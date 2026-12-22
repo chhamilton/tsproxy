@@ -16,6 +16,7 @@
         --accent: #38bdf8;
         --ok: #22c55e;
         --warn: #f59e0b;
+        --warn-text: #fcd34d;
         --err: #ef4444;
         --off: #64748b;
       }
@@ -30,6 +31,7 @@
           --accent: #0284c7;
           --ok: #16a34a;
           --warn: #d97706;
+          --warn-text: #92400e;
           --err: #dc2626;
           --off: #94a3b8;
         }
@@ -158,6 +160,31 @@
         border: 1px solid var(--border);
       }
       .btn:disabled { opacity: 0.5; cursor: default; }
+      .perm-callout {
+        background: rgba(245, 158, 11, 0.12);
+        border: 1px solid rgba(245, 158, 11, 0.4);
+        border-radius: 8px;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .perm-callout[hidden] { display: none; }
+      .perm-callout-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--warn-text);
+      }
+      .perm-callout-body {
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--text);
+      }
+      .perm-callout-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 2px;
+      }
       .feedback { font-size: 12px; color: var(--ok); min-height: 16px; }
     </style>
   </head>

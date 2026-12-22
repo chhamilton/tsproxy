@@ -27,6 +27,7 @@ export class NetworkRecoveryScheduler {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
 
   private pendingReason: string | null = null;
+  private pendingForceReset = false;
   private activeSeq = 0;
   private inFlight = false;
   private currentReason: string | null = null;
@@ -76,20 +77,23 @@ export class NetworkRecoveryScheduler {
     void this.runSerialized("offline", false);
   }
 
-  triggerRecovery(reason: string): void {
+  triggerRecovery(reason: string, forceReset = true): void {
     if (this.stopped) return;
     this.activeSeq += 1;
     this.clearSettleTimer();
     this.pendingReason = reason;
+    this.pendingForceReset = this.pendingForceReset || forceReset;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
     }
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       const runReason = this.pendingReason ?? reason;
+      const runForceReset = this.pendingForceReset;
       this.pendingReason = null;
+      this.pendingForceReset = false;
       const seq = this.activeSeq;
-      void this.executeRecoverySequence(seq, runReason, true);
+      void this.executeRecoverySequence(seq, runReason, runForceReset);
     }, this.debounceMs);
   }
 
@@ -124,6 +128,7 @@ export class NetworkRecoveryScheduler {
       this.debounceTimer = null;
     }
     this.pendingReason = null;
+    this.pendingForceReset = false;
     this.clearSettleTimer();
   }
 
@@ -194,6 +199,9 @@ export class NetworkRecoveryScheduler {
   ): Promise<void> {
     const res = await this.runSerialized(reason, forceReset);
     if (this.stopped || seq !== this.activeSeq) {
+      return;
+    }
+    if (!forceReset && res && !res.changed && res.hasIP && res.healthy) {
       return;
     }
     this.scheduleSettleStep(seq, 0, Boolean(res?.resetRan));

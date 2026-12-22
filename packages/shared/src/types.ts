@@ -230,6 +230,8 @@ export interface SocksServerDiagnostics {
   lastErrorAt: number | null;
 }
 
+export type LocalNetworkPermissionState = "granted" | "prompt" | "denied" | "unknown";
+
 export interface UdpBridgeDiagnostics {
   available: boolean;
   enabled: boolean;
@@ -240,6 +242,7 @@ export interface UdpBridgeDiagnostics {
   rxDropped: number;
   txErrors: number;
   rebinds: number;
+  localNetworkPermission?: LocalNetworkPermissionState;
   lastError: string | null;
 }
 
@@ -304,6 +307,7 @@ export type AdminRpcRequest =
   | { reqId: string; method: "engine.createInvite" }
   | { reqId: string; method: "engine.getStatus" }
   | { reqId: string; method: "engine.minimize" }
+  | { reqId: string; method: "engine.requestLocalNetworkPermission" }
   | { reqId: string; method: "sshRelay.setConfig"; params: Partial<SshRelayConfig> }
   | { reqId: string; method: "proxy.syncMode"; params: { mode: ProxyMode; failClosed: boolean } }
   | { reqId: string; method: "control.ping" };

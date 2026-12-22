@@ -16,6 +16,8 @@
    Enables UDP transport in `wgengine/magicsock` and `net/netcheck` on `js/wasm` when a `PacketListener` is supplied (used by TsProxy's Direct Sockets `UDPSocket` bridge for P2P WireGuard connections).
 3. **`0003-derp-derphttp-wgengine-magicsock-keep-WebSocket-DERP.patch`**
    Preserves WebSocket DERP connections across magicsock rebinds so UDP socket errors/rebinds do not unnecessarily drop the control/DERP fallback path on `js/wasm`.
+4. **`0004-net-wsconn-nonblocking-close-and-read-on-js-wasm.patch`**
+   Makes `wsconn.NetConn`'s `Close()` non-blocking and unblocks `Read()`/`Write()`/deadlines immediately on `js/wasm` so black-holed WebSockets during Wi-Fi switches cannot stall `DisconnectControl()` or DERP reconnects waiting on `coder/websocket`'s close handshake.
 
 ## How It Works
 

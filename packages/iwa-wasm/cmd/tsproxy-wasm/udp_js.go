@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -361,10 +360,11 @@ func (c *jsPacketConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error
 	for {
 		c.mu.Lock()
 		closed := c.closed
+		closedByBridge := c.closedByBridge
 		dl := c.readDeadline
 		c.mu.Unlock()
 		if closed {
-			return 0, netip.AddrPort{}, net.ErrClosed
+			return 0, netip.AddrPort{}, closedPacketConnErr(closedByBridge)
 		}
 
 		// Fast path: non-blocking read if data is already queued.
@@ -397,7 +397,10 @@ func (c *jsPacketConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error
 			if timer != nil {
 				timer.Stop()
 			}
-			return 0, netip.AddrPort{}, net.ErrClosed
+			c.mu.Lock()
+			byBridge := c.closedByBridge
+			c.mu.Unlock()
+			return 0, netip.AddrPort{}, closedPacketConnErr(byBridge)
 		case <-c.readWake:
 			if timer != nil {
 				timer.Stop()
@@ -423,10 +426,7 @@ func (c *jsPacketConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, e
 	closedByBridge := c.closedByBridge
 	c.mu.Unlock()
 	if closed {
-		if closedByBridge {
-			return 0, fmt.Errorf("udp socket closed by bridge: %w (%w)", io.ErrClosedPipe, net.ErrClosed)
-		}
-		return 0, net.ErrClosed
+		return 0, closedPacketConnErr(closedByBridge)
 	}
 	if !addr.IsValid() {
 		return 0, errors.New("jsPacketConn: invalid destination address")

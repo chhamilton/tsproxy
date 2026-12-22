@@ -1,0 +1,518 @@
+From 732e8160c9925aa05a0eeef918aac3fac21e17c4 Mon Sep 17 00:00:00 2001
+From: Chris Hamilton <chhamilton@gmail.com>
+Date: Tue, 22 Dec 2026 15:45:24 +0000
+Subject: [PATCH] net/wsconn: non-blocking Close and Read on js/wasm
+
+On js/wasm, coder/websocket's Conn.Close() blocks unconditionally on <-c.closed waiting for the browser WebSocket onclose handshake. After a Wi-Fi switch black-holes an old socket, Close() and Read() can stall for 60s+, stalling DisconnectControl() and DERP reconnect.
+
+Make Close() non-blocking on js/wasm and pump Reader() through a goroutine selectable against closedCh so Read(), Write(), and deadline expiry unblock immediately with net.ErrClosed / os.ErrDeadlineExceeded while the browser close handshake completes in the background.
+
+Signed-off-by: Chris Hamilton <chhamilton@gmail.com>
+---
+ net/wsconn/wsconn.go      | 192 ++++++++++++++++++++++++++++++++++----
+ net/wsconn/wsconn_test.go | 180 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 354 insertions(+), 18 deletions(-)
+ create mode 100644 net/wsconn/wsconn_test.go
+
+diff --git a/net/wsconn/wsconn.go b/net/wsconn/wsconn.go
+index fed734c..25085fa 100644
+--- a/net/wsconn/wsconn.go
++++ b/net/wsconn/wsconn.go
+@@ -12,6 +12,8 @@
+ 	"math"
+ 	"net"
+ 	"os"
++	"runtime"
++	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -19,6 +21,18 @@
+ 	"tailscale.com/syncs"
+ )
+ 
++type wsConn interface {
++	Close(code websocket.StatusCode, reason string) error
++	Write(ctx context.Context, typ websocket.MessageType, p []byte) error
++	Reader(ctx context.Context) (websocket.MessageType, io.Reader, error)
++}
++
++type wsReadMsg struct {
++	typ websocket.MessageType
++	r   io.Reader
++	err error
++}
++
+ // NetConn converts a *websocket.Conn into a net.Conn.
+ //
+ // It's for tunneling arbitrary protocols over WebSockets.
+@@ -36,6 +50,9 @@
+ // will be closed with StatusUnsupportedData and an error will be returned.
+ //
+ // Close will close the *websocket.Conn with StatusNormalClosure.
++// On js/wasm, Close does not block waiting for the browser's WebSocket onclose
++// handshake, and Read/Write unblock immediately with net.ErrClosed (or
++// os.ErrDeadlineExceeded when triggered by a deadline).
+ //
+ // When a deadline is hit, the connection will be closed. This is
+ // different from most net.Conn implementations where only the
+@@ -54,54 +71,81 @@
+ // endpoint, or the empty string to makes RemoteAddr() return a place
+ // holder value.
+ func NetConn(ctx context.Context, c *websocket.Conn, msgType websocket.MessageType, remoteAddr string) net.Conn {
++	return newNetConn(ctx, c, msgType, remoteAddr, runtime.GOOS == "js")
++}
++
++func newNetConn(ctx context.Context, c wsConn, msgType websocket.MessageType, remoteAddr string, nonBlockingClose bool) net.Conn {
+ 	nc := &netConn{
+-		c:          c,
+-		msgType:    msgType,
+-		remoteAddr: remoteAddr,
++		c:                c,
++		msgType:          msgType,
++		remoteAddr:       remoteAddr,
++		nonBlockingClose: nonBlockingClose,
++		closedCh:         make(chan struct{}),
++		msgCh:            make(chan wsReadMsg),
+ 	}
+ 
+-	var writeCancel context.CancelFunc
+-	nc.writeContext, writeCancel = context.WithCancel(ctx)
++	nc.writeContext, nc.writeCancel = context.WithCancel(ctx)
+ 	nc.writeTimer = time.AfterFunc(math.MaxInt64, func() {
+ 		nc.afterWriteDeadline.Store(true)
++		if nc.nonBlockingClose {
++			_ = nc.Close()
++			return
++		}
+ 		if nc.writing.Load() {
+-			writeCancel()
++			nc.writeCancel()
+ 		}
+ 	})
+ 	if !nc.writeTimer.Stop() {
+ 		<-nc.writeTimer.C
+ 	}
+ 
+-	var readCancel context.CancelFunc
+-	nc.readContext, readCancel = context.WithCancel(ctx)
++	nc.readContext, nc.readCancel = context.WithCancel(ctx)
+ 	nc.readTimer = time.AfterFunc(math.MaxInt64, func() {
+ 		nc.afterReadDeadline.Store(true)
++		if nc.nonBlockingClose {
++			_ = nc.Close()
++			return
++		}
+ 		if nc.reading.Load() {
+-			readCancel()
++			nc.readCancel()
+ 		}
+ 	})
+ 	if !nc.readTimer.Stop() {
+ 		<-nc.readTimer.C
+ 	}
+ 
++	nc.pumpCtx, nc.pumpCancel = context.WithCancel(nc.readContext)
+ 	return nc
+ }
+ 
+ type netConn struct {
+-	c          *websocket.Conn
+-	msgType    websocket.MessageType
+-	remoteAddr string
++	c                wsConn
++	msgType          websocket.MessageType
++	remoteAddr       string
++	nonBlockingClose bool
++
++	closeOnce sync.Once
++	closedCh  chan struct{}
++
++	deadlineMu syncs.Mutex
+ 
+ 	writeTimer         *time.Timer
+ 	writeContext       context.Context
++	writeCancel        context.CancelFunc
+ 	writing            atomic.Bool
+ 	afterWriteDeadline atomic.Bool
+ 
+ 	readTimer         *time.Timer
+ 	readContext       context.Context
++	readCancel        context.CancelFunc
+ 	reading           atomic.Bool
+ 	afterReadDeadline atomic.Bool
+ 
++	pumpOnce   sync.Once
++	pumpCtx    context.Context
++	pumpCancel context.CancelFunc
++	msgCh      chan wsReadMsg
++
+ 	readMu syncs.Mutex
+ 	// eofed is true if the reader should return io.EOF from the Read call.
+ 	//
+@@ -113,14 +157,49 @@ type netConn struct {
+ 
+ var _ net.Conn = &netConn{}
+ 
++func (c *netConn) closedReadErr() error {
++	if c.afterReadDeadline.Load() {
++		return os.ErrDeadlineExceeded
++	}
++	return net.ErrClosed
++}
++
++func (c *netConn) closedWriteErr() error {
++	if c.afterWriteDeadline.Load() {
++		return os.ErrDeadlineExceeded
++	}
++	return net.ErrClosed
++}
++
+ func (c *netConn) Close() error {
+-	return c.c.Close(websocket.StatusNormalClosure, "")
++	if !c.nonBlockingClose {
++		return c.c.Close(websocket.StatusNormalClosure, "")
++	}
++	c.closeOnce.Do(func() {
++		c.deadlineMu.Lock()
++		c.readTimer.Stop()
++		c.writeTimer.Stop()
++		c.deadlineMu.Unlock()
++		close(c.closedCh)
++		c.pumpCancel()
++		go func() {
++			_ = c.c.Close(websocket.StatusNormalClosure, "")
++		}()
++	})
++	return nil
+ }
+ 
+ func (c *netConn) Write(p []byte) (int, error) {
+ 	if c.afterWriteDeadline.Load() {
+ 		return 0, os.ErrDeadlineExceeded
+ 	}
++	if c.nonBlockingClose {
++		select {
++		case <-c.closedCh:
++			return 0, c.closedWriteErr()
++		default:
++		}
++	}
+ 
+ 	if swapped := c.writing.CompareAndSwap(false, true); !swapped {
+ 		panic("Concurrent writes not allowed")
+@@ -129,16 +208,48 @@ func (c *netConn) Write(p []byte) (int, error) {
+ 
+ 	err := c.c.Write(c.writeContext, c.msgType, p)
+ 	if err != nil {
++		if c.nonBlockingClose {
++			select {
++			case <-c.closedCh:
++				return 0, c.closedWriteErr()
++			default:
++			}
++		}
+ 		return 0, err
+ 	}
+ 
+ 	return len(p), nil
+ }
+ 
++func (c *netConn) startReaderPump() {
++	c.pumpOnce.Do(func() {
++		go func() {
++			for {
++				typ, r, err := c.c.Reader(c.pumpCtx)
++				select {
++				case c.msgCh <- wsReadMsg{typ: typ, r: r, err: err}:
++				case <-c.closedCh:
++					return
++				}
++				if err != nil {
++					return
++				}
++			}
++		}()
++	})
++}
++
+ func (c *netConn) Read(p []byte) (int, error) {
+ 	if c.afterReadDeadline.Load() {
+ 		return 0, os.ErrDeadlineExceeded
+ 	}
++	if c.nonBlockingClose {
++		select {
++		case <-c.closedCh:
++			return 0, c.closedReadErr()
++		default:
++		}
++	}
+ 
+ 	c.readMu.Lock()
+ 	defer c.readMu.Unlock()
+@@ -152,7 +263,22 @@ func (c *netConn) Read(p []byte) (int, error) {
+ 	}
+ 
+ 	if c.reader == nil {
+-		typ, r, err := c.c.Reader(c.readContext)
++		var (
++			typ websocket.MessageType
++			r   io.Reader
++			err error
++		)
++		if c.nonBlockingClose {
++			c.startReaderPump()
++			select {
++			case <-c.closedCh:
++				return 0, c.closedReadErr()
++			case msg := <-c.msgCh:
++				typ, r, err = msg.typ, msg.r, msg.err
++			}
++		} else {
++			typ, r, err = c.c.Reader(c.readContext)
++		}
+ 		if err != nil {
+ 			switch websocket.CloseStatus(err) {
+ 			case websocket.StatusNormalClosure, websocket.StatusGoingAway:
+@@ -207,21 +333,51 @@ func (c *netConn) SetDeadline(t time.Time) error {
+ }
+ 
+ func (c *netConn) SetWriteDeadline(t time.Time) error {
++	var expired bool
++	c.deadlineMu.Lock()
+ 	if t.IsZero() {
+ 		c.writeTimer.Stop()
++		c.afterWriteDeadline.Store(false)
++	} else if d := time.Until(t); d <= 0 {
++		c.writeTimer.Stop()
++		c.afterWriteDeadline.Store(true)
++		expired = true
+ 	} else {
+-		c.writeTimer.Reset(time.Until(t))
++		c.afterWriteDeadline.Store(false)
++		c.writeTimer.Reset(d)
++	}
++	c.deadlineMu.Unlock()
++	if expired {
++		if c.nonBlockingClose {
++			_ = c.Close()
++		} else if c.writing.Load() {
++			c.writeCancel()
++		}
+ 	}
+-	c.afterWriteDeadline.Store(false)
+ 	return nil
+ }
+ 
+ func (c *netConn) SetReadDeadline(t time.Time) error {
++	var expired bool
++	c.deadlineMu.Lock()
+ 	if t.IsZero() {
+ 		c.readTimer.Stop()
++		c.afterReadDeadline.Store(false)
++	} else if d := time.Until(t); d <= 0 {
++		c.readTimer.Stop()
++		c.afterReadDeadline.Store(true)
++		expired = true
+ 	} else {
+-		c.readTimer.Reset(time.Until(t))
++		c.afterReadDeadline.Store(false)
++		c.readTimer.Reset(d)
++	}
++	c.deadlineMu.Unlock()
++	if expired {
++		if c.nonBlockingClose {
++			_ = c.Close()
++		} else if c.reading.Load() {
++			c.readCancel()
++		}
+ 	}
+-	c.afterReadDeadline.Store(false)
+ 	return nil
+ }
+diff --git a/net/wsconn/wsconn_test.go b/net/wsconn/wsconn_test.go
+new file mode 100644
+index 0000000..7753733
+--- /dev/null
++++ b/net/wsconn/wsconn_test.go
+@@ -0,0 +1,180 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package wsconn
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/coder/websocket"
++)
++
++type blockingWSConn struct {
++	gate       chan struct{}
++	closeStart chan struct{}
++	closeDone  chan struct{}
++	closeOnce  sync.Once
++	startOnce  sync.Once
++	msgs       chan wsReadMsg
++}
++
++func newBlockingWSConn() *blockingWSConn {
++	return &blockingWSConn{
++		gate:       make(chan struct{}),
++		closeStart: make(chan struct{}),
++		closeDone:  make(chan struct{}),
++		msgs:       make(chan wsReadMsg, 4),
++	}
++}
++
++func (b *blockingWSConn) release() {
++	b.closeOnce.Do(func() {
++		close(b.gate)
++	})
++}
++
++func (b *blockingWSConn) Close(websocket.StatusCode, string) error {
++	b.startOnce.Do(func() { close(b.closeStart) })
++	<-b.gate
++	select {
++	case <-b.closeDone:
++	default:
++		close(b.closeDone)
++	}
++	return nil
++}
++
++func (b *blockingWSConn) Write(_ context.Context, _ websocket.MessageType, _ []byte) error {
++	return nil
++}
++
++func (b *blockingWSConn) Reader(_ context.Context) (websocket.MessageType, io.Reader, error) {
++	select {
++	case m := <-b.msgs:
++		return m.typ, m.r, m.err
++	case <-b.gate:
++		return 0, nil, net.ErrClosed
++	}
++}
++
++func TestNonBlockingCloseAndRead(t *testing.T) {
++	mock := newBlockingWSConn()
++	defer mock.release()
++
++	nc := newNetConn(context.Background(), mock, websocket.MessageBinary, "wss://example.invalid/derp", true)
++
++	readDone := make(chan error, 1)
++	go func() {
++		var buf [32]byte
++		_, err := nc.Read(buf[:])
++		readDone <- err
++	}()
++
++	time.Sleep(20 * time.Millisecond)
++
++	closeStart := time.Now()
++	if err := nc.Close(); err != nil {
++		t.Fatalf("Close() = %v, want nil", err)
++	}
++	if elapsed := time.Since(closeStart); elapsed >= 100*time.Millisecond {
++		t.Fatalf("Close() blocked for %v; want <100ms", elapsed)
++	}
++
++	select {
++	case err := <-readDone:
++		if !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("Read() err = %v, want net.ErrClosed", err)
++		}
++	case <-time.After(100 * time.Millisecond):
++		t.Fatal("Read() did not unblock within 100ms after Close()")
++	}
++
++	if _, err := nc.Write([]byte("after-close")); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("Write() after Close() err = %v, want net.ErrClosed", err)
++	}
++
++	// Ensure background close starts and completes cleanly once the gate opens.
++	select {
++	case <-mock.closeStart:
++	case <-time.After(200 * time.Millisecond):
++		t.Fatal("background Close() was never invoked")
++	}
++	mock.release()
++	select {
++	case <-mock.closeDone:
++	case <-time.After(200 * time.Millisecond):
++		t.Fatal("background Close() did not complete after releasing gate")
++	}
++}
++
++func TestNonBlockingReadDeadline(t *testing.T) {
++	mock := newBlockingWSConn()
++	defer mock.release()
++
++	nc := newNetConn(context.Background(), mock, websocket.MessageBinary, "wss://example.invalid/derp", true)
++	if err := nc.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
++		t.Fatalf("SetReadDeadline() = %v", err)
++	}
++
++	start := time.Now()
++	var buf [32]byte
++	_, err := nc.Read(buf[:])
++	if !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("Read() err = %v, want os.ErrDeadlineExceeded", err)
++	}
++	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
++		t.Fatalf("Read() blocked for %v; want <200ms", elapsed)
++	}
++}
++
++func TestNonBlockingNormalReadWrite(t *testing.T) {
++	mock := newBlockingWSConn()
++	defer mock.release()
++
++	nc := newNetConn(context.Background(), mock, websocket.MessageBinary, "wss://example.invalid/derp", true)
++	defer nc.Close()
++
++	mock.msgs <- wsReadMsg{
++		typ: websocket.MessageBinary,
++		r:   bytes.NewReader([]byte("hello world")),
++	}
++	mock.msgs <- wsReadMsg{
++		err: websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "bye"},
++	}
++
++	part := make([]byte, 5)
++	n, err := nc.Read(part)
++	if err != nil || string(part[:n]) != "hello" {
++		t.Fatalf("first Read = (%q, %v), want (%q, nil)", string(part[:n]), err, "hello")
++	}
++
++	rest := make([]byte, 16)
++	n, err = nc.Read(rest)
++	if err != nil || string(rest[:n]) != " world" {
++		t.Fatalf("second Read = (%q, %v), want (%q, nil)", string(rest[:n]), err, " world")
++	}
++
++	// EOF on the message reader clears c.reader and returns (0, nil) matching upstream behavior.
++	n, err = nc.Read(rest)
++	if err != nil || n != 0 {
++		t.Fatalf("message-boundary Read = (%d, %v), want (0, nil)", n, err)
++	}
++
++	// Next Read observes StatusNormalClosure -> io.EOF.
++	_, err = nc.Read(rest)
++	if !errors.Is(err, io.EOF) {
++		t.Fatalf("close Read err = %v, want io.EOF", err)
++	}
++
++	if n, err := nc.Write([]byte("ping")); err != nil || n != 4 {
++		t.Fatalf("Write = (%d, %v), want (4, nil)", n, err)
++	}
++}

@@ -4,6 +4,7 @@ import {
   AdminRpcRequest,
   ClockStats,
   EngineStatus,
+  LocalNetworkPermissionState,
   PeerInfo,
   ProxyMode,
   TailscalePrefs,
@@ -11,6 +12,7 @@ import {
   resolveControlUrl,
 } from "@tsproxy/shared";
 import { CorpRelayV4Server } from "../net/corp-relay-v4.js";
+import { LocalNetworkPermissionMonitor } from "../net/local-network-permission.js";
 import { ModeAwareDialer } from "../net/mode-dialer.js";
 import {
   NetworkRecoveryScheduler,
@@ -27,6 +29,7 @@ type WorkerInbound =
   | { type: "init"; clockSab: SharedArrayBuffer | null; extensionId: string }
   | { type: "rpc"; req: AdminRpcRequest }
   | { type: "network-event"; reason: string }
+  | { type: "local-network-permission"; state: LocalNetworkPermissionState }
   | { type: "shutdown" };
 
 interface WasmSnapshotPayload {
@@ -66,6 +69,9 @@ let wsBindError: string | null = null;
 let socksBindError: string | null = null;
 let wasmError: string | null = null;
 let udpProbeError: string | null = null;
+let localNetworkPermission: LocalNetworkPermissionState = "unknown";
+let pendingUdpUpgrade = false;
+let isShuttingDown = false;
 let wasmRuntimeLoadPromise: Promise<void> | null = null;
 let networkListenersAttached = false;
 let engineGen = 0;
@@ -75,8 +81,17 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let lastSeenWakeJumps = 0;
 let lastHeartbeatIntervalWall = Date.now();
 
+const localNetPermMonitor = new LocalNetworkPermissionMonitor({
+  onChange: (next) => {
+    handleLocalNetworkPermissionUpdate(next);
+  },
+});
+
 const networkRecovery = new NetworkRecoveryScheduler({
   refresh: async (reason, forceReset): Promise<NetworkRefreshResult | null> => {
+    if (reason !== "offline") {
+      udpBridge?.kickRecovery();
+    }
     const eng = wasmEngine;
     if (!eng?.refreshNetwork) {
       return null;
@@ -135,9 +150,36 @@ function readClockStats(): ClockStats | undefined {
   };
 }
 
+function handleLocalNetworkPermissionUpdate(next: LocalNetworkPermissionState): void {
+  localNetworkPermission = next;
+  if (isShuttingDown) {
+    return;
+  }
+  const directUdpPref = store.getState().prefs.directUdp ?? true;
+  if (next === "granted") {
+    udpProbeError = null;
+    if (directUdpPref && !udpBridge && !pendingUdpUpgrade && wasmReadyPromise !== null) {
+      pendingUdpUpgrade = true;
+      wasmReadyPromise = startWasmEngineInstance(store.getState().prefs);
+    }
+  } else if (next === "denied") {
+    if (directUdpPref) {
+      udpProbeError = "Local network permission denied";
+      if (udpBridge !== null) {
+        wasmReadyPromise = startWasmEngineInstance(store.getState().prefs);
+      }
+    }
+  } else if (next === "prompt") {
+    if (directUdpPref && !udpBridge) {
+      udpProbeError = "Local network permission required for direct P2P";
+    }
+  }
+  broadcastAll();
+}
+
 function buildUdpDiag(): UdpBridgeDiagnostics {
   if (udpBridge) {
-    return { ...udpBridge.getDiagnostics(), enabled: true };
+    return { ...udpBridge.getDiagnostics(), enabled: true, localNetworkPermission };
   }
   const directUdpPref = store.getState().prefs.directUdp ?? true;
   return {
@@ -150,7 +192,15 @@ function buildUdpDiag(): UdpBridgeDiagnostics {
     rxDropped: 0,
     txErrors: 0,
     rebinds: 0,
-    lastError: directUdpPref ? udpProbeError : null,
+    localNetworkPermission,
+    lastError: directUdpPref
+      ? (udpProbeError ??
+        (localNetworkPermission === "prompt"
+          ? "Local network permission required for direct P2P"
+          : localNetworkPermission === "denied"
+            ? "Local network permission denied"
+            : null))
+      : null,
   };
 }
 
@@ -308,11 +358,24 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
             broadcastAll();
           }
         },
+        onRebindNeeded: () => {
+          if (gen === engineGen) {
+            networkRecovery.triggerRecovery("udp-rebind");
+          }
+        },
       });
       if (await candidateUdp.probeAvailability()) {
+        const probedPerm = candidateUdp.getDiagnostics().localNetworkPermission;
+        if (probedPerm && probedPerm !== "unknown") {
+          localNetworkPermission = probedPerm;
+        }
         udpBridge = candidateUdp;
         activeUdpBridge = candidateUdp;
       } else {
+        const probedPerm = candidateUdp.getDiagnostics().localNetworkPermission;
+        if (probedPerm && probedPerm !== "unknown") {
+          localNetworkPermission = probedPerm;
+        }
         udpBridge = null;
         udpProbeError = candidateUdp.getDiagnostics().lastError;
         console.warn(
@@ -382,6 +445,10 @@ async function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
     }
     wasmError = `WASM engine init failed: ${(err as Error).message || String(err)}`;
     broadcastAll();
+  } finally {
+    if (gen === engineGen) {
+      pendingUdpUpgrade = false;
+    }
   }
 }
 
@@ -489,6 +556,8 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
       // Diagnostic error already recorded on sshRelayServer
     }
   }
+
+  localNetworkPermission = await localNetPermMonitor.start();
 
   // Announce immediately so the extension launch handshake completes well within its timeout
   // while Go/WASM loads and initializes asynchronously.
@@ -641,6 +710,12 @@ async function handleRpc(req: AdminRpcRequest): Promise<void> {
         result = { handledByExtension: true };
         break;
       }
+      case "engine.requestLocalNetworkPermission": {
+        const state = await localNetPermMonitor.refresh();
+        handleLocalNetworkPermissionUpdate(state);
+        result = { state };
+        break;
+      }
       case "sshRelay.setConfig": {
         const cur = store.getState().sshRelay;
         const nextEnabled =
@@ -711,6 +786,8 @@ async function handleRpc(req: AdminRpcRequest): Promise<void> {
 }
 
 async function handleShutdown(): Promise<void> {
+  isShuttingDown = true;
+  localNetPermMonitor.stop();
   networkRecovery.stop();
   if (heartbeatTimer !== null) {
     clearInterval(heartbeatTimer);
@@ -739,9 +816,13 @@ self.onmessage = (ev: MessageEvent<WorkerInbound>) => {
   } else if (msg.type === "network-event") {
     if (msg.reason === "offline") {
       networkRecovery.notifyOffline();
+    } else if (msg.reason === "visible") {
+      networkRecovery.triggerRecovery("visible", false);
     } else {
-      networkRecovery.triggerRecovery(msg.reason);
+      networkRecovery.triggerRecovery(msg.reason, true);
     }
+  } else if (msg.type === "local-network-permission") {
+    handleLocalNetworkPermissionUpdate(msg.state);
   } else if (msg.type === "shutdown") {
     void handleShutdown();
   }

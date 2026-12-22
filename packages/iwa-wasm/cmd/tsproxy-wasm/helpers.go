@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -56,6 +58,10 @@ func toIpnPrefs(in wasmPrefsInput) *ipn.Prefs {
 	return p
 }
 
+func hasAuthenticatedSelfNode(p *ipnstate.PeerStatus) bool {
+	return p != nil && (p.InNetworkMap || len(p.TailscaleIPs) > 0 || strings.TrimSpace(p.DNSName) != "")
+}
+
 func convertPeerStatus(p *ipnstate.PeerStatus, pqCapable bool) wasmPeerInfo {
 	ips := make([]string, 0, len(p.TailscaleIPs))
 	for _, addr := range p.TailscaleIPs {
@@ -98,6 +104,13 @@ func convertPeerStatus(p *ipnstate.PeerStatus, pqCapable bool) wasmPeerInfo {
 	}
 }
 
+func closedPacketConnErr(closedByBridge bool) error {
+	if closedByBridge {
+		return fmt.Errorf("udp socket closed by bridge: %w", io.ErrClosedPipe)
+	}
+	return net.ErrClosed
+}
+
 func hasTransportRecoveryWarning(state ipn.State, hs *health.State) bool {
 	if state != ipn.Running {
 		return true
@@ -111,6 +124,7 @@ func hasTransportRecoveryWarning(state ipn.State, hs *health.State) bool {
 		tsconst.HealthWarnableDERPTimedOut,
 		tsconst.HealthWarnableMapResponseTimeout,
 		tsconst.HealthWarnableNetworkStatus,
+		tsconst.HealthWarnableNoUDP4Bind,
 	} {
 		if _, ok := hs.Warnings[code]; ok {
 			return true

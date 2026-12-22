@@ -4,8 +4,13 @@ import {
   AdminPortOutbound,
   AdminRpcRequest,
   EngineStatus,
+  LocalNetworkPermissionState,
   formatCountdown,
 } from "@tsproxy/shared";
+import {
+  queryLocalNetworkPermissionState,
+  requestLocalNetworkPermissionProbe,
+} from "../net/local-network-permission.js";
 
 let trustedPolicy: TrustedTypePolicyLike | null = null;
 
@@ -35,6 +40,10 @@ function createTrustedWorker(scriptUrl: URL): Worker {
 
 interface StubElements {
   card: HTMLElement;
+  permCallout: HTMLElement;
+  permTitle: HTMLElement;
+  permBody: HTMLElement;
+  permActionBtn: HTMLButtonElement;
   mainDot: HTMLElement;
   mainLabel: HTMLElement;
   sshDot: HTMLElement;
@@ -69,6 +78,22 @@ function buildPassiveDom(): StubElements {
   note.className = "note";
   note.textContent =
     "All configuration lives in the TsProxy Chrome extension. Minimize this window — closing it stops the tunnel.";
+
+  const permCallout = document.createElement("section");
+  permCallout.className = "perm-callout";
+  permCallout.hidden = true;
+  const permTitle = document.createElement("div");
+  permTitle.className = "perm-callout-title";
+  const permBody = document.createElement("div");
+  permBody.className = "perm-callout-body";
+  const permActions = document.createElement("div");
+  permActions.className = "perm-callout-actions";
+  const permActionBtn = document.createElement("button");
+  permActionBtn.type = "button";
+  permActionBtn.className = "btn";
+  permActionBtn.textContent = "Grant Local Network Access";
+  permActions.append(permActionBtn);
+  permCallout.append(permTitle, permBody, permActions);
 
   const sectionPresence = document.createElement("section");
   sectionPresence.className = "section";
@@ -158,11 +183,15 @@ function buildPassiveDom(): StubElements {
   copyFeedback.className = "feedback";
 
   sectionShare.append(shareLabel, shareRow, shareMeta, copyFeedback);
-  card.append(header, note, sectionPresence, sectionShare);
+  card.append(header, note, permCallout, sectionPresence, sectionShare);
   root.appendChild(card);
 
   return {
     card,
+    permCallout,
+    permTitle,
+    permBody,
+    permActionBtn,
     mainDot,
     mainLabel,
     sshDot,
@@ -234,6 +263,8 @@ let reconnectTimer: number | null = null;
 let backoffMs = 300;
 let inviteTickTimer: number | null = null;
 let localRpcCounter = 0;
+let permissionPromptInFlight: Promise<LocalNetworkPermissionState> | null = null;
+let autoPromptedLocalNetwork = false;
 const pendingWindowRpcs = new Map<
   string,
   { resolve: (result: unknown) => void; reject: (err: Error) => void }
@@ -336,6 +367,102 @@ function renderUi(): void {
   }
 
   renderInviteUi();
+  renderPermissionCallout();
+  maybeAutoPromptLocalNetwork();
+}
+
+function renderPermissionCallout(): void {
+  const udpDiag = latestStatus?.udpDiag;
+  const directUdpEnabled = latestStatus?.prefs.directUdp !== false;
+  if (!directUdpEnabled || !udpDiag) {
+    ui.permCallout.hidden = true;
+    return;
+  }
+  if (udpDiag.enabled) {
+    autoPromptedLocalNetwork = false;
+    ui.permCallout.hidden = true;
+    return;
+  }
+
+  const perm = udpDiag.localNetworkPermission ?? "unknown";
+  const showCallout =
+    perm === "prompt" || perm === "denied" || (perm === "unknown" && udpDiag.lastError !== null);
+  ui.permCallout.hidden = !showCallout;
+  if (!showCallout) {
+    return;
+  }
+
+  if (perm === "prompt") {
+    ui.permTitle.textContent = "Local Network Permission Needed";
+    ui.permBody.textContent =
+      "Direct P2P UDP is currently relaying via DERP. Grant Local Network Access to enable direct connections.";
+    ui.permActionBtn.textContent = permissionPromptInFlight
+      ? "Waiting for approval…"
+      : "Grant Local Network Access";
+  } else if (perm === "denied") {
+    ui.permTitle.textContent = "Local Network Permission Blocked";
+    ui.permBody.textContent =
+      "Direct P2P UDP is blocked (relaying via DERP). Enable Local Network Access in this window's site permissions icon in the title bar, then re-check.";
+    ui.permActionBtn.textContent = permissionPromptInFlight ? "Checking…" : "Re-check";
+  } else {
+    ui.permTitle.textContent = "Direct UDP Unavailable";
+    ui.permBody.textContent = `Direct P2P UDP could not start (${udpDiag.lastError ?? "unavailable"}). Traffic is relaying via DERP.`;
+    ui.permActionBtn.textContent = permissionPromptInFlight
+      ? "Waiting for approval…"
+      : "Retry Direct UDP";
+  }
+  ui.permActionBtn.disabled = permissionPromptInFlight !== null;
+}
+
+function triggerLocalNetworkPermissionPrompt(
+  explicit: boolean
+): Promise<LocalNetworkPermissionState> {
+  if (permissionPromptInFlight) {
+    return permissionPromptInFlight;
+  }
+  if (!explicit) {
+    autoPromptedLocalNetwork = true;
+  }
+  if (explicit) {
+    try {
+      window.focus();
+    } catch {
+      // Best-effort only
+    }
+  }
+  const attempt = (async () => {
+    try {
+      const state = await requestLocalNetworkPermissionProbe();
+      engineWorker.postMessage({ type: "local-network-permission", state });
+      return state;
+    } finally {
+      permissionPromptInFlight = null;
+      renderPermissionCallout();
+    }
+  })();
+  permissionPromptInFlight = attempt;
+  renderPermissionCallout();
+  return attempt;
+}
+
+function maybeAutoPromptLocalNetwork(): void {
+  const udpDiag = latestStatus?.udpDiag;
+  if (
+    latestStatus?.prefs.directUdp === false ||
+    !udpDiag ||
+    udpDiag.enabled ||
+    udpDiag.localNetworkPermission !== "prompt"
+  ) {
+    return;
+  }
+  if (
+    document.visibilityState === "visible" &&
+    document.hasFocus() &&
+    !autoPromptedLocalNetwork &&
+    !permissionPromptInFlight
+  ) {
+    void triggerLocalNetworkPermissionPrompt(false);
+  }
 }
 
 function legacyExecCopy(text: string): boolean {
@@ -424,6 +551,23 @@ ui.copyBtn.addEventListener("click", () => {
 
 ui.newKeyBtn.addEventListener("click", () => {
   void generateAndCopyInvite();
+});
+
+ui.permActionBtn.addEventListener("click", () => {
+  const perm = latestStatus?.udpDiag?.localNetworkPermission ?? "unknown";
+  if (perm === "denied") {
+    ui.permActionBtn.disabled = true;
+    ui.permActionBtn.textContent = "Checking…";
+    void queryLocalNetworkPermissionState()
+      .then((state) => {
+        engineWorker.postMessage({ type: "local-network-permission", state });
+      })
+      .finally(() => {
+        renderPermissionCallout();
+      });
+    return;
+  }
+  void triggerLocalNetworkPermissionPrompt(true);
 });
 
 // Start anti-throttling Clock Worker + Engine Dedicated Worker
@@ -522,6 +666,16 @@ function connectAdminPort(): void {
     port.onMessage.addListener((raw: unknown) => {
       const msg = raw as AdminPortOutbound;
       if (msg?.type === "RPC_REQUEST") {
+        if (msg.req.method === "engine.requestLocalNetworkPermission") {
+          void triggerLocalNetworkPermissionPrompt(true);
+          sendToAdminPort({
+            type: "RPC_RESPONSE",
+            reqId: msg.req.reqId,
+            ok: true,
+            result: { triggered: true },
+          });
+          return;
+        }
         engineWorker.postMessage({ type: "rpc", req: msg.req });
       }
     });
@@ -576,7 +730,6 @@ engineWorker.postMessage({
 connectAdminPort();
 
 let lastHiddenAt: number | null = null;
-let lastVisibleCheck = Date.now();
 
 const triggerWindowReconnect = () => {
   if (!mainExtConnected) {
@@ -584,6 +737,10 @@ const triggerWindowReconnect = () => {
     connectAdminPort();
   }
 };
+
+window.addEventListener("focus", () => {
+  maybeAutoPromptLocalNetwork();
+});
 
 window.addEventListener("online", () => {
   triggerWindowReconnect();
@@ -604,13 +761,10 @@ document.addEventListener("visibilitychange", () => {
     lastHiddenAt = Date.now();
     return;
   }
-  const now = Date.now();
-  const hiddenMs = lastHiddenAt !== null ? now - lastHiddenAt : 0;
-  const gapMs = now - lastVisibleCheck;
+  const hiddenMs = lastHiddenAt !== null ? Date.now() - lastHiddenAt : 0;
   lastHiddenAt = null;
-  lastVisibleCheck = now;
   triggerWindowReconnect();
-  if (hiddenMs > 30_000 || gapMs > 15_000) {
+  if (hiddenMs > 30_000) {
     engineWorker.postMessage({ type: "network-event", reason: "visible" });
   }
 });

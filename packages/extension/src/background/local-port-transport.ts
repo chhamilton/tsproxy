@@ -420,6 +420,7 @@ export class LocalPortTransport {
           focused: true,
           state: "normal",
         });
+        this.lastWindowMinimized = false;
         return { ok: true, windowId: updated.id };
       } catch {
         this.windowId = null;

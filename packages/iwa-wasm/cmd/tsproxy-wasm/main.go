@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall/js"
 	"time"
 
@@ -42,6 +43,23 @@ import (
 
 // AppVersion is stamped at build time via -ldflags "-X main.AppVersion=...".
 var AppVersion = "0.0.0-dev"
+
+var configuredHostname atomic.Pointer[string]
+
+func setConfiguredHostname(name string) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		trimmed = "chromeos-iwa"
+	}
+	configuredHostname.Store(&trimmed)
+}
+
+func getConfiguredHostname() (string, error) {
+	if p := configuredHostname.Load(); p != nil && *p != "" {
+		return *p, nil
+	}
+	return "chromeos-iwa", nil
+}
 
 const maxReadChunkSize = 64 * 1024
 
@@ -167,7 +185,10 @@ type wasmEngine struct {
 	dialer      *tsdial.Dialer
 	netMon      *netmon.Monitor
 	udpListener *jsPacketListener
-	magicSock   interface{ ReSTUN(why string) }
+	magicSock   interface {
+		ReSTUN(why string)
+		SetNetworkUp(up bool)
+	}
 	callbacks   js.Value
 
 	refreshMu   sync.Mutex
@@ -213,6 +234,8 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	if strings.TrimSpace(initPrefs.Hostname) == "" {
 		initPrefs.Hostname = "chromeos-iwa"
 	}
+	setConfiguredHostname(initPrefs.Hostname)
+	hostinfo.SetHostnameFn(getConfiguredHostname)
 
 	logf := func(format string, args ...any) {
 		log.Printf("[tsproxy-wasm] "+format, args...)
@@ -586,6 +609,7 @@ func (e *wasmEngine) applyPrefs(in wasmPrefsInput) error {
 	if hostname == "" {
 		hostname = curPrefs.Hostname()
 	}
+	setConfiguredHostname(hostname)
 
 	if nextControl != curControl {
 		nextPrefs := curPrefs.AsStruct()
@@ -725,7 +749,7 @@ func (e *wasmEngine) buildSnapshot() wasmSnapshot {
 	}
 
 	var selfNode *wasmPeerInfo
-	if st != nil && st.Self != nil {
+	if st != nil && hasAuthenticatedSelfNode(st.Self) {
 		converted := convertPeerStatus(st.Self, true)
 		selfNode = &converted
 	}
@@ -928,11 +952,20 @@ func (e *wasmEngine) refreshNetwork(reason string, forceReset bool) (string, err
 		e.netMon.InjectEvent()
 	}
 
+	if hasIP && reason != "offline" && e.magicSock != nil {
+		// Ensure magicsock doesn't stay stuck with networkUp=false behind netmon.debounce()'s
+		// 1000ms sleep after a brief offline->online Wi-Fi transition.
+		e.magicSock.SetNetworkUp(true)
+	}
+
 	resetRan := false
 	curState := e.lb.State()
 	canReset := wantRunning && curState != ipn.NeedsLogin && curState != ipn.Stopped && reason != "offline" && hasIP
 	cooldownElapsed := time.Since(e.lastResetAt) >= 2500*time.Millisecond
-	shouldReset := canReset && (changed || (forceReset && cooldownElapsed) || (reason == "settle" && e.needsTransportRecovery() && cooldownElapsed))
+	pollCooldownElapsed := time.Since(e.lastResetAt) >= 15*time.Second
+	healthReset := e.needsTransportRecovery() &&
+		(((reason == "settle" || reason == "visible") && cooldownElapsed) || (reason == "poll" && pollCooldownElapsed))
+	shouldReset := canReset && (changed || (forceReset && cooldownElapsed) || healthReset)
 
 	if shouldReset {
 		log.Printf("[tsproxy-wasm] refreshNetwork(%s): resetting UDP, DERP, and control connections (ipChanged=%v, force=%v)", reason, changed, forceReset)
