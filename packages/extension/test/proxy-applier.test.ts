@@ -330,4 +330,59 @@ describe("FailClosedManager", () => {
     expect(mgr.resolveNotificationAction(0, false)).toBe("default");
     expect(mgr.resolveNotificationAction(1, false)).toBe("direct");
   });
+
+  it("delays notification on notifyDelayMs, suppresses on early clear, and fires once on timeout or flush", async () => {
+    vi.useFakeTimers();
+    try {
+      const mgr = new FailClosedManager();
+      let persisted = false;
+
+      // 1. Cleared before grace window expires -> no notification
+      await mgr.activate(
+        "Crashed",
+        "tailnet",
+        true,
+        async () => {
+          persisted = true;
+        },
+        { notifyDelayMs: 12_000 }
+      );
+      expect(persisted).toBe(true);
+      expect(mgr.isActive()).toBe(true);
+      expect(mock.notifCreate).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(11_999);
+      expect(mock.notifCreate).not.toHaveBeenCalled();
+      await mgr.clear();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(mock.notifCreate).not.toHaveBeenCalled();
+
+      // 2. Unrecovered past grace window -> fires once
+      await mgr.activate("Crashed", "tailnet", true, undefined, { notifyDelayMs: 12_000 });
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
+
+      // 3. flushPendingNotification fires immediately and deduplicates timer
+      mock.notifCreate.mockClear();
+      await mgr.activate("Crashed", "tailnet", true, undefined, { notifyDelayMs: 12_000 });
+      expect(mock.notifCreate).not.toHaveBeenCalled();
+      mgr.flushPendingNotification(true);
+      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
+
+      // 4. load() + flushIfGraceElapsed() notifies once grace has elapsed
+      mock.notifCreate.mockClear();
+      mgr.load({ active: true, reason: "Lost before SW sleep", targetMode: "tailnet", at: Date.now() });
+      mgr.flushIfGraceElapsed(true, 12_000);
+      expect(mock.notifCreate).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(12_000);
+      mgr.flushIfGraceElapsed(true, 12_000);
+      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

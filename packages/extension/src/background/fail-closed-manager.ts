@@ -3,12 +3,22 @@ import { FailClosedAlert } from "../shared-types.js";
 
 export const FAIL_CLOSED_NOTIF_ID = "tsproxy-fail-closed";
 export const FAIL_OPEN_NOTIF_ID = "tsproxy-fail-open";
+export const DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS = 12_000;
+
+export interface FailClosedActivateOptions {
+  notifyDelayMs?: number;
+}
 
 export class FailClosedManager {
   private alert: FailClosedAlert | null = null;
+  private notifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private notificationShown = false;
+  private pendingNotifyHasLocalEngine = false;
 
   load(alert: FailClosedAlert | null): void {
     this.alert = alert;
+    this.clearNotifyTimer();
+    this.notificationShown = false;
   }
 
   getAlert(): FailClosedAlert | null {
@@ -19,34 +29,81 @@ export class FailClosedManager {
     return Boolean(this.alert?.active);
   }
 
+  private clearNotifyTimer(): void {
+    if (this.notifyTimer !== null) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+  }
+
+  flushPendingNotification(hasLocalEngine?: boolean): void {
+    if (!this.alert?.active || this.notificationShown) {
+      return;
+    }
+    this.clearNotifyTimer();
+    this.notificationShown = true;
+    const localEngine = hasLocalEngine ?? this.pendingNotifyHasLocalEngine;
+    chrome.notifications.create(FAIL_CLOSED_NOTIF_ID, {
+      type: "basic",
+      iconUrl: "icons/icon-128.png",
+      title: "TsProxy: Tunnel Disconnected (Fail-Closed)",
+      message: `${this.alert.reason}. Targeted traffic is blocked until you relaunch or switch proxy mode.`,
+      requireInteraction: true,
+      buttons: localEngine
+        ? [{ title: "Relaunch Engine" }, { title: "Switch to Default" }]
+        : [{ title: "Switch to Default" }, { title: "Switch to Direct" }],
+    });
+  }
+
+  flushIfGraceElapsed(
+    hasLocalEngine: boolean,
+    graceMs = DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS
+  ): void {
+    if (
+      this.alert?.active &&
+      !this.notificationShown &&
+      Date.now() - this.alert.at >= graceMs
+    ) {
+      this.flushPendingNotification(hasLocalEngine);
+    }
+  }
+
   async activate(
     reason: string,
     targetMode: ProxyMode,
     hasLocalEngine: boolean,
-    afterPersist?: () => Promise<void>
+    afterPersist?: () => Promise<void>,
+    options?: FailClosedActivateOptions
   ): Promise<FailClosedAlert> {
-    this.alert = {
+    this.clearNotifyTimer();
+    this.notificationShown = false;
+    this.pendingNotifyHasLocalEngine = hasLocalEngine;
+    const nextAlert: FailClosedAlert = {
       active: true,
       reason,
       targetMode,
       at: Date.now(),
     };
-    await chrome.storage.session.set({ failClosedAlert: this.alert });
+    this.alert = nextAlert;
+    await chrome.storage.session.set({ failClosedAlert: nextAlert });
     if (afterPersist) {
       await afterPersist();
     }
 
-    chrome.notifications.create(FAIL_CLOSED_NOTIF_ID, {
-      type: "basic",
-      iconUrl: "icons/icon-128.png",
-      title: "TsProxy: Tunnel Disconnected (Fail-Closed)",
-      message: `${reason}. Targeted traffic is blocked until you relaunch or switch proxy mode.`,
-      requireInteraction: true,
-      buttons: hasLocalEngine
-        ? [{ title: "Relaunch Engine" }, { title: "Switch to Default" }]
-        : [{ title: "Switch to Default" }, { title: "Switch to Direct" }],
-    });
-    return this.alert;
+    if (!this.alert?.active || this.alert !== nextAlert) {
+      return nextAlert;
+    }
+
+    const delayMs = options?.notifyDelayMs ?? 0;
+    if (delayMs > 0) {
+      this.notifyTimer = setTimeout(() => {
+        this.notifyTimer = null;
+        this.flushPendingNotification(this.pendingNotifyHasLocalEngine);
+      }, delayMs);
+    } else {
+      this.flushPendingNotification(hasLocalEngine);
+    }
+    return nextAlert;
   }
 
   notifyFailOpen(reason: string): void {
@@ -59,6 +116,8 @@ export class FailClosedManager {
   }
 
   async clear(): Promise<void> {
+    this.clearNotifyTimer();
+    this.notificationShown = false;
     if (!this.alert) {
       return;
     }

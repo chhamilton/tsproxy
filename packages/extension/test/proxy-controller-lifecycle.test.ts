@@ -775,4 +775,161 @@ describe("ProxyController lifecycle hardening", () => {
     expect(order).toEqual(["set:pac_script", "clear"]);
     expect(controller.getSnapshot().proxyMode).toBe("default");
   });
+
+  it("suppresses fail-closed notification on attempt #1 crash when auto-recovery succeeds, and fires on timeout, relaunch failure, attempt #2, or intentional close", async () => {
+    // 1. Attempt #1 crash recovers within 12s -> fail-closed immediate, zero toast
+    const env1 = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env1.chromeMock;
+    const c1 = new ProxyController();
+    await c1.handleCommand({ type: "popup.getState" });
+    await flush();
+
+    const iwa1 = env1.connectLocalIwa(10);
+    iwa1.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Running" }) });
+    await flush();
+    await c1.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    env1.chromeMock.notifications.create.mockClear();
+
+    iwa1.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(2500); // disconnect grace
+    await flush();
+    expect(c1.getSnapshot().failClosedAlert?.active).toBe(true);
+    expect(env1.chromeMock.notifications.create).not.toHaveBeenCalled();
+
+    // Auto-restart triggers at +1500ms, engine reconnects Running within 12s
+    await vi.advanceTimersByTimeAsync(1500);
+    await flush();
+    expect(env1.windowsCreate).toHaveBeenCalledTimes(1);
+    const iwa1Recovered = env1.connectLocalIwa(11);
+    iwa1Recovered.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Running" }) });
+    await flush();
+    expect(c1.getSnapshot().failClosedAlert?.active).toBeFalsy();
+
+    // Acknowledge all proxy.syncMode RPCs on the recovered port so advancing 15s doesn't trip their 10s RPC timeout
+    for (const m of iwa1Recovered.posted) {
+      if (
+        typeof m === "object" &&
+        m !== null &&
+        (m as { req?: { method?: string } }).req?.method === "proxy.syncMode"
+      ) {
+        const reqId = (m as { req: { reqId: string } }).req.reqId;
+        iwa1Recovered.emit({ type: "RPC_RESPONSE", reqId, ok: true, result: { ok: true } });
+      }
+    }
+    await flush();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(env1.chromeMock.notifications.create).not.toHaveBeenCalled();
+
+    // 2. Second crash within the 5-minute window (attempt #2) notifies immediately
+    iwa1Recovered.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(2500);
+    await flush();
+    expect(c1.getSnapshot().failClosedAlert?.active).toBe(true);
+    expect(env1.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+
+    // 3a. Attempt #1 crash that connects during relaunch but stays in "Starting" notifies at exact 12s
+    const env2 = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env2.chromeMock;
+    const c2 = new ProxyController();
+    await c2.handleCommand({ type: "popup.getState" });
+    await flush();
+    const iwa2 = env2.connectLocalIwa(20);
+    iwa2.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Running" }) });
+    await flush();
+    await c2.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    env2.chromeMock.notifications.create.mockClear();
+
+    iwa2.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(2500);
+    await flush();
+    expect(env2.chromeMock.notifications.create).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500); // auto-restart launches window
+    await flush();
+    const iwa2Recovered = env2.connectLocalIwa(21);
+    iwa2Recovered.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Starting" }) });
+    await flush();
+    for (const m of iwa2Recovered.posted) {
+      if (
+        typeof m === "object" &&
+        m !== null &&
+        (m as { req?: { method?: string } }).req?.method === "proxy.syncMode"
+      ) {
+        const reqId = (m as { req: { reqId: string } }).req.reqId;
+        iwa2Recovered.emit({ type: "RPC_RESPONSE", reqId, ok: true, result: { ok: true } });
+      }
+    }
+    await flush();
+    await vi.advanceTimersByTimeAsync(10_499);
+    expect(env2.chromeMock.notifications.create).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(env2.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+
+    // 3b. Relaunched window never connects -> launch verify timeout (4000ms) flushes early at +5500ms
+    const env2b = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env2b.chromeMock;
+    const c2b = new ProxyController();
+    await c2b.handleCommand({ type: "popup.getState" });
+    await flush();
+    const iwa2b = env2b.connectLocalIwa(22);
+    iwa2b.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Running" }) });
+    await flush();
+    await c2b.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    env2b.chromeMock.notifications.create.mockClear();
+
+    iwa2b.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(2500);
+    await flush();
+    expect(env2b.chromeMock.notifications.create).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500); // auto-restart launches window; no port connects
+    await flush();
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(env2b.chromeMock.notifications.create).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
+    expect(env2b.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+
+    // 4. Relaunch failure flushes pending notification immediately
+    const env3 = createControllerEnv();
+    env3.windowsCreate.mockRejectedValueOnce(new Error("launch failed"));
+    (globalThis as { chrome?: unknown }).chrome = env3.chromeMock;
+    const c3 = new ProxyController();
+    await c3.handleCommand({ type: "popup.getState" });
+    await flush();
+    const iwa3 = env3.connectLocalIwa(30);
+    iwa3.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Running" }) });
+    await flush();
+    await c3.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    env3.chromeMock.notifications.create.mockClear();
+
+    iwa3.emitDisconnect();
+    await vi.advanceTimersByTimeAsync(2500);
+    await flush();
+    expect(env3.chromeMock.notifications.create).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500); // auto-restart fires and fails
+    await flush();
+    expect(env3.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+
+    // 5. Intentional SHUTTING_DOWN notifies immediately
+    const env4 = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env4.chromeMock;
+    const c4 = new ProxyController();
+    await c4.handleCommand({ type: "popup.getState" });
+    await flush();
+    const iwa4 = env4.connectLocalIwa(40);
+    iwa4.emit({ type: "ANNOUNCE", status: makeStatus({ backendState: "Running" }) });
+    await flush();
+    await c4.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    await flush();
+    env4.chromeMock.notifications.create.mockClear();
+
+    iwa4.emit({ type: "SHUTTING_DOWN" });
+    iwa4.emitDisconnect();
+    await flush();
+    expect(c4.getSnapshot().failClosedAlert?.active).toBe(true);
+    expect(env4.chromeMock.notifications.create).toHaveBeenCalledTimes(1);
+  });
 });

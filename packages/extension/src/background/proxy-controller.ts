@@ -15,7 +15,11 @@ import {
   ThemePreference,
 } from "../shared-types.js";
 import { AutoRestartPolicy } from "./auto-restart.js";
-import { FAIL_CLOSED_NOTIF_ID, FailClosedManager } from "./fail-closed-manager.js";
+import {
+  DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS,
+  FAIL_CLOSED_NOTIF_ID,
+  FailClosedManager,
+} from "./fail-closed-manager.js";
 import { LocalPortTransport } from "./local-port-transport.js";
 import { createInitialPreflight, probeEnvironmentPreflight } from "./preflight.js";
 import { ProxyApplier } from "./proxy-applier.js";
@@ -417,7 +421,9 @@ export class ProxyController {
         void this.handleEngineLoss(engineId, `Auth error: ${error}`);
       },
       onDisconnected: (engineId, reason) => {
-        void this.handleEngineLoss(engineId, reason);
+        void this.handleEngineLoss(engineId, reason, {
+          notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS,
+        });
       },
       onStateChange: () => {
         this.broadcastState();
@@ -453,6 +459,7 @@ export class ProxyController {
     for (const remote of this.remoteTransports.values()) {
       remote.ensureConnected();
     }
+    this.failClosed.flushIfGraceElapsed(this.hasLocalEngineEntry());
     await this.syncHealthAlarm();
   }
 
@@ -519,7 +526,16 @@ export class ProxyController {
       await this.handleEngineLoss(localId, reason);
       return;
     }
-    await this.handleEngineLoss(localId, reason);
+    const delayNotification =
+      this.config.localEngineDesiredRunning &&
+      this.hasLocalEngineEntry() &&
+      this.autoRestartPolicy.canAttempt().allowed &&
+      this.autoRestartPolicy.getRecentAttemptCount() === 0;
+    await this.handleEngineLoss(
+      localId,
+      reason,
+      delayNotification ? { notifyDelayMs: DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS } : undefined
+    );
     this.scheduleLocalAutoRestart(reason);
   }
 
@@ -536,6 +552,7 @@ export class ProxyController {
     if (!decision.allowed) {
       this.lastError =
         "Local IWA stopped unexpectedly multiple times; click Launch IWA to retry.";
+      this.failClosed.flushPendingNotification(this.hasLocalEngineEntry());
       this.broadcastState();
       return;
     }
@@ -549,6 +566,7 @@ export class ProxyController {
       void this.localTransport.relaunchCrashedIwa().then((res) => {
         if (!res.ok) {
           this.lastError = res.error ?? `Auto-restart failed (${reason})`;
+          this.failClosed.flushPendingNotification(this.hasLocalEngineEntry());
         }
         this.broadcastState();
       });
@@ -570,6 +588,7 @@ export class ProxyController {
       }
     }
     await this.saveConfig();
+    this.failClosed.flushPendingNotification(this.hasLocalEngineEntry());
     void this.syncHealthAlarm();
     this.broadcastState();
   }
@@ -653,7 +672,11 @@ export class ProxyController {
     this.broadcastState();
   }
 
-  private async handleEngineLoss(engineId: string, reason: string): Promise<void> {
+  private async handleEngineLoss(
+    engineId: string,
+    reason: string,
+    options?: { notifyDelayMs?: number }
+  ): Promise<void> {
     await this.readyPromise;
     const mode = this.config.proxyMode;
     if (mode === "default" || mode === "direct") {
@@ -663,7 +686,7 @@ export class ProxyController {
 
     if (mode === "combined") {
       if (!this.hasReadyRouteForCurrentMode()) {
-        await this.triggerFailSafe(`All combined tailnet engines unavailable (${reason})`);
+        await this.triggerFailSafe(`All combined tailnet engines unavailable (${reason})`, options);
       } else {
         await this.applyEffectiveProxy();
       }
@@ -672,7 +695,7 @@ export class ProxyController {
     }
 
     if (this.config.activeEngineId === engineId || !this.getActiveEngineStatus()) {
-      await this.triggerFailSafe(reason);
+      await this.triggerFailSafe(reason, options);
     }
     this.broadcastState();
   }
@@ -795,7 +818,10 @@ export class ProxyController {
     return true;
   }
 
-  private async triggerFailSafe(reason: string): Promise<void> {
+  private async triggerFailSafe(
+    reason: string,
+    options?: { notifyDelayMs?: number }
+  ): Promise<void> {
     const targetMode = this.config.proxyMode;
     if (this.config.failSafeMode === "fail_open") {
       this.config.proxyMode = "default";
@@ -806,8 +832,12 @@ export class ProxyController {
       return;
     }
 
-    await this.failClosed.activate(reason, targetMode, this.hasLocalEngineEntry(), () =>
-      this.applyEffectiveProxy(true)
+    await this.failClosed.activate(
+      reason,
+      targetMode,
+      this.hasLocalEngineEntry(),
+      () => this.applyEffectiveProxy(true),
+      options
     );
   }
 
