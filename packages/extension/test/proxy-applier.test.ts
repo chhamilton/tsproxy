@@ -286,28 +286,22 @@ describe("FailClosedManager", () => {
     mock = installChromeMock();
   });
 
-  it("persists alert before running afterPersist callback, notifies, and clears cleanly", async () => {
+  it("persists alert before running afterPersist callback, notifies fail-open, and clears cleanly", async () => {
     const mgr = new FailClosedManager();
     const order: string[] = [];
     mock.sessionSet.mockImplementationOnce(async () => {
       order.push("sessionSet");
     });
-    mock.notifCreate.mockImplementationOnce(() => {
-      order.push("notifCreate");
-    });
 
-    const alert = await mgr.activate("Stopped", "tailnet", true, async () => {
+    const alert = await mgr.activate("Stopped", "tailnet", async () => {
       expect(mgr.isActive()).toBe(true);
       order.push("afterPersist");
     });
-    expect(order).toEqual(["sessionSet", "afterPersist", "notifCreate"]);
+    expect(order).toEqual(["sessionSet", "afterPersist"]);
     expect(alert.active).toBe(true);
-    expect(mock.notifCreate).toHaveBeenCalledWith(
-      FAIL_CLOSED_NOTIF_ID,
-      expect.objectContaining({
-        buttons: [{ title: "Relaunch Engine" }, { title: "Switch to Default" }],
-      })
-    );
+    expect(alert.reason).toBe("Stopped");
+    expect(alert.targetMode).toBe("tailnet");
+    expect(mock.notifCreate).not.toHaveBeenCalled();
 
     mgr.notifyFailOpen("Stopped");
     expect(mock.notifCreate).toHaveBeenCalledWith(FAIL_OPEN_NOTIF_ID, expect.any(Object));
@@ -315,97 +309,16 @@ describe("FailClosedManager", () => {
     await mgr.clear();
     expect(mgr.isActive()).toBe(false);
     expect(mock.sessionRemove).toHaveBeenCalledWith(["failClosedAlert"]);
-    expect(mock.notifClear).toHaveBeenCalledWith(FAIL_CLOSED_NOTIF_ID);
 
     // Clearing again is a no-op
     mock.sessionRemove.mockClear();
     await mgr.clear();
     expect(mock.sessionRemove).not.toHaveBeenCalled();
-  });
 
-  it("maps notification buttons accurately for local-engine vs remote-only profiles", () => {
-    const mgr = new FailClosedManager();
-    expect(mgr.resolveNotificationAction(0, true)).toBe("relaunch");
-    expect(mgr.resolveNotificationAction(1, true)).toBe("default");
-    expect(mgr.resolveNotificationAction(0, false)).toBe("default");
-    expect(mgr.resolveNotificationAction(1, false)).toBe("direct");
-  });
-
-  it("delays notification on notifyDelayMs, suppresses on early clear, and fires once on timeout or flush", async () => {
-    vi.useFakeTimers();
-    try {
-      const mgr = new FailClosedManager();
-      let persisted = false;
-
-      // 1. Cleared before grace window expires -> no notification
-      await mgr.activate(
-        "Crashed",
-        "tailnet",
-        true,
-        async () => {
-          persisted = true;
-        },
-        { notifyDelayMs: 12_000 }
-      );
-      expect(persisted).toBe(true);
-      expect(mgr.isActive()).toBe(true);
-      expect(mock.notifCreate).not.toHaveBeenCalled();
-
-      await vi.advanceTimersByTimeAsync(11_999);
-      expect(mock.notifCreate).not.toHaveBeenCalled();
-      await mgr.clear();
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(mock.notifCreate).not.toHaveBeenCalled();
-
-      // 2. Unrecovered past grace window -> fires once
-      await mgr.activate("Crashed", "tailnet", true, undefined, { notifyDelayMs: 12_000 });
-      await vi.advanceTimersByTimeAsync(12_000);
-      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(12_000);
-      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
-
-      // 3. flushPendingNotification fires immediately and deduplicates timer
-      mock.notifCreate.mockClear();
-      await mgr.activate("Crashed", "tailnet", true, undefined, { notifyDelayMs: 12_000 });
-      expect(mock.notifCreate).not.toHaveBeenCalled();
-      mgr.flushPendingNotification(true);
-      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(12_000);
-      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
-
-      // 4. load() + flushIfGraceElapsed() notifies once grace has elapsed
-      mock.notifCreate.mockClear();
-      mgr.load({ active: true, reason: "Lost before SW sleep", targetMode: "tailnet", at: Date.now() });
-      mgr.flushIfGraceElapsed(true, 12_000);
-      expect(mock.notifCreate).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(12_000);
-      mgr.flushIfGraceElapsed(true, 12_000);
-      expect(mock.notifCreate).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("supports primaryAction 'start' and custom notificationMessage", async () => {
-    const mgr = new FailClosedManager();
-    await mgr.activate("Active engine paused", "tailnet", true, undefined, {
-      primaryAction: "start",
-      notificationMessage: "Active engine is paused. Start it to resume.",
-    });
-
-    expect(mock.notifCreate).toHaveBeenCalledWith(
-      FAIL_CLOSED_NOTIF_ID,
-      expect.objectContaining({
-        message: "Active engine is paused. Start it to resume.",
-        buttons: [{ title: "Start Engine" }, { title: "Switch to Default" }],
-      })
-    );
-    expect(mgr.resolveNotificationAction(0, true)).toBe("start");
-    expect(mgr.resolveNotificationAction(1, true)).toBe("default");
-    expect(mgr.resolveNotificationAction(0, false)).toBe("default");
-
-    await mgr.clear();
-    expect(mgr.resolveNotificationAction(0, true)).toBe("relaunch");
+    // load() restores persisted alert without touching notifications
+    mgr.load({ active: true, reason: "Persisted", targetMode: "tailnet", at: 123 });
+    expect(mgr.isActive()).toBe(true);
+    expect(mgr.getAlert()?.reason).toBe("Persisted");
   });
 });
 
