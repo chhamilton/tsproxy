@@ -19,6 +19,7 @@ export const IWA_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "worker-src 'self'",
   "require-trusted-types-for 'script'",
+  "trusted-types tsproxy-worker",
 ].join("; ");
 
 export function validateUnsignedBundle(unsignedBytes, expectedOriginWithSlash, opts = {}) {
@@ -54,6 +55,9 @@ export function validateUnsignedBundle(unsignedBytes, expectedOriginWithSlash, o
     }
     if (u.endsWith(".ts") || u.endsWith(".tsx")) {
       throw new Error(`Uncompiled TypeScript file found in bundle: ${u}`);
+    }
+    if (expectedUpdateManifestUrl && u.endsWith(".map")) {
+      throw new Error(`Sourcemap file is forbidden in production bundle: ${u}`);
     }
     const afterScheme = u.slice("isolated-app://".length);
     if (afterScheme.includes("//")) {
@@ -146,13 +150,12 @@ export async function signUnsignedWbn({
   outputPath,
   keyPath,
   passphrase,
+  parsedKey,
   expectedVersion,
   expectedUpdateManifestUrl,
 }) {
-  const { privateKey, bundleIdStr, baseOriginWithSlash } = await readPrivateKeyFromPem(
-    keyPath,
-    passphrase
-  );
+  const { privateKey, bundleIdStr, baseOriginWithSlash } =
+    parsedKey ?? (await readPrivateKeyFromPem(keyPath, passphrase));
 
   const unsignedBytes = fs.readFileSync(inputPath);
   const validated = validateUnsignedBundle(unsignedBytes, baseOriginWithSlash, {
@@ -192,18 +195,25 @@ export async function signUnsignedWbn({
 
 function parseCliArgs(argv) {
   const opts = {};
+  const takeValue = (flag, idx) => {
+    const val = argv[idx + 1];
+    if (idx + 1 >= argv.length || !val || val.startsWith("--")) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return val;
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--in") {
-      opts.inputPath = argv[++i];
+      opts.inputPath = takeValue(arg, i++);
     } else if (arg === "--out") {
-      opts.outputPath = argv[++i];
+      opts.outputPath = takeValue(arg, i++);
     } else if (arg === "--key") {
-      opts.keyPath = argv[++i];
+      opts.keyPath = takeValue(arg, i++);
     } else if (arg === "--version") {
-      opts.expectedVersion = argv[++i];
+      opts.expectedVersion = takeValue(arg, i++);
     } else if (arg === "--update-manifest-url") {
-      opts.expectedUpdateManifestUrl = argv[++i];
+      opts.expectedUpdateManifestUrl = takeValue(arg, i++);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }

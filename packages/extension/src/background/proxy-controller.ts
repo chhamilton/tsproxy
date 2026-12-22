@@ -5,6 +5,7 @@ import {
   ProxyMode,
   decodeRendezvousUri,
   isAllowedBrowseUrl,
+  isValidPort,
 } from "@tsproxy/shared";
 import {
   EnvironmentPreflight,
@@ -31,6 +32,16 @@ import { ProxyApplier } from "./proxy-applier.js";
 import { RemoteWsTransport } from "./remote-ws-transport.js";
 
 export const KEEPALIVE_ALARM_NAME = "tsproxy-health-check";
+
+const RESERVED_ENGINE_KEYS = new Set(["__local__", "__proto__", "constructor", "prototype"]);
+const VALID_PROXY_MODES = new Set<ProxyMode>(["default", "direct", "tailnet", "combined", "exit_node"]);
+const VALID_FAIL_SAFE_MODES = new Set<FailSafeMode>(["fail_closed", "fail_open"]);
+const VALID_THEMES = new Set<ThemePreference>(["system", "light", "dark"]);
+const VALID_RECOVER_ACTIONS = new Set(["relaunch", "start", "default", "direct"]);
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 interface PersistedExtensionConfig {
   proxyMode: ProxyMode;
@@ -120,12 +131,21 @@ export class ProxyController {
     ]);
 
     if (localData.tsproxyConfig) {
+      const storedCfg = localData.tsproxyConfig as Partial<PersistedExtensionConfig>;
+      const sanitizedRemote: Record<string, ImportedEngineRecord> = {};
+      if (storedCfg.remoteEngines && typeof storedCfg.remoteEngines === "object") {
+        for (const key of Object.keys(storedCfg.remoteEngines)) {
+          if (RESERVED_ENGINE_KEYS.has(key)) continue;
+          const val = storedCfg.remoteEngines[key];
+          if (val && typeof val === "object" && !Array.isArray(val) && val.id === key) {
+            sanitizedRemote[key] = val;
+          }
+        }
+      }
       this.config = {
         ...DEFAULT_CONFIG,
-        ...(localData.tsproxyConfig as Partial<PersistedExtensionConfig>),
-        remoteEngines: {
-          ...((localData.tsproxyConfig as PersistedExtensionConfig).remoteEngines ?? {}),
-        },
+        ...storedCfg,
+        remoteEngines: sanitizedRemote,
       };
     }
 
@@ -253,6 +273,9 @@ export class ProxyController {
         return this.getSnapshot();
       }
       case "ui.setTheme": {
+        if (!VALID_THEMES.has(cmd.theme)) {
+          throw new Error(`Invalid theme preference: ${String(cmd.theme)}`);
+        }
         this.config.theme = cmd.theme;
         await this.saveConfig();
         this.broadcastState();
@@ -265,16 +288,25 @@ export class ProxyController {
         return this.getSnapshot();
       }
       case "proxy.setMode": {
+        if (!VALID_PROXY_MODES.has(cmd.mode)) {
+          throw new Error(`Invalid proxy mode: ${String(cmd.mode)}`);
+        }
         await this.setProxyMode(cmd.mode);
         return this.getSnapshot();
       }
       case "proxy.setFailSafeMode": {
+        if (!VALID_FAIL_SAFE_MODES.has(cmd.mode)) {
+          throw new Error(`Invalid fail-safe mode: ${String(cmd.mode)}`);
+        }
         this.config.failSafeMode = cmd.mode;
         await this.saveConfig();
         this.broadcastState();
         return this.getSnapshot();
       }
       case "engine.selectActive": {
+        if (typeof cmd.engineId !== "string" || cmd.engineId.trim().length === 0) {
+          throw new Error("Invalid engineId");
+        }
         this.config.activeEngineId = cmd.engineId;
         await this.saveConfig();
         await this.reconcileActiveProxy();
@@ -320,18 +352,28 @@ export class ProxyController {
         return { ok };
       }
       case "engine.importRemote": {
+        if (typeof cmd.uri !== "string") {
+          throw new Error("Invalid rendezvous URI");
+        }
+        if (cmd.customLabel !== undefined && typeof cmd.customLabel !== "string") {
+          throw new Error("Invalid custom label");
+        }
         const payload = decodeRendezvousUri(cmd.uri);
+        if (RESERVED_ENGINE_KEYS.has(payload.id)) {
+          throw new Error("Invalid rendezvous instance id");
+        }
         if (payload.id === this.config.localEngineId) {
           throw new Error(
             "This key belongs to your same-profile IWA, which is already connected automatically as Admin."
           );
         }
+        const safeLabel = (cmd.customLabel ?? "").trim().slice(0, 64) || payload.label;
         const rec: ImportedEngineRecord = {
           id: payload.id,
           clientId: "",
           port: payload.port,
           secret: payload.secret,
-          label: cmd.customLabel?.trim() || payload.label,
+          label: safeLabel,
           addedAt: Date.now(),
           pendingInviteSeq: payload.seq,
           pendingInviteExpiresAt: payload.exp,
@@ -349,10 +391,15 @@ export class ProxyController {
         return this.getSnapshot();
       }
       case "engine.removeRemote": {
+        if (typeof cmd.engineId !== "string" || cmd.engineId.trim().length === 0) {
+          throw new Error("Invalid engineId");
+        }
         const t = this.remoteTransports.get(cmd.engineId);
         t?.stop();
         this.remoteTransports.delete(cmd.engineId);
-        delete this.config.remoteEngines[cmd.engineId];
+        if (hasOwn(this.config.remoteEngines, cmd.engineId)) {
+          delete this.config.remoteEngines[cmd.engineId];
+        }
         if (this.config.activeEngineId === cmd.engineId) {
           this.config.activeEngineId = this.config.localEngineId ?? Object.keys(this.config.remoteEngines)[0] ?? null;
         }
@@ -363,6 +410,9 @@ export class ProxyController {
         return this.getSnapshot();
       }
       case "engine.setProfileLabel": {
+        if (typeof cmd.label !== "string") {
+          throw new Error("Invalid profile label");
+        }
         this.config.profileLabel = cmd.label.trim().slice(0, 64) || "Secondary Profile";
         await this.saveConfig();
         for (const transport of this.remoteTransports.values()) {
@@ -372,6 +422,14 @@ export class ProxyController {
         return this.getSnapshot();
       }
       case "engine.adminRpc": {
+        if (
+          !cmd.req ||
+          typeof cmd.req !== "object" ||
+          Array.isArray(cmd.req) ||
+          typeof cmd.req.method !== "string"
+        ) {
+          throw new Error("Invalid admin RPC request");
+        }
         if (cmd.req.method === "engine.down") {
           this.localEngineBooting = false;
         }
@@ -388,10 +446,11 @@ export class ProxyController {
               this.pendingOpenLoginUrl = false;
               throw new Error("Refusing to open login URL with disallowed scheme");
             }
-            this.lastOpenedBrowseUrl = curUrl;
+            const trimmedUrl = curUrl.trim();
+            this.lastOpenedBrowseUrl = trimmedUrl;
             this.pendingOpenLoginUrl = false;
-            void chrome.tabs.create({ url: curUrl });
-            return { ok: true, browseToUrl: curUrl };
+            void Promise.resolve(chrome.tabs.create({ url: trimmedUrl })).catch(() => {});
+            return { ok: true, browseToUrl: trimmedUrl };
           }
           this.pendingOpenLoginUrl = true;
         }
@@ -403,6 +462,9 @@ export class ProxyController {
         return res;
       }
       case "failClosed.recover": {
+        if (!VALID_RECOVER_ACTIONS.has(cmd.action)) {
+          throw new Error(`Invalid recovery action: ${String(cmd.action)}`);
+        }
         if (cmd.action === "start") {
           this.startupRecoveryPending = false;
           this.cancelAutoRestart();
@@ -433,6 +495,8 @@ export class ProxyController {
         }
         return this.getSnapshot();
       }
+      default:
+        throw new Error(`Unknown popup command: ${String((cmd as { type?: unknown }).type)}`);
     }
   }
 
@@ -497,6 +561,21 @@ export class ProxyController {
         void this.handleRemoteStatusUpdate(engineId, status);
       },
       onAuthError: (engineId, error) => {
+        if (hasOwn(this.config.remoteEngines, engineId)) {
+          const stored = this.config.remoteEngines[engineId]!;
+          if (
+            stored.secret !== "" ||
+            stored.authError !== error ||
+            stored.pendingInviteSeq !== undefined ||
+            stored.pendingInviteExpiresAt !== undefined
+          ) {
+            stored.secret = "";
+            stored.authError = error;
+            delete stored.pendingInviteSeq;
+            delete stored.pendingInviteExpiresAt;
+            void this.saveConfig();
+          }
+        }
         this.broadcastState();
         void this.handleEngineLoss(engineId, `Auth error: ${error}`);
       },
@@ -841,12 +920,13 @@ export class ProxyController {
       status.browseToUrl &&
       status.backendState === "NeedsLogin" &&
       this.pendingOpenLoginUrl &&
-      status.browseToUrl !== this.lastOpenedBrowseUrl
+      status.browseToUrl.trim() !== this.lastOpenedBrowseUrl
     ) {
       this.pendingOpenLoginUrl = false;
       if (isAllowedBrowseUrl(status.browseToUrl, status.controlUrl)) {
-        this.lastOpenedBrowseUrl = status.browseToUrl;
-        void chrome.tabs.create({ url: status.browseToUrl });
+        const trimmedUrl = status.browseToUrl.trim();
+        this.lastOpenedBrowseUrl = trimmedUrl;
+        void Promise.resolve(chrome.tabs.create({ url: trimmedUrl })).catch(() => {});
       } else {
         this.lastError = "Refusing to open login URL with disallowed scheme";
       }
@@ -995,7 +1075,7 @@ export class ProxyController {
 
     if (mode === "exit_node" || mode === "tailnet") {
       const eng = this.getActiveEngineStatus();
-      if (!eng || eng.backendState !== "Running" || !eng.socksPort) {
+      if (!eng || eng.backendState !== "Running" || !isValidPort(eng.socksPort)) {
         await this.triggerFailSafe(this.describeUnavailableActiveEngine(eng));
         return;
       }
@@ -1023,7 +1103,7 @@ export class ProxyController {
     if (mode === "default" || mode === "direct") return true;
     if (mode === "combined") return this.getAllRunningEngines().length > 0;
     const eng = this.getActiveEngineStatus();
-    if (!eng || eng.backendState !== "Running" || !eng.socksPort) return false;
+    if (!eng || eng.backendState !== "Running" || !isValidPort(eng.socksPort)) return false;
     if (mode === "exit_node" && !eng.activeExitNode) return false;
     return true;
   }
@@ -1142,7 +1222,7 @@ export class ProxyController {
 
   private getAllRunningEngines(): EngineStatus[] {
     return this.getAllStatuses().filter(
-      (s) => s.backendState === "Running" && typeof s.socksPort === "number" && s.socksPort > 0
+      (s) => s.backendState === "Running" && isValidPort(s.socksPort)
     );
   }
 

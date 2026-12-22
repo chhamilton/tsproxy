@@ -500,4 +500,67 @@ describe("IwaStateStore single-use invites", () => {
       expect(auth).toEqual({ ok: false, reason: "This client was revoked by the host profile." });
     }
   });
+
+  it("serializes createInvite, revokeAllClients, revokeClient, and auth ops under authLock", async () => {
+    const store = new IwaStateStore();
+    const st = await store.init();
+    const now = Date.now();
+    const inv1 = await store.createInvite(now);
+    const d1 = decodeRendezvousUri(inv1.uri, { nowMs: now });
+    const cNonce = randomBytes(32);
+    const sNonce = randomBytes(32);
+    const pairMac = await computePairHandshakeMac(
+      fromBase64Url(d1.secret),
+      "tsproxy-v2-pair-client",
+      cNonce,
+      sNonce,
+      st.instanceId,
+      d1.seq,
+      d1.exp
+    );
+
+    // Queue authenticatePair followed immediately by createInvite -> inv2 must NOT be clobbered
+    const [pairRes, inv2] = await Promise.all([
+      store.authenticatePair({
+        inviteSeq: d1.seq,
+        expiresAt: d1.exp,
+        label: "Client 1",
+        clientNonce: cNonce,
+        serverNonce: sNonce,
+        macBytes: pairMac,
+        now,
+      }),
+      store.createInvite(now + 10),
+    ]);
+    expect(pairRes.ok).toBe(true);
+    expect(store.getPendingInviteStatus(now + 10)?.seq).toBe(inv2.seq);
+    if (!pairRes.ok) return;
+    expect(store.isClientAuthorized(pairRes.clientId)).toBe(true);
+
+    // Concurrent authenticateClient followed immediately by revokeClient -> client is revoked
+    const authMac = await computeHandshakeMac(
+      fromBase64Url(pairRes.clientSecret),
+      "tsproxy-v1-client-auth",
+      cNonce,
+      sNonce,
+      st.instanceId,
+      pairRes.clientId
+    );
+    const [, removed] = await Promise.all([
+      store.authenticateClient({
+        clientId: pairRes.clientId,
+        label: "Updated",
+        clientNonce: cNonce,
+        serverNonce: sNonce,
+        macBytes: authMac,
+      }),
+      store.revokeClient(pairRes.clientId),
+    ]);
+    expect(removed).toBe(true);
+    expect(store.isClientAuthorized(pairRes.clientId)).toBe(false);
+
+    // revokeAllClients clears everything cleanly
+    await store.revokeAllClients();
+    expect(store.getPendingInviteStatus(now + 10)).toBeNull();
+  });
 });

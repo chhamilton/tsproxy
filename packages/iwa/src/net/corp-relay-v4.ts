@@ -152,6 +152,15 @@ export function parseCorpRelayHttpRequest(
     };
   }
 
+  if (!rawTarget.startsWith("/") || rawTarget.startsWith("//")) {
+    return {
+      status: "reject",
+      httpStatus: 400,
+      reason: "Request target must be origin-form",
+      origin,
+    };
+  }
+
   let url: URL;
   try {
     url = new URL(rawTarget, `http://${hostHdr}`);
@@ -363,6 +372,7 @@ export class CorpRelayV4Server {
   private enabled = false;
   private port: number | null = null;
   private activeSockets = new Set<TCPSocket>();
+  private activeClosers = new Map<TCPSocket, () => Promise<void>>();
   private activeSessions = 0;
   private totalSessions = 0;
   private lastRoute: string | null = null;
@@ -508,12 +518,14 @@ export class CorpRelayV4Server {
     const prevSrv = this.serverSocket;
     const prevReader = this.acceptReader;
     const prevAcceptDone = this.acceptDone;
+    const prevClosers = [...this.activeClosers.values()];
     const prevSockets = [...this.activeSockets];
 
     this.serverSocket = newSrv;
     this.port = boundPort;
     this.running = true;
     this.enabled = true;
+    this.activeClosers.clear();
     this.activeSockets.clear();
     this.acceptReader = null;
     this.acceptDone = null;
@@ -535,6 +547,7 @@ export class CorpRelayV4Server {
     if (prevAcceptDone) {
       await prevAcceptDone.catch(() => {});
     }
+    await Promise.allSettled(prevClosers.map((fn) => fn()));
     for (const sock of prevSockets) {
       try {
         await sock.close();
@@ -581,6 +594,10 @@ export class CorpRelayV4Server {
     if (acceptDone) {
       await acceptDone.catch(() => {});
     }
+
+    const closers = [...this.activeClosers.values()];
+    this.activeClosers.clear();
+    await Promise.allSettled(closers.map((fn) => fn()));
 
     for (const sock of this.activeSockets) {
       try {
@@ -650,13 +667,79 @@ export class CorpRelayV4Server {
     let buffered: BufferedStreamReader | null = null;
     let clientWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
     let upstream: BidirectionalStream | null = null;
+    let upstreamWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+    let upstreamReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let upstreamClosed = false;
     let clientClosed = false;
     let countedSession = false;
+    let writeFailed = false;
+    let forceClosePromise: Promise<void> | null = null;
+
+    const releaseClientStreams = async (clean: boolean): Promise<void> => {
+      if (clientWriter) {
+        const w = clientWriter;
+        clientWriter = null;
+        if (clean) {
+          try {
+            await withTimeout(w.close(), 1000, "SSH relay writer close");
+          } catch {
+            try {
+              await withTimeout(w.abort(), 1000, "SSH relay writer abort");
+            } catch {
+              // Ignore
+            }
+          }
+        } else {
+          try {
+            await withTimeout(w.abort(), 1000, "SSH relay writer abort");
+          } catch {
+            // Ignore
+          }
+        }
+        try {
+          w.releaseLock();
+        } catch {
+          // Ignore
+        }
+      }
+      if (buffered) {
+        const b = buffered;
+        buffered = null;
+        await b.cancelAndRelease();
+      }
+    };
 
     const closeUpstreamOnce = async (): Promise<void> => {
       if (upstreamClosed || !upstream) return;
       upstreamClosed = true;
+      if (upstreamWriter) {
+        const uw = upstreamWriter;
+        upstreamWriter = null;
+        try {
+          await uw.abort();
+        } catch {
+          // Ignore
+        }
+        try {
+          uw.releaseLock();
+        } catch {
+          // Ignore
+        }
+      }
+      if (upstreamReader) {
+        const ur = upstreamReader;
+        upstreamReader = null;
+        try {
+          await ur.cancel();
+        } catch {
+          // Ignore
+        }
+        try {
+          ur.releaseLock();
+        } catch {
+          // Ignore
+        }
+      }
       try {
         await upstream.close();
       } catch {
@@ -666,12 +749,28 @@ export class CorpRelayV4Server {
     const closeClientOnce = async (): Promise<void> => {
       if (clientClosed) return;
       clientClosed = true;
+      await releaseClientStreams(!writeFailed);
       try {
         await clientSocket.close();
       } catch {
         // Ignore
       }
     };
+
+    const forceCloseClient = (): Promise<void> => {
+      if (forceClosePromise) return forceClosePromise;
+      forceClosePromise = (async () => {
+        writeFailed = true;
+        await releaseClientStreams(false);
+        if (upstreamReader) {
+          await upstreamReader.cancel().catch(() => {});
+        }
+        await Promise.allSettled([closeUpstreamOnce(), closeClientOnce()]);
+      })();
+      return forceClosePromise;
+    };
+
+    this.activeClosers.set(clientSocket, forceCloseClient);
 
     const deadline = Date.now() + this.handshakeTimeoutMs;
     try {
@@ -732,7 +831,11 @@ export class CorpRelayV4Server {
       ].join("\r\n");
 
       const writeQueue = createWriteQueue(clientWriter);
-      const sendFrame = writeQueue.write;
+      const sendFrame = (data: Uint8Array) =>
+        writeQueue.write(data).catch((err) => {
+          writeFailed = true;
+          throw err;
+        });
 
       await sendFrame(textEncoder.encode(upgradeResp));
 
@@ -764,15 +867,17 @@ export class CorpRelayV4Server {
       const sid = randomIdHex(8);
       await sendFrame(encodeWsFrame(WS_OPCODE_BINARY, encodeCorpV4ConnectSuccess(sid)));
 
-      const upstreamWriter = upstream.writable.getWriter();
-      const upstreamReader = upstream.readable.getReader();
+      const localUpstreamWriter = upstream.writable.getWriter();
+      const localUpstreamReader = upstream.readable.getReader();
+      upstreamWriter = localUpstreamWriter;
+      upstreamReader = localUpstreamReader;
       let clientDataReceived = 0n;
 
       const clientPump = (async () => {
         try {
-          while (true) {
+          while (buffered) {
             const msg = await readNextWsMessage({
-              buffered: buffered!,
+              buffered,
               sendFrame,
               sendClose: sendCloseOnce,
               maxPayloadBytes: MAX_WS_PAYLOAD_BYTES,
@@ -794,7 +899,7 @@ export class CorpRelayV4Server {
 
             if (pktRes.packet.kind === "data") {
               if (pktRes.packet.data.byteLength > 0) {
-                await upstreamWriter.write(pktRes.packet.data);
+                await localUpstreamWriter.write(pktRes.packet.data);
                 clientDataReceived += BigInt(pktRes.packet.data.byteLength);
               }
               await sendFrame(encodeWsFrame(WS_OPCODE_BINARY, encodeCorpV4Ack(clientDataReceived)));
@@ -804,15 +909,18 @@ export class CorpRelayV4Server {
         } catch (err) {
           await sendCloseOnce(1011, (err as Error).message || "Client pump error");
         } finally {
-          try {
-            await upstreamWriter.close();
-          } catch {
-            // Ignore
-          }
-          try {
-            upstreamWriter.releaseLock();
-          } catch {
-            // Ignore
+          if (upstreamWriter === localUpstreamWriter) {
+            upstreamWriter = null;
+            try {
+              await localUpstreamWriter.close();
+            } catch {
+              // Ignore
+            }
+            try {
+              localUpstreamWriter.releaseLock();
+            } catch {
+              // Ignore
+            }
           }
         }
       })();
@@ -820,7 +928,7 @@ export class CorpRelayV4Server {
       const upstreamPump = (async () => {
         try {
           while (true) {
-            const { value, done } = await upstreamReader.read();
+            const { value, done } = await localUpstreamReader.read();
             if (done || !value) break;
             for (let off = 0; off < value.byteLength; off += CORP_RELAY_MAX_DATA_CHUNK) {
               const slice = value.subarray(
@@ -836,39 +944,61 @@ export class CorpRelayV4Server {
           this.recordError(msg);
           await sendCloseOnce(1011, msg);
         } finally {
-          try {
-            upstreamReader.releaseLock();
-          } catch {
-            // Ignore
+          if (upstreamReader === localUpstreamReader) {
+            upstreamReader = null;
+            try {
+              localUpstreamReader.releaseLock();
+            } catch {
+              // Ignore
+            }
           }
         }
       })();
 
       await Promise.race([clientPump, upstreamPump]);
-      await writeQueue.drain();
-      await Promise.allSettled([closeUpstreamOnce(), closeClientOnce()]);
-      await Promise.allSettled([clientPump, upstreamPump]);
-    } catch {
-      // Ignore connection teardown errors
-    } finally {
-      if (countedSession) {
-        this.activeSessions = Math.max(0, this.activeSessions - 1);
-        this.onDiagnosticChange?.();
-      }
-      if (clientWriter) {
+      await withTimeout(writeQueue.drain(), 1000, "SSH relay drain").catch(() => {
+        writeFailed = true;
+      });
+      await releaseClientStreams(!writeFailed);
+      if (upstreamReader) {
+        const ur = upstreamReader;
+        upstreamReader = null;
         try {
-          clientWriter.releaseLock();
+          await ur.cancel();
+        } catch {
+          // Ignore
+        }
+        try {
+          ur.releaseLock();
         } catch {
           // Ignore
         }
       }
-      if (buffered) {
-        if (countedSession) {
-          buffered.release();
-        } else {
-          await buffered.cancelAndRelease();
+      if (upstreamWriter) {
+        const uw = upstreamWriter;
+        upstreamWriter = null;
+        try {
+          await uw.close();
+        } catch {
+          // Ignore
+        }
+        try {
+          uw.releaseLock();
+        } catch {
+          // Ignore
         }
       }
+      await Promise.allSettled([clientPump, upstreamPump]);
+      await Promise.allSettled([closeUpstreamOnce(), closeClientOnce()]);
+    } catch {
+      // Ignore connection teardown errors
+    } finally {
+      this.activeClosers.delete(clientSocket);
+      if (countedSession) {
+        this.activeSessions = Math.max(0, this.activeSessions - 1);
+        this.onDiagnosticChange?.();
+      }
+      await releaseClientStreams(!writeFailed);
       await closeUpstreamOnce();
       await closeClientOnce();
     }

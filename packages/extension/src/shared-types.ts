@@ -16,6 +16,7 @@ export interface ImportedEngineRecord {
   addedAt: number;
   pendingInviteSeq?: number;
   pendingInviteExpiresAt?: number;
+  authError?: string;
 }
 
 export interface FailClosedAlert {

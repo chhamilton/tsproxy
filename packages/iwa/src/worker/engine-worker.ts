@@ -25,12 +25,18 @@ import { ReadonlyWsServer } from "../net/ws-server.js";
 import { IwaStateStore } from "../storage/state.js";
 import { combineErrorMessages, resolveBackendState, retryPreferredPort } from "./status-helpers.js";
 
+type WorkerRpcSource = "window" | "admin";
+
 type WorkerInbound =
   | { type: "init"; clockSab: SharedArrayBuffer | null; extensionId: string }
-  | { type: "rpc"; req: AdminRpcRequest }
+  | { type: "rpc"; req: AdminRpcRequest; source?: WorkerRpcSource }
   | { type: "network-event"; reason: string }
   | { type: "local-network-permission"; state: LocalNetworkPermissionState }
   | { type: "shutdown" };
+
+type WorkerOutbound =
+  | Exclude<AdminPortInbound, { type: "RPC_RESPONSE" }>
+  | (Extract<AdminPortInbound, { type: "RPC_RESPONSE" }> & { source?: WorkerRpcSource });
 
 interface WasmSnapshotPayload {
   backendState: EngineStatus["backendState"];
@@ -154,7 +160,7 @@ function combinedErrorMessage(): string | null {
   ]);
 }
 
-function postInbound(msg: AdminPortInbound): void {
+function postInbound(msg: WorkerOutbound): void {
   self.postMessage(msg);
 }
 
@@ -485,6 +491,7 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
     {
       authenticateClient: (params) => store.authenticateClient(params),
       authenticatePair: (params) => store.authenticatePair(params),
+      isClientAuthorized: (clientId) => store.isClientAuthorized(clientId),
       onClientConnected: (clientId) => {
         store.setClientConnected(clientId, true);
         broadcastAll();
@@ -621,7 +628,7 @@ async function requireEngine(): Promise<WasmTailscaleEngineHandle> {
   return wasmEngine;
 }
 
-async function handleRpc(req: AdminRpcRequest): Promise<void> {
+async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promise<void> {
   try {
     let result: unknown = undefined;
     switch (req.method) {
@@ -794,13 +801,14 @@ async function handleRpc(req: AdminRpcRequest): Promise<void> {
         break;
       }
     }
-    postInbound({ type: "RPC_RESPONSE", reqId: req.reqId, ok: true, result });
+    postInbound({ type: "RPC_RESPONSE", reqId: req.reqId, ok: true, result, source });
   } catch (err) {
     postInbound({
       type: "RPC_RESPONSE",
       reqId: req.reqId,
       ok: false,
       error: (err as Error).message || String(err),
+      source,
     });
   }
 }
@@ -832,7 +840,7 @@ self.onmessage = (ev: MessageEvent<WorkerInbound>) => {
   if (msg.type === "init") {
     void handleInit(msg);
   } else if (msg.type === "rpc") {
-    void handleRpc(msg.req);
+    void handleRpc(msg.req, msg.source);
   } else if (msg.type === "network-event") {
     if (msg.reason === "offline") {
       setNetworkOffline(true);

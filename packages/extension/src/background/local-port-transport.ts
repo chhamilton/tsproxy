@@ -44,6 +44,7 @@ export class LocalPortTransport {
   private port: chrome.runtime.Port | null = null;
   private status: EngineStatus | null = null;
   private windowId: number | null = null;
+  private tabId: number | null = null;
   private lastKnownWindowId: number | null = null;
   private lastWindowMinimized = false;
   private lastInboundAt = 0;
@@ -85,14 +86,20 @@ export class LocalPortTransport {
           return;
         }
         const winId = typeof sender.tab?.windowId === "number" ? sender.tab.windowId : null;
-        if (
-          winId !== null &&
-          winId !== this.windowId &&
-          typeof chrome.windows?.remove === "function"
-        ) {
-          void Promise.resolve(chrome.windows.remove(winId)).catch(() => {});
-          sendResponse?.({ closed: true });
-          return;
+        const tabId = typeof sender.tab?.id === "number" ? sender.tab.id : null;
+        const isPrimaryWindow =
+          winId === this.windowId || (this.windowId === null && winId === this.lastKnownWindowId);
+        if (winId !== null && !isPrimaryWindow) {
+          if (tabId !== null && typeof chrome.tabs?.remove === "function") {
+            void Promise.resolve(chrome.tabs.remove(tabId)).catch(() => {});
+            sendResponse?.({ closed: true });
+            return;
+          }
+          if (typeof chrome.windows?.remove === "function") {
+            void Promise.resolve(chrome.windows.remove(winId)).catch(() => {});
+            sendResponse?.({ closed: true });
+            return;
+          }
         }
         sendResponse?.({ closed: false });
       });
@@ -100,6 +107,7 @@ export class LocalPortTransport {
     chrome.windows.onRemoved.addListener((closedId) => {
       if (closedId === this.windowId) {
         this.windowId = null;
+        this.tabId = null;
       }
       if (closedId === this.lastKnownWindowId) {
         this.lastKnownWindowId = null;
@@ -325,8 +333,10 @@ export class LocalPortTransport {
     }
 
     const prevWindowId = this.windowId;
+    const prevTabId = this.tabId;
     const nextWindowId =
       typeof port.sender?.tab?.windowId === "number" ? port.sender.tab.windowId : null;
+    const nextTabId = typeof port.sender?.tab?.id === "number" ? port.sender.tab.id : null;
 
     if (this.port && this.port !== port) {
       try {
@@ -334,13 +344,12 @@ export class LocalPortTransport {
       } catch {
         // Ignore
       }
-      if (
-        prevWindowId !== null &&
-        nextWindowId !== null &&
-        prevWindowId !== nextWindowId &&
-        typeof chrome.windows?.remove === "function"
-      ) {
-        void Promise.resolve(chrome.windows.remove(prevWindowId)).catch(() => {});
+      if (prevWindowId !== null && nextWindowId !== null && prevWindowId !== nextWindowId) {
+        if (prevTabId !== null && typeof chrome.tabs?.remove === "function") {
+          void Promise.resolve(chrome.tabs.remove(prevTabId)).catch(() => {});
+        } else if (typeof chrome.windows?.remove === "function") {
+          void Promise.resolve(chrome.windows.remove(prevWindowId)).catch(() => {});
+        }
       }
     }
 
@@ -352,6 +361,11 @@ export class LocalPortTransport {
       this.lastKnownWindowId = nextWindowId;
       this.persistLastKnownWindowId(nextWindowId);
       this.syncWindowMinimizedState(nextWindowId);
+    }
+    if (nextTabId !== null) {
+      this.tabId = nextTabId;
+    } else if (nextWindowId !== prevWindowId) {
+      this.tabId = null;
     }
     this.startWatchdog();
 
@@ -367,6 +381,7 @@ export class LocalPortTransport {
         this.persistLastKnownWindowId(this.windowId);
       }
       this.port = null;
+      this.tabId = null;
       this.rejectAllPending("Local engine port disconnected");
 
       if (this.intentionalShutdown) {

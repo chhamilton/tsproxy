@@ -376,4 +376,66 @@ describe("ProxyController commands, modes, and fail-safe policies", () => {
       expect.any(Object)
     );
   });
+
+  it("validates popup commands, caps customLabel, clears secret on auth error, and enforces same-origin http login URLs", async () => {
+    const env = createEnv();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+
+    // Unknown command rejected
+    await expect(
+      controller.handleCommand({ type: "bogus.cmd" } as unknown as Parameters<typeof controller.handleCommand>[0])
+    ).rejects.toThrow(/Unknown popup command/);
+
+    // Invalid enum / string arguments rejected
+    await expect(
+      controller.handleCommand({ type: "proxy.setMode", mode: "invalid" as "default" })
+    ).rejects.toThrow(/Invalid proxy mode/);
+    await expect(
+      controller.handleCommand({ type: "engine.selectActive", engineId: "" })
+    ).rejects.toThrow(/Invalid engineId/);
+
+    // customLabel capped to 64 chars
+    const longUri = encodeRendezvousUri({
+      v: 2,
+      id: "remote-cap-1",
+      seq: 1,
+      port: 62009,
+      secret: toBase64Url(randomBytes(32)),
+      exp: Date.now() + 60_000,
+      label: "Default Label",
+    });
+    await controller.handleCommand({
+      type: "engine.importRemote",
+      uri: longUri,
+      customLabel: "X".repeat(120),
+    });
+    expect(controller.getSnapshot().engines.find((e) => e.id === "remote-cap-1")?.label).toHaveLength(64);
+
+    // Terminal 4003 auth error clears persisted secret in storage
+    const ws = MockWebSocket.instances.at(-1)!;
+    ws.onclose?.({ code: 4003, reason: "Revoked by host" } as CloseEvent);
+    await flush();
+    const stored = env.chromeMock.storage.local.set.mock.calls.at(-1)?.[0] as {
+      tsproxyConfig: { remoteEngines: Record<string, { secret: string; authError?: string }> };
+    };
+    expect(stored.tsproxyConfig.remoteEngines["remote-cap-1"]?.secret).toBe("");
+    expect(stored.tsproxyConfig.remoteEngines["remote-cap-1"]?.authError).toBe("Revoked by host");
+
+    // Cross-origin http:// browseToUrl rejected
+    const iwa = env.connectLocalIwa();
+    iwa.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({
+        backendState: "NeedsLogin",
+        controlUrl: "http://127.0.0.1:8080",
+        browseToUrl: "http://192.168.1.1/admin",
+      }),
+    });
+    await flush();
+    await expect(
+      controller.handleCommand({ type: "engine.adminRpc", req: { method: "engine.login" } })
+    ).rejects.toThrow(/disallowed scheme/i);
+  });
 });

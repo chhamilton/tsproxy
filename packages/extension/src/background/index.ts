@@ -20,10 +20,15 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onMessage.addListener((raw: unknown, _sender, sendResponse) => {
-  const cmd = raw as PopupCommand;
-  if (!cmd || typeof cmd !== "object" || !("type" in cmd)) {
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    Array.isArray(raw) ||
+    typeof (raw as { type?: unknown }).type !== "string"
+  ) {
     return false;
   }
+  const cmd = raw as PopupCommand;
   void controller
     .handleCommand(cmd)
     .then((data) => sendResponse({ ok: true, data }))

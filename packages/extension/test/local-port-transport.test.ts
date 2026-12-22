@@ -708,4 +708,69 @@ describe("LocalPortTransport liveness and crash recovery", () => {
     expect(env.windowsRemoved).toEqual([99]);
     expect(sendResponse).toHaveBeenLastCalledWith({ closed: true });
   });
+
+  it("prefers chrome.tabs.remove over chrome.windows.remove and guards lastKnownWindowId when windowId is null", async () => {
+    const extMsgListeners: Array<
+      (msg: unknown, sender: chrome.runtime.MessageSender, sendResponse: (r: unknown) => void) => void
+    > = [];
+    const tabsRemove = vi.fn(async () => {});
+    const env = createMockChrome();
+    const sessionMap = new Map<string, unknown>([["tsproxyLocalIwaWindowId", 77]]);
+    (globalThis as { chrome?: unknown }).chrome = {
+      ...env.chromeMock,
+      tabs: { remove: tabsRemove },
+      storage: {
+        session: {
+          get: vi.fn(async () => ({ tsproxyLocalIwaWindowId: sessionMap.get("tsproxyLocalIwaWindowId") })),
+          set: vi.fn(async () => {}),
+          remove: vi.fn(async () => {}),
+        },
+      },
+      runtime: {
+        ...env.chromeMock.runtime,
+        onMessageExternal: {
+          addListener(
+            fn: (
+              msg: unknown,
+              sender: chrome.runtime.MessageSender,
+              sendResponse: (r: unknown) => void
+            ) => void
+          ) {
+            extMsgListeners.push(fn);
+          },
+        },
+      },
+    };
+
+    const transport = new LocalPortTransport(TEST_IWA_ORIGIN, {
+      onAnnounce: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onDisconnected: vi.fn(),
+      onLaunchStateChange: vi.fn(),
+      onLaunchNotInstalled: vi.fn(),
+    });
+    await transport.loadPersistedWindowId();
+
+    const listener = extMsgListeners[0]!;
+    const sendResponse = vi.fn();
+    // windowId is null right after SW wake; refuse closing lastKnownWindowId 77
+    listener(
+      { type: "DUPLICATE_IWA_CLOSE" },
+      { origin: TEST_IWA_ORIGIN, tab: { id: 501, windowId: 77 } as chrome.tabs.Tab },
+      sendResponse
+    );
+    expect(tabsRemove).not.toHaveBeenCalled();
+    expect(env.windowsRemoved).toEqual([]);
+    expect(sendResponse).toHaveBeenLastCalledWith({ closed: false });
+
+    // Closing duplicate tab prefers tabs.remove(tabId)
+    listener(
+      { type: "DUPLICATE_IWA_CLOSE" },
+      { origin: TEST_IWA_ORIGIN, tab: { id: 602, windowId: 88 } as chrome.tabs.Tab },
+      sendResponse
+    );
+    expect(tabsRemove).toHaveBeenCalledWith(602);
+    expect(env.windowsRemoved).toEqual([]);
+    expect(sendResponse).toHaveBeenLastCalledWith({ closed: true });
+  });
 });

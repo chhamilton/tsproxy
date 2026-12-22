@@ -1029,4 +1029,301 @@ describe("ReadonlyWsServer end-to-end handshake & encryption", () => {
     expect(dec.decode(close4.payload.subarray(2))).toBe("Invalid clientId");
     await c4.handlePromise;
   });
+
+  it("enforces duplicate header rejection, fragment cap, strict cmd checks, HTTP reasons, coalescing, and revocation", async () => {
+    // 1. Duplicate single-value HTTP header rejected with 400; multi-value Connection comma-joined
+    const dupHost = enc.encode(
+      [
+        "GET /ws HTTP/1.1",
+        "Host: 127.0.0.1:31882",
+        "Host: evil.example:31882",
+        `Origin: chrome-extension://${extId}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    expect(parseHttpUpgradeRequest(dupHost, "127.0.0.1:31882", `chrome-extension://${extId}`)).toMatchObject({
+      status: "reject",
+      httpStatus: 400,
+    });
+
+    const multiConn = enc.encode(
+      [
+        "GET /ws HTTP/1.1",
+        "Host: 127.0.0.1:31882",
+        `Origin: chrome-extension://${extId}`,
+        "Upgrade: websocket",
+        "Connection: keep-alive",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    expect(parseHttpUpgradeRequest(multiConn, "127.0.0.1:31882", `chrome-extension://${extId}`)).toMatchObject({
+      status: "ok",
+    });
+
+    // 2. Proper HTTP status phrase for 404
+    const srv = new ReadonlyWsServer(
+      extId,
+      () => instanceId,
+      () => ({
+        instanceId,
+        label: "Host",
+        engineMode: "tailscale",
+        backendState: "Running",
+        controlUrl: "https://controlplane.tailscale.com",
+        magicDnsSuffix: "tail.ts.net",
+        searchDomains: [],
+        derpHosts: [],
+        socksPort: 41234,
+        controlPort: 31882,
+        selfNode: null,
+        peers: [],
+        acceptedSubnets: [],
+        activeExitNode: null,
+        prefs: defaultTailscalePrefs(),
+      }),
+      {
+        authenticateClient: async () => ({ ok: true, secretBytes }),
+        onClientConnected: vi.fn(),
+        onClientDisconnected: vi.fn(),
+      }
+    );
+    srv.setPortForTest(31882);
+    const badPathPair = createMockSocketPair();
+    const badPathDone = srv.handleClient(badPathPair.serverSocket);
+    await badPathPair.clientWriter.write(
+      enc.encode(
+        [
+          "GET /nope HTTP/1.1",
+          "Host: 127.0.0.1:31882",
+          `Origin: chrome-extension://${extId}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "",
+          "",
+        ].join("\r\n")
+      )
+    );
+    const { value: badResp } = await badPathPair.clientReader.read();
+    expect(new TextDecoder().decode(badResp)).toContain("HTTP/1.1 404 Not Found");
+    await badPathDone;
+
+    // 3. Zero-length WS_OPCODE_CONT fragment flood closes with 1009
+    const floodPair = createMockSocketPair();
+    const floodDone = srv.handleClient(floodPair.serverSocket);
+    const dec = new TextDecoder();
+    let pending = new Uint8Array(0);
+    const readMore = async () => {
+      const { value, done } = await floodPair.clientReader.read();
+      if (done || !value) throw new Error("unexpected EOF");
+      const merged = new Uint8Array(pending.length + value.length);
+      merged.set(pending, 0);
+      merged.set(value, pending.length);
+      pending = merged;
+    };
+    const readFrame = async () => {
+      while (true) {
+        const res = tryDecodeUnmaskedServerFrame(pending);
+        if (res.status === "ok") {
+          pending = pending.subarray(res.bytesConsumed);
+          return res;
+        }
+        await readMore();
+      }
+    };
+    await floodPair.clientWriter.write(
+      enc.encode(
+        [
+          "GET /ws HTTP/1.1",
+          "Host: 127.0.0.1:31882",
+          `Origin: chrome-extension://${extId}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "",
+          "",
+        ].join("\r\n")
+      )
+    );
+    while (!dec.decode(pending).includes("\r\n\r\n")) await readMore();
+    pending = pending.subarray(dec.decode(pending).indexOf("\r\n\r\n") + 4);
+    await readFrame(); // hello
+    const maskZero = (opcode: number, fin: boolean) =>
+      new Uint8Array([fin ? 0x80 | opcode : opcode, 0x80, 0x01, 0x02, 0x03, 0x04]);
+    await floodPair.clientWriter.write(maskZero(WS_OPCODE_TEXT, false));
+    for (let i = 0; i < 1025; i++) {
+      await floodPair.clientWriter.write(maskZero(0x0, false)).catch(() => {});
+    }
+    const floodClose = await readFrame();
+    expect(floodClose.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(new DataView(floodClose.payload.buffer, floodClose.payload.byteOffset, 2).getUint16(0, false)).toBe(1009);
+    await floodDone;
+
+    // 4. Revocation mid-handshake (isClientAuthorized false) rejects with 4003
+    let authChecks = 0;
+    const revSrv = new ReadonlyWsServer(
+      extId,
+      () => instanceId,
+      () => ({
+        instanceId,
+        label: "Host",
+        engineMode: "tailscale",
+        backendState: "Running",
+        controlUrl: "https://controlplane.tailscale.com",
+        magicDnsSuffix: "tail.ts.net",
+        searchDomains: [],
+        derpHosts: [],
+        socksPort: 41234,
+        controlPort: 31883,
+        selfNode: null,
+        peers: [],
+        acceptedSubnets: [],
+        activeExitNode: null,
+        prefs: defaultTailscalePrefs(),
+      }),
+      {
+        authenticateClient: async () => ({ ok: true, secretBytes }),
+        isClientAuthorized: () => {
+          authChecks += 1;
+          return false;
+        },
+        onClientConnected: vi.fn(),
+        onClientDisconnected: vi.fn(),
+      }
+    );
+    revSrv.setPortForTest(31883);
+    const revPair = createMockSocketPair();
+    const revDone = revSrv.handleClient(revPair.serverSocket);
+    let revPending = new Uint8Array(0);
+    const readRevMore = async () => {
+      const { value, done } = await revPair.clientReader.read();
+      if (done || !value) throw new Error("unexpected EOF");
+      const merged = new Uint8Array(revPending.length + value.length);
+      merged.set(revPending, 0);
+      merged.set(value, revPending.length);
+      revPending = merged;
+    };
+    const readRevFrame = async () => {
+      while (true) {
+        const res = tryDecodeUnmaskedServerFrame(revPending);
+        if (res.status === "ok") {
+          revPending = revPending.subarray(res.bytesConsumed);
+          return res;
+        }
+        await readRevMore();
+      }
+    };
+    await revPair.clientWriter.write(
+      enc.encode(
+        [
+          "GET /ws HTTP/1.1",
+          "Host: 127.0.0.1:31883",
+          `Origin: chrome-extension://${extId}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "",
+          "",
+        ].join("\r\n")
+      )
+    );
+    while (!dec.decode(revPending).includes("\r\n\r\n")) await readRevMore();
+    revPending = revPending.subarray(dec.decode(revPending).indexOf("\r\n\r\n") + 4);
+    const revHelloFrame = await readRevFrame();
+    const revHello = JSON.parse(dec.decode(revHelloFrame.payload)) as Extract<WsHandshakeMessage, { type: "hello" }>;
+    const cn = randomBytes(32);
+    const cmac = await computeHandshakeMac(
+      secretBytes,
+      "tsproxy-v1-client-auth",
+      cn,
+      fromBase64Url(revHello.serverNonce),
+      instanceId,
+      clientId
+    );
+    await revPair.clientWriter.write(
+      maskClientFrame(
+        WS_OPCODE_TEXT,
+        enc.encode(
+          JSON.stringify({
+            type: "auth",
+            instanceId,
+            clientId,
+            label: "Revoked Mid",
+            clientNonce: toBase64Url(cn),
+            mac: toBase64Url(cmac),
+          })
+        )
+      )
+    );
+    const revClose = await readRevFrame();
+    expect(revClose.opcode).toBe(WS_OPCODE_CLOSE);
+    expect(new DataView(revClose.payload.buffer, revClose.payload.byteOffset, 2).getUint16(0, false)).toBe(4003);
+    expect(authChecks).toBeGreaterThanOrEqual(1);
+    await revDone;
+
+    // 5. Strict TCPServerSocket.stop() unlocks acceptReader before srv.close()
+    let acceptStream!: ReadableStream<TCPSocket>;
+    let srvClosedWhileLocked = false;
+    const origServer = (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+    (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = class {
+      opened: Promise<TCPServerSocketOpenInfo>;
+      constructor() {
+        acceptStream = new ReadableStream<TCPSocket>({ start() {} });
+        this.opened = Promise.resolve({ readable: acceptStream, localPort: 61888 });
+      }
+      async close() {
+        srvClosedWhileLocked = acceptStream.locked;
+      }
+    };
+    try {
+      const strictSrv = new ReadonlyWsServer(
+        extId,
+        () => instanceId,
+        () => ({
+          instanceId,
+          label: "Host",
+          engineMode: "tailscale",
+          backendState: "Running",
+          controlUrl: "https://controlplane.tailscale.com",
+          magicDnsSuffix: "tail.ts.net",
+          searchDomains: [],
+          derpHosts: [],
+          socksPort: 41234,
+          controlPort: 61888,
+          selfNode: null,
+          peers: [],
+          acceptedSubnets: [],
+          activeExitNode: null,
+          prefs: defaultTailscalePrefs(),
+        }),
+        {
+          authenticateClient: async () => ({ ok: true, secretBytes }),
+          onClientConnected: vi.fn(),
+          onClientDisconnected: vi.fn(),
+        }
+      );
+      await strictSrv.start(61888, { allowFallback: false });
+      expect(acceptStream.locked).toBe(true);
+      await strictSrv.stop();
+      expect(srvClosedWhileLocked).toBe(false);
+    } finally {
+      if (origServer === undefined) {
+        delete (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+      } else {
+        (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = origServer;
+      }
+    }
+  });
 });

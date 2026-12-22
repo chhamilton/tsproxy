@@ -4,7 +4,18 @@ const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 export const MAX_HTTP_HEADER_BYTES = 16 * 1024;
 export const MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+export const MAX_WS_FRAGMENTS = 1024;
 export const WS_MAX_HEADER_OVERHEAD = 14;
+
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-z]+$/;
+const SINGLE_VALUE_HTTP_HEADERS = new Set([
+  "host",
+  "origin",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "upgrade",
+  "content-length",
+]);
 
 export const WS_OPCODE_CONT = 0x0;
 export const WS_OPCODE_TEXT = 0x1;
@@ -64,8 +75,18 @@ export function parseHttpRequestHead(
       return { status: "reject", httpStatus: 400, reason: "Malformed HTTP header line" };
     }
     const name = line.slice(0, colon).trim().toLowerCase();
+    if (!HTTP_TOKEN_RE.test(name)) {
+      return { status: "reject", httpStatus: 400, reason: "Invalid HTTP header name" };
+    }
     const val = line.slice(colon + 1).trim();
-    headers.set(name, val);
+    if (headers.has(name)) {
+      if (SINGLE_VALUE_HTTP_HEADERS.has(name)) {
+        return { status: "reject", httpStatus: 400, reason: `Duplicate HTTP header: ${name}` };
+      }
+      headers.set(name, `${headers.get(name)}, ${val}`);
+    } else {
+      headers.set(name, val);
+    }
   }
 
   return {
@@ -260,10 +281,12 @@ export async function readNextWsMessage(opts: {
   sendFrame: (data: Uint8Array) => Promise<void>;
   sendClose: (code: number, reason: string) => Promise<void>;
   maxPayloadBytes?: number;
+  maxFragments?: number;
   deadlineAtMs?: number;
   closeReason?: string;
 }): Promise<{ opcode: number; payload: Uint8Array } | null> {
   const maxPayloadBytes = opts.maxPayloadBytes ?? MAX_WS_PAYLOAD_BYTES;
+  const maxFragments = opts.maxFragments ?? MAX_WS_FRAGMENTS;
   let fragmentedOpcode: number | null = null;
   const fragments: Uint8Array[] = [];
   let totalFragBytes = 0;
@@ -318,6 +341,10 @@ export async function readNextWsMessage(opts: {
       totalFragBytes += payload.length;
       if (totalFragBytes > maxPayloadBytes) {
         await opts.sendClose(1009, "Fragmented message too large");
+        return null;
+      }
+      if (fragments.length >= maxFragments) {
+        await opts.sendClose(1009, "Too many WebSocket fragments");
         return null;
       }
       fragments.push(payload);

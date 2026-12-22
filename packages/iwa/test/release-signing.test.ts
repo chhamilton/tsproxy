@@ -544,8 +544,117 @@ describe("CRX3 signing & verification", () => {
     expect(IWA_CSP).toContain("connect-src 'self' https: wss:");
     expect(IWA_CSP).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(IWA_CSP).toContain("require-trusted-types-for 'script'");
+    expect(IWA_CSP).toContain("trusted-types tsproxy-worker");
     expect(IWA_CSP).not.toContain("worker-src 'self' blob:");
     expect(IWA_CSP).not.toContain("img-src 'self' https:");
     expect(IWA_CSP).not.toContain("frame-src 'self' https:");
+  });
+
+  it("rejects .map exchanges in prod bundles, reuses parsedKey, and hardens buildPagesSite", async () => {
+    const dir = makeTempDir("tsproxy-batch-a-");
+    const kp = makeTestKeypair();
+    const builder = new wbn.BundleBuilder();
+    const add = (rel: string, contentType: string, body: Buffer | string) => {
+      builder.addExchange(
+        `${kp.originWithSlash}${rel}`,
+        200,
+        { "Content-Type": contentType },
+        typeof body === "string" ? Buffer.from(body, "utf-8") : body
+      );
+    };
+    const manifestUrl = "https://chhamilton.github.io/tsproxy/update_manifest.json";
+    add("", "text/html", "<!doctype html>");
+    add(
+      ".well-known/manifest.webmanifest",
+      "application/manifest+json",
+      JSON.stringify({ name: "Test", version: "0.4.3", update_manifest_url: manifestUrl })
+    );
+    add("workers/clock-worker.js", "application/javascript", "// c");
+    add("workers/engine-worker.js", "application/javascript", "// e");
+    add("wasm/tsproxy.wasm.gz", "application/gzip", Buffer.from([0x1f, 0x8b, 0x08]));
+    add("assets/main.js.map", "application/json", "{}");
+    const wbnWithMap = path.join(dir, "with-map.wbn");
+    const swbnOut = path.join(dir, "out.swbn");
+    fs.writeFileSync(wbnWithMap, builder.createBundle());
+    const parsedKey = wbnSign.parsePemKey(kp.pem);
+    await expect(
+      signUnsignedWbn({
+        inputPath: wbnWithMap,
+        outputPath: swbnOut,
+        keyPath: path.join(dir, "unused.pem"),
+        parsedKey: {
+          privateKey: parsedKey,
+          bundleIdStr: kp.bundleIdStr,
+          baseOriginWithSlash: kp.originWithSlash,
+        },
+        expectedVersion: "0.4.3",
+        expectedUpdateManifestUrl: manifestUrl,
+      })
+    ).rejects.toThrow(/Sourcemap/);
+
+    // buildPagesSite fails closed when SHA256SUMS.txt lacks matching entry
+    const rels = [
+      {
+        tag_name: "v0.4.3",
+        draft: false,
+        prerelease: false,
+        assets: [
+          {
+            name: "tsproxy-0.4.3.swbn",
+            browser_download_url: "https://github.com/chhamilton/tsproxy/releases/download/v0.4.3/tsproxy-0.4.3.swbn",
+          },
+          {
+            name: "SHA256SUMS.txt",
+            browser_download_url: "https://github.com/chhamilton/tsproxy/releases/download/v0.4.3/SHA256SUMS.txt",
+          },
+        ],
+      },
+    ];
+    await expect(
+      buildPagesSite({
+        rootDir: dir,
+        outDir: path.join(dir, "site1"),
+        repo: "chhamilton/tsproxy",
+        baseUrl: "https://chhamilton.github.io/tsproxy",
+        releases: rels,
+        downloadAsset: async (url: string, dest: string) => {
+          fs.writeFileSync(
+            dest,
+            url.endsWith("SHA256SUMS.txt")
+              ? `${"a".repeat(64)}  other-file.swbn\n`
+              : "bundle-bytes"
+          );
+        },
+      })
+    ).rejects.toThrow(/missing an entry/);
+
+    // Non-HTTPS browser_download_url rejected
+    expect(() =>
+      extractSwbnReleases([
+        {
+          tag_name: "v0.4.3",
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              name: "tsproxy-0.4.3.swbn",
+              browser_download_url: "javascript:alert(1)",
+            },
+          ],
+        },
+      ])
+    ).toThrow(/non-HTTPS/);
+
+    // Invalid repo slug rejected
+    await expect(
+      buildPagesSite({
+        rootDir: dir,
+        outDir: path.join(dir, "site2"),
+        repo: "bad repo/../../etc",
+        baseUrl: "https://chhamilton.github.io/tsproxy",
+        releases: [],
+        skipDownload: true,
+      })
+    ).rejects.toThrow(/Invalid repository/);
   });
 });

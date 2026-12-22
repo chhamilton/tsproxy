@@ -4,6 +4,7 @@ import {
   EngineStatus,
   ProxyMode,
   getNodeShortName,
+  isValidPort,
   resolveControlUrl,
 } from "./types.js";
 
@@ -64,6 +65,23 @@ export function parseIpv4(raw: string): number | null {
     out = ((out << 8) | n) >>> 0;
   }
   return out;
+}
+
+export function parseFlexibleIpv4(raw: string): number | null {
+  const strict = parseIpv4(raw);
+  if (strict !== null) {
+    return strict;
+  }
+  const s = normalizeHost(raw);
+  if (!s || s.includes(":") || /[\s/?#@\\]/.test(s) || !/^[0-9a-fx.]+$/i.test(s)) {
+    return null;
+  }
+  try {
+    const u = new URL(`http://${s}`);
+    return parseIpv4(u.hostname);
+  } catch {
+    return null;
+  }
 }
 
 export function parseIpv4Cidr(cidr: string): ParsedIpv4Cidr | null {
@@ -247,7 +265,7 @@ function domainsOverlap(a: string, b: string): boolean {
 
 export function analyzeCombinedRoutes(engines: EngineStatus[]): CombinedAnalysisResult {
   const eligible = engines.filter(
-    (e) => e.backendState === "Running" && typeof e.socksPort === "number" && e.socksPort > 0
+    (e) => e.backendState === "Running" && isValidPort(e.socksPort)
   );
   const conflicts: CombinedConflict[] = [];
 
@@ -515,11 +533,13 @@ function collectExemptHosts(engines: EngineStatus[]): string[] {
     ...(extractHostnameFromUrl(DEFAULT_CONTROL_URL) ? [extractHostnameFromUrl(DEFAULT_CONTROL_URL)!] : []),
   ]);
   for (const e of engines) {
+    if (!e || typeof e !== "object") continue;
     const cu = extractHostnameFromUrl(resolveControlUrl(e.controlUrl));
     if (cu) hosts.add(cu);
-    const prefCu = extractHostnameFromUrl(resolveControlUrl(e.prefs.controlUrl));
+    const prefCu = extractHostnameFromUrl(resolveControlUrl(e.prefs?.controlUrl));
     if (prefCu) hosts.add(prefCu);
-    for (const derp of e.derpHosts) {
+    for (const derp of Array.isArray(e.derpHosts) ? e.derpHosts : []) {
+      if (typeof derp !== "string") continue;
       const nd = normalizeHost(derp);
       if (nd) hosts.add(nd);
     }
@@ -654,13 +674,23 @@ export function generatePacScript(input: PacBuildInput): string {
       const subnets = new Set<string>(["100.64.0.0/10", "fd7a:115c:a1e0::/48"]);
       const shortNames = new Set<string>();
       for (const e of allEngines) {
-        if (e.magicDnsSuffix) domains.add(normalizeHost(e.magicDnsSuffix));
-        for (const d of [...e.searchDomains, ...(e.splitDnsDomains ?? [])]) {
+        if (!e || typeof e !== "object") continue;
+        if (typeof e.magicDnsSuffix === "string" && e.magicDnsSuffix) {
+          const ms = normalizeHost(e.magicDnsSuffix);
+          if (ms) domains.add(ms);
+        }
+        const searchList = Array.isArray(e.searchDomains) ? e.searchDomains : [];
+        const splitList = Array.isArray(e.splitDnsDomains) ? e.splitDnsDomains : [];
+        for (const d of [...searchList, ...splitList]) {
+          if (typeof d !== "string") continue;
           const n = normalizeHost(d);
           if (n) domains.add(n);
         }
-        for (const s of e.acceptedSubnets) subnets.add(s);
-        for (const p of e.peers) {
+        for (const s of Array.isArray(e.acceptedSubnets) ? e.acceptedSubnets : []) {
+          if (typeof s === "string") subnets.add(s);
+        }
+        for (const p of Array.isArray(e.peers) ? e.peers : []) {
+          if (!p || typeof p !== "object") continue;
           const sh = normalizeHost(getNodeShortName(p, e.magicDnsSuffix));
           if (sh && !sh.includes(".")) shortNames.add(sh);
         }
@@ -769,7 +799,7 @@ function FindProxyForURL(url, host) {
   }
 
   const engine = input.activeEngine;
-  if (!engine || !engine.socksPort) {
+  if (!engine || !isValidPort(engine.socksPort)) {
     throw new Error(`Cannot build PAC script for mode=${input.mode} without active engine socksPort`);
   }
   const socksTarget = `SOCKS5 127.0.0.1:${engine.socksPort}`;

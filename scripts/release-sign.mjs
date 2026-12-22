@@ -79,10 +79,11 @@ const prodCfg = loadBuildConfig(rootDir, "prod", {
 
 const iwaKeyPath =
   process.env.IWA_SIGNING_KEY_PATH || path.join(rootDir, "secrets", "prod-iwa-ed25519.pem");
-const { bundleIdStr: keyBundleId } = await readPrivateKeyFromPem(
+const parsedIwaKey = await readPrivateKeyFromPem(
   iwaKeyPath,
   process.env.IWA_SIGNING_KEY_PASSPHRASE
 );
+const { bundleIdStr: keyBundleId } = parsedIwaKey;
 if (keyBundleId !== prodCfg.iwaBundleId) {
   throw new Error(
     `Signing key Web Bundle ID (${keyBundleId}) does not match config/prod.json (${prodCfg.iwaBundleId}).`
@@ -132,6 +133,7 @@ if (localMode) {
       inputPath: localWbn,
       outputPath: localSwbnOut,
       keyPath: iwaKeyPath,
+      parsedKey: parsedIwaKey,
       expectedVersion: version,
       expectedUpdateManifestUrl: prodCfg.updateManifestUrl,
     });
@@ -250,6 +252,7 @@ try {
     inputPath: inputWbn,
     outputPath: outputSwbn,
     keyPath: iwaKeyPath,
+    parsedKey: parsedIwaKey,
     expectedVersion: version,
     expectedUpdateManifestUrl: prodCfg.updateManifestUrl,
   });

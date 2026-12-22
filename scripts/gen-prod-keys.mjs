@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import * as wbnSign from "wbn-sign";
 import {
@@ -19,9 +20,58 @@ const extKeyPath = path.join(secretsDir, "prod-ext-rsa.pem");
 const extPubKeyPath = path.join(secretsDir, "prod-ext-rsa.pub.pem");
 const prodConfigPath = path.join(configDir, "prod.json");
 
+function promptMuted(promptText) {
+  return new Promise((resolve, reject) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      terminal: true,
+    });
+    const origWrite = rl._writeToOutput.bind(rl);
+    let muted = false;
+    rl._writeToOutput = (str) => {
+      if (muted) {
+        if (str === "\n" || str === "\r\n" || str === "\r") {
+          origWrite(str);
+        }
+        return;
+      }
+      origWrite(str);
+    };
+    rl.question(promptText, (answer) => {
+      rl.close();
+      resolve(answer);
+    });
+    muted = true;
+    rl.on("SIGINT", () => {
+      rl.close();
+      reject(new Error("Passphrase prompt aborted"));
+    });
+  });
+}
+
+async function resolveKeyPassphrase(envVar, label, encryptRequested) {
+  const fromEnv = process.env[envVar];
+  if (fromEnv !== undefined && fromEnv !== "") {
+    return fromEnv;
+  }
+  if (!encryptRequested) {
+    return undefined;
+  }
+  if (!process.stdin.isTTY) {
+    throw new Error(`--encrypt requested, but ${envVar} is not set and stdin is not a TTY.`);
+  }
+  const pass = await promptMuted(`Enter new passphrase for ${label}: `);
+  if (!pass) {
+    throw new Error(`Passphrase for ${label} cannot be empty.`);
+  }
+  return pass;
+}
+
 function parseArgs(argv) {
   let extensionIdArg;
   let updateManifestUrlArg;
+  let encrypt = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -39,6 +89,8 @@ function parseArgs(argv) {
       }
     } else if (arg.startsWith("--update-manifest-url=")) {
       updateManifestUrlArg = arg.slice("--update-manifest-url=".length);
+    } else if (arg === "--encrypt") {
+      encrypt = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -55,41 +107,65 @@ function parseArgs(argv) {
     );
   }
 
-  return { extensionIdArg, updateManifestUrlArg };
+  return { extensionIdArg, updateManifestUrlArg, encrypt };
 }
 
-const { extensionIdArg, updateManifestUrlArg } = parseArgs(process.argv.slice(2));
+const { extensionIdArg, updateManifestUrlArg, encrypt } = parseArgs(process.argv.slice(2));
 
 fs.mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
 fs.chmodSync(secretsDir, 0o700);
 fs.mkdirSync(configDir, { recursive: true });
 
 // 1. Production IWA Ed25519 signing key (strictly idempotent)
+let iwaPassphrase = process.env.IWA_SIGNING_KEY_PASSPHRASE;
 let generatedNewIwaKey = false;
 if (!fs.existsSync(iwaKeyPath)) {
+  iwaPassphrase = await resolveKeyPassphrase(
+    "IWA_SIGNING_KEY_PASSPHRASE",
+    "secrets/prod-iwa-ed25519.pem",
+    encrypt
+  );
   const { privateKey } = crypto.generateKeyPairSync("ed25519", {
-    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    privateKeyEncoding: {
+      type: "pkcs8",
+      format: "pem",
+      ...(iwaPassphrase ? { cipher: "aes-256-cbc", passphrase: iwaPassphrase } : {}),
+    },
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
   fs.writeFileSync(iwaKeyPath, privateKey, { mode: 0o600 });
   generatedNewIwaKey = true;
-  console.log("Generated new production IWA Ed25519 key in secrets/prod-iwa-ed25519.pem (mode 0600)");
+  console.log(
+    `Generated new ${iwaPassphrase ? "encrypted " : ""}production IWA Ed25519 key in secrets/prod-iwa-ed25519.pem (mode 0600)`
+  );
 } else {
   fs.chmodSync(iwaKeyPath, 0o600);
   console.log("Using existing production IWA Ed25519 key at secrets/prod-iwa-ed25519.pem");
 }
 
 // 2. Production CWS Verified CRX3 Upload RSA-2048 key (strictly idempotent)
+let extPassphrase = process.env.CRX_SIGNING_KEY_PASSPHRASE;
 let generatedNewExtKey = false;
 if (!fs.existsSync(extKeyPath)) {
+  extPassphrase = await resolveKeyPassphrase(
+    "CRX_SIGNING_KEY_PASSPHRASE",
+    "secrets/prod-ext-rsa.pem",
+    encrypt
+  );
   const { privateKey } = crypto.generateKeyPairSync("rsa", {
     modulusLength: 2048,
-    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    privateKeyEncoding: {
+      type: "pkcs8",
+      format: "pem",
+      ...(extPassphrase ? { cipher: "aes-256-cbc", passphrase: extPassphrase } : {}),
+    },
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
   fs.writeFileSync(extKeyPath, privateKey, { mode: 0o600 });
   generatedNewExtKey = true;
-  console.log("Generated new production CRX3 RSA-2048 key in secrets/prod-ext-rsa.pem (mode 0600)");
+  console.log(
+    `Generated new ${extPassphrase ? "encrypted " : ""}production CRX3 RSA-2048 key in secrets/prod-ext-rsa.pem (mode 0600)`
+  );
 } else {
   fs.chmodSync(extKeyPath, 0o600);
   console.log("Using existing production CRX3 RSA-2048 key at secrets/prod-ext-rsa.pem");
@@ -99,13 +175,13 @@ const extPrivPem = fs.readFileSync(extKeyPath, "utf-8");
 const extPrivObj = crypto.createPrivateKey({
   key: extPrivPem,
   format: "pem",
-  passphrase: process.env.CRX_SIGNING_KEY_PASSPHRASE,
+  passphrase: extPassphrase,
 });
 const extPubPem = crypto.createPublicKey(extPrivObj).export({ type: "spki", format: "pem" }).toString();
 fs.writeFileSync(extPubKeyPath, extPubPem, { mode: 0o644 });
 
 const iwaPem = fs.readFileSync(iwaKeyPath, "utf-8");
-const parsedIwaKey = wbnSign.parsePemKey(iwaPem, process.env.IWA_SIGNING_KEY_PASSPHRASE);
+const parsedIwaKey = wbnSign.parsePemKey(iwaPem, iwaPassphrase);
 const webBundleId = new wbnSign.WebBundleId(parsedIwaKey);
 const iwaBundleId = webBundleId.serialize();
 const iwaOrigin = `isolated-app://${iwaBundleId}`;

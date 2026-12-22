@@ -501,4 +501,63 @@ describe("Socks5Server and DirectTcpDialer hardening", () => {
       }
     }
   });
+
+  it("DirectTcpDialer blocks non-canonical loopback pre-connect and DNS-rebound loopback post-connect; Socks5Server unlocks acceptReader on stop()", async () => {
+    const origTcp = (globalThis as { TCPSocket?: unknown }).TCPSocket;
+    const origServer = (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+    const closeSpy = vi.fn(async () => {});
+    (globalThis as { TCPSocket?: unknown }).TCPSocket = class {
+      opened = Promise.resolve({
+        readable: new ReadableStream<Uint8Array>(),
+        writable: new WritableStream<Uint8Array>(),
+        remoteAddress: "127.0.0.1",
+      });
+      close = closeSpy;
+    };
+    try {
+      const dialer = new DirectTcpDialer({
+        dialTimeoutMs: 500,
+        getForbiddenSelfPorts: () => [61234],
+      });
+      for (const nonCanon of ["2130706433", "127.1", "0177.0.0.1", "0x7f000001"]) {
+        await expect(dialer.dial(nonCanon, 80)).rejects.toMatchObject({
+          replyCode: SOCKS_REP_NOT_ALLOWED,
+        });
+      }
+      // DNS rebinding: hostname passes pre-connect, opened.remoteAddress is loopback
+      await expect(dialer.dial("rebind.example", 80)).rejects.toMatchObject({
+        replyCode: SOCKS_REP_NOT_ALLOWED,
+      });
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      let acceptStream!: ReadableStream<TCPSocket>;
+      let closedWhileLocked = false;
+      (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = class {
+        opened: Promise<TCPServerSocketOpenInfo>;
+        constructor() {
+          acceptStream = new ReadableStream<TCPSocket>({ start() {} });
+          this.opened = Promise.resolve({ readable: acceptStream, localPort: 42000 });
+        }
+        async close() {
+          closedWhileLocked = acceptStream.locked;
+        }
+      };
+      const server = new Socks5Server({ dial: async () => { throw new Error("unused"); } });
+      await server.start();
+      expect(acceptStream.locked).toBe(true);
+      await server.stop();
+      expect(closedWhileLocked).toBe(false);
+    } finally {
+      if (origTcp === undefined) {
+        delete (globalThis as { TCPSocket?: unknown }).TCPSocket;
+      } else {
+        (globalThis as { TCPSocket?: unknown }).TCPSocket = origTcp;
+      }
+      if (origServer === undefined) {
+        delete (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+      } else {
+        (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = origServer;
+      }
+    }
+  });
 });

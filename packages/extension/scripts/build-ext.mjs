@@ -40,7 +40,14 @@ const manifest = {
     type: "module",
   },
   permissions: ["proxy", "storage", "notifications", "alarms"],
+  // MV3 match patterns cannot express ws://, and Chromium's Local Network Access /
+  // preflight.ts check this for authenticated loopback WebSockets. Extension-page CSP
+  // below restricts connect-src to 'self' and ws://127.0.0.1:* so no HTTP fetch is allowed.
   host_permissions: ["http://127.0.0.1/*"],
+  content_security_policy: {
+    extension_pages:
+      "default-src 'self'; script-src 'self'; object-src 'none'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  },
   externally_connectable: {
     matches: [`isolated-app://${cfg.iwaBundleId}/*`],
   },

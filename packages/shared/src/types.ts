@@ -99,6 +99,10 @@ export function isValidControlUrl(raw?: string | null): boolean {
   }
 }
 
+export function isValidPort(port: unknown): port is number {
+  return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 export function isAllowedBrowseUrl(rawUrl?: string | null, controlUrl?: string | null): boolean {
   const trimmed = (rawUrl ?? "").trim();
   if (!trimmed) return false;
@@ -112,7 +116,8 @@ export function isAllowedBrowseUrl(rawUrl?: string | null, controlUrl?: string |
   if (parsed.protocol === "https:") return true;
   if (parsed.protocol === "http:") {
     try {
-      return new URL(resolveControlUrl(controlUrl)).protocol === "http:";
+      const ctrl = new URL(resolveControlUrl(controlUrl));
+      return ctrl.protocol === "http:" && parsed.origin === ctrl.origin;
     } catch {
       return false;
     }
@@ -354,6 +359,111 @@ export type ReadonlyClientEvent =
 
 export type ReadonlyClientCommand = { type: "control.ping"; ts: number };
 
+const VALID_BACKEND_STATES = new Set<EngineStatus["backendState"]>([
+  "Stopped",
+  "NeedsLogin",
+  "Starting",
+  "Running",
+  "Error",
+]);
+
+function isPlainObject(raw: unknown): raw is Record<string, unknown> {
+  return raw !== null && typeof raw === "object" && !Array.isArray(raw);
+}
+
+function isStringArray(raw: unknown): raw is string[] {
+  return Array.isArray(raw) && raw.every((item) => typeof item === "string");
+}
+
+function isValidPeerInfo(raw: unknown): raw is PeerInfo {
+  if (!isPlainObject(raw)) return false;
+  if (
+    typeof raw.id !== "string" ||
+    typeof raw.hostName !== "string" ||
+    typeof raw.dnsName !== "string" ||
+    typeof raw.os !== "string" ||
+    typeof raw.online !== "boolean" ||
+    typeof raw.exitNodeOption !== "boolean" ||
+    typeof raw.exitNodeActive !== "boolean" ||
+    !isStringArray(raw.tailscaleIps) ||
+    !isStringArray(raw.primaryRoutes)
+  ) {
+    return false;
+  }
+  if (raw.tags !== undefined && !isStringArray(raw.tags)) return false;
+  return true;
+}
+
+export function validateRemoteEngineStatus(
+  raw: unknown,
+  expectedInstanceId?: string
+): EngineStatus | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.instanceId !== "string" || raw.instanceId.length === 0) return null;
+  if (expectedInstanceId !== undefined && raw.instanceId !== expectedInstanceId) return null;
+  if (typeof raw.label !== "string") return null;
+  if (raw.engineMode !== "tailscale" && raw.engineMode !== "spike") return null;
+  if (
+    typeof raw.backendState !== "string" ||
+    !VALID_BACKEND_STATES.has(raw.backendState as EngineStatus["backendState"])
+  ) {
+    return null;
+  }
+  if (typeof raw.controlUrl !== "string" || typeof raw.magicDnsSuffix !== "string") return null;
+  if (raw.socksPort !== null && !isValidPort(raw.socksPort)) return null;
+  if (raw.controlPort !== null && !isValidPort(raw.controlPort)) return null;
+
+  if (
+    !isStringArray(raw.searchDomains) ||
+    !isStringArray(raw.derpHosts) ||
+    !isStringArray(raw.acceptedSubnets)
+  ) {
+    return null;
+  }
+  if (raw.splitDnsDomains !== undefined && !isStringArray(raw.splitDnsDomains)) return null;
+  if (raw.healthWarnings !== undefined && !isStringArray(raw.healthWarnings)) return null;
+
+  if (raw.selfNode !== null && !isValidPeerInfo(raw.selfNode)) return null;
+  if (!Array.isArray(raw.peers) || !raw.peers.every(isValidPeerInfo)) return null;
+
+  if (raw.activeExitNode !== null) {
+    if (
+      !isPlainObject(raw.activeExitNode) ||
+      typeof raw.activeExitNode.id !== "string" ||
+      typeof raw.activeExitNode.label !== "string"
+    ) {
+      return null;
+    }
+  }
+
+  if (!isPlainObject(raw.prefs)) return null;
+  if (
+    typeof raw.prefs.controlUrl !== "string" ||
+    typeof raw.prefs.hostname !== "string" ||
+    (raw.prefs.exitNodeId !== null && typeof raw.prefs.exitNodeId !== "string") ||
+    typeof raw.prefs.allowLan !== "boolean" ||
+    typeof raw.prefs.acceptDns !== "boolean" ||
+    typeof raw.prefs.acceptRoutes !== "boolean"
+  ) {
+    return null;
+  }
+  if (raw.prefs.directUdp !== undefined && typeof raw.prefs.directUdp !== "boolean") return null;
+
+  if (raw.networkOffline !== undefined && typeof raw.networkOffline !== "boolean") return null;
+  if (raw.appVersion !== undefined && typeof raw.appVersion !== "string") return null;
+  if (raw.tailscaleVersion !== undefined && typeof raw.tailscaleVersion !== "string") return null;
+  if (raw.tailnetName !== undefined && typeof raw.tailnetName !== "string") return null;
+  if (
+    raw.errorMessage !== undefined &&
+    raw.errorMessage !== null &&
+    typeof raw.errorMessage !== "string"
+  ) {
+    return null;
+  }
+
+  return sanitizeStatusForReadonly(raw as unknown as EngineStatus);
+}
+
 export function sanitizeStatusForReadonly(status: EngineStatus): EngineStatus {
   const {
     sharedClients: _ignoredClients,
@@ -364,5 +474,11 @@ export function sanitizeStatusForReadonly(status: EngineStatus): EngineStatus {
     effectiveProxyMode: _ignoredProxyMode,
     ...safe
   } = status;
+  if (safe.socksDiag) {
+    safe.socksDiag = { ...safe.socksDiag, lastError: null, lastErrorAt: null };
+  }
+  if (safe.wsDiag) {
+    safe.wsDiag = { ...safe.wsDiag, lastReject: null };
+  }
   return safe;
 }

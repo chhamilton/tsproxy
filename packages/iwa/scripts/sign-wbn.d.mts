@@ -22,6 +22,11 @@ export function signUnsignedWbn(opts: {
   outputPath: string;
   keyPath: string;
   passphrase?: string;
+  parsedKey?: {
+    privateKey: unknown;
+    bundleIdStr: string;
+    baseOriginWithSlash: string;
+  };
   expectedVersion?: string;
   expectedUpdateManifestUrl?: string;
 }): Promise<{

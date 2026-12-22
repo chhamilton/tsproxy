@@ -12,6 +12,8 @@ import {
   isValidControlUrl,
   normalizeControlUrlPref,
   resolveControlUrl,
+  sanitizeStatusForReadonly,
+  validateRemoteEngineStatus,
 } from "../src/types.js";
 
 function makeEngine(overrides: Partial<EngineStatus>): EngineStatus {
@@ -325,6 +327,8 @@ describe("CIDR overlap & PAC routing", () => {
     expect(isAllowedBrowseUrl("https://login.tailscale.com/a/123", "")).toBe(true);
     expect(isAllowedBrowseUrl("https://hs.example.org/auth", "https://hs.example.org")).toBe(true);
     expect(isAllowedBrowseUrl("http://hs.local:8080/register", "http://hs.local:8080")).toBe(true);
+    expect(isAllowedBrowseUrl("http://192.168.1.1/admin", "http://hs.local:8080")).toBe(false);
+    expect(isAllowedBrowseUrl("http://hs.local:9090/register", "http://hs.local:8080")).toBe(false);
     expect(isAllowedBrowseUrl("http://login.tailscale.com/a/123", "https://controlplane.tailscale.com")).toBe(false);
     expect(isAllowedBrowseUrl("javascript:alert(1)", "http://hs.local:8080")).toBe(false);
     expect(isAllowedBrowseUrl("chrome://settings", "http://hs.local:8080")).toBe(false);
@@ -446,5 +450,62 @@ describe("CIDR overlap & PAC routing", () => {
     expect(formatCountdown(1)).toBe("0:01");
     expect(formatCountdown(65_000)).toBe("1:05");
     expect(formatCountdown(300_000)).toBe("5:00");
+  });
+
+  it("validates remote EngineStatus, redacts readonly diagnostics, and guards PAC generation", () => {
+    const valid = makeEngine({
+      instanceId: "remote-a",
+      socksDiag: {
+        totalConnections: 5,
+        activeConnections: 1,
+        lastError: "Dial secret-host.internal:443 failed",
+        lastErrorAt: 123,
+      },
+      wsDiag: {
+        listening: true,
+        port: 61234,
+        lastError: null,
+        lastReject: "Forbidden command from profile X",
+        totalAccepted: 2,
+      },
+      pendingInvite: { uri: "tsproxy://v2/secret", seq: 1, createdAt: 1, expiresAt: 2 },
+    });
+
+    const sanitized = sanitizeStatusForReadonly(valid);
+    expect(sanitized.pendingInvite).toBeUndefined();
+    expect(sanitized.socksDiag?.lastError).toBeNull();
+    expect(sanitized.socksDiag?.lastErrorAt).toBeNull();
+    expect(sanitized.wsDiag?.lastReject).toBeNull();
+
+    // Accepts matching instanceId and strips admin/diag leakage
+    const validated = validateRemoteEngineStatus(valid, "remote-a");
+    expect(validated).not.toBeNull();
+    expect(validated?.pendingInvite).toBeUndefined();
+    expect(validated?.socksDiag?.lastError).toBeNull();
+    expect(validated?.wsDiag?.lastReject).toBeNull();
+
+    // Rejects mismatched instanceId, string socksPort injection, missing arrays
+    expect(validateRemoteEngineStatus(valid, "other-id")).toBeNull();
+    expect(
+      validateRemoteEngineStatus({ ...valid, socksPort: "1; PROXY attacker.example:8080" }, "remote-a")
+    ).toBeNull();
+    expect(validateRemoteEngineStatus({ ...valid, peers: "not-an-array" }, "remote-a")).toBeNull();
+
+    // generatePacScript rejects non-integer socksPort
+    expect(() =>
+      generatePacScript({
+        mode: "tailnet",
+        activeEngine: makeEngine({ socksPort: "1; PROXY evil:80" as unknown as number }),
+      })
+    ).toThrow(/socksPort/);
+
+    // fail_closed survives malformed engine objects without throwing TypeError
+    const malformed = { instanceId: "bad" } as unknown as EngineStatus;
+    const closedPac = generatePacScript({
+      mode: "fail_closed",
+      failClosedTargetMode: "tailnet",
+      allEngines: [malformed],
+    });
+    expect(evalPac(closedPac, "100.64.0.1")).toBe("SOCKS5 127.0.0.1:1");
   });
 });

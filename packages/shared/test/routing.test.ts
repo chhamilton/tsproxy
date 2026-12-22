@@ -80,6 +80,11 @@ describe("decideTargetRoute", () => {
       "::ffff:0:0",
       "::1%lo",
       "[::1%lo]",
+      "2130706433",
+      "127.1",
+      "0177.0.0.1",
+      "0x7f000001",
+      "0",
     ]) {
       expect(
         decideTargetRoute(host, { proxyMode: "tailnet", failClosed: false, engine: eng }).action,

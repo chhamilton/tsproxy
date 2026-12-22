@@ -276,7 +276,8 @@ func makePipeTCPDNSServer(t *testing.T, handler func(q dnsmessage.Question) ([]b
 				return
 			}
 			var parser dnsmessage.Parser
-			if _, err := parser.Start(qBuf); err != nil {
+			qHdr, err := parser.Start(qBuf)
+			if err != nil {
 				return
 			}
 			q, err := parser.Question()
@@ -287,6 +288,10 @@ func makePipeTCPDNSServer(t *testing.T, handler func(q dnsmessage.Question) ([]b
 			if rawFrame {
 				_, _ = serverConn.Write(resp)
 				return
+			}
+			if len(resp) >= 2 {
+				resp = slices.Clone(resp)
+				binary.BigEndian.PutUint16(resp[:2], qHdr.ID)
 			}
 			frame := make([]byte, 2+len(resp))
 			binary.BigEndian.PutUint16(frame[:2], uint16(len(resp)))
@@ -486,5 +491,50 @@ func TestResolveHostIPsWithDeps(t *testing.T) {
 	cancel()
 	if _, err := resolveHostIPsWithDeps(canceledCtx, exitDeps, "tcp4", "ext.example"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestDNSResponseSecurityAndBlockedDialIPs(t *testing.T) {
+	// 1. filterBlockedDialIPs drops loopback/unspecified and fails when all blocked
+	filtered, err := filterBlockedDialIPs([]netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("0.0.0.0"),
+		netip.MustParseAddr("::ffff:127.0.0.1"),
+		netip.MustParseAddr("100.64.0.9"),
+	}, 443)
+	if err != nil || len(filtered) != 1 || filtered[0].String() != "100.64.0.9:443" {
+		t.Fatalf("expected only 100.64.0.9:443, got (%v, %v)", filtered, err)
+	}
+	if _, err := filterBlockedDialIPs([]netip.Addr{netip.MustParseAddr("127.0.0.1")}, 443); err == nil {
+		t.Fatal("expected error when all resolved IPs are blocked")
+	}
+
+	// 2. extractIPsFromDNSResponse rejects Response=false
+	var qb dnsmessage.Builder
+	qb = dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 7, Response: false})
+	rawQuery, err := qb.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extractIPsFromDNSResponse(rawQuery, dnsmessage.TypeA); err == nil {
+		t.Fatal("expected error for DNS message with Response=false")
+	}
+
+	// 3. querySingleTCPDNS rejects mismatched transaction ID
+	resolver := netip.MustParseAddrPort("1.1.1.1:53")
+	fqdn := dnsname.FQDN("app.example.")
+	badIDDial := makePipeTCPDNSServer(t, func(q dnsmessage.Question) ([]byte, bool) {
+		raw := buildTestDNSResponse(t, dnsmessage.RCodeSuccess, "app.example.", dnsmessage.TypeA, func(b *dnsmessage.Builder) error {
+			n, _ := dnsmessage.NewName("app.example.")
+			return b.AResource(dnsmessage.ResourceHeader{Name: n, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{203, 0, 113, 5}})
+		})
+		frame := make([]byte, 2+len(raw))
+		binary.BigEndian.PutUint16(frame[:2], uint16(len(raw)))
+		copy(frame[2:], raw)
+		frame[2] ^= 0xff // flip txID high byte
+		return frame, true
+	})
+	if _, err := querySingleTCPDNS(context.Background(), badIDDial, resolver, fqdn, dnsmessage.TypeA); err == nil {
+		t.Fatal("expected error for mismatched DNS transaction ID")
 	}
 }

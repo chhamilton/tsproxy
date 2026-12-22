@@ -21,6 +21,20 @@ import (
 	"tailscale.com/wgengine/netstack"
 )
 
+func filterBlockedDialIPs(ips []netip.Addr, port uint16) ([]netip.AddrPort, error) {
+	out := make([]netip.AddrPort, 0, len(ips))
+	for _, ip := range ips {
+		if isBlockedDialIP(ip) {
+			continue
+		}
+		out = append(out, netip.AddrPortFrom(ip.Unmap(), port))
+	}
+	if len(out) == 0 && len(ips) > 0 {
+		return nil, errors.New("not allowed: resolved to blocked loopback or unspecified IP")
+	}
+	return out, nil
+}
+
 func newUserDialResolver(
 	lb *ipnlocal.LocalBackend,
 	sys *tsd.System,
@@ -31,11 +45,7 @@ func newUserDialResolver(
 		if err != nil {
 			return nil, err
 		}
-		out := make([]netip.AddrPort, 0, len(ips))
-		for _, ip := range ips {
-			out = append(out, netip.AddrPortFrom(ip, port))
-		}
-		return out, nil
+		return filterBlockedDialIPs(ips, port)
 	}
 }
 
@@ -300,8 +310,9 @@ func querySingleTCPDNS(
 	if err != nil {
 		return nil, err
 	}
+	txID := uint16(rand.IntN(1 << 16))
 	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
-		ID:               uint16(rand.IntN(1 << 16)),
+		ID:               txID,
 		RecursionDesired: true,
 	})
 	builder.StartQuestions()
@@ -349,10 +360,18 @@ func querySingleTCPDNS(
 	if _, err := io.ReadFull(conn, respBuf); err != nil {
 		return nil, err
 	}
-	return extractIPsFromDNSResponse(respBuf, qtype)
+	return extractIPsFromDNSResponseWithCheck(respBuf, qtype, &txID)
 }
 
 func extractIPsFromDNSResponse(raw []byte, wantType dnsmessage.Type) ([]netip.Addr, error) {
+	return extractIPsFromDNSResponseWithCheck(raw, wantType, nil)
+}
+
+func extractIPsFromDNSResponseWithCheck(
+	raw []byte,
+	wantType dnsmessage.Type,
+	expectedID *uint16,
+) ([]netip.Addr, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -360,6 +379,12 @@ func extractIPsFromDNSResponse(raw []byte, wantType dnsmessage.Type) ([]netip.Ad
 	hdr, err := parser.Start(raw)
 	if err != nil {
 		return nil, err
+	}
+	if !hdr.Response {
+		return nil, errors.New("dns message is not a response")
+	}
+	if expectedID != nil && hdr.ID != *expectedID {
+		return nil, fmt.Errorf("dns transaction id mismatch: got %d, want %d", hdr.ID, *expectedID)
 	}
 	if err := parser.SkipAllQuestions(); err != nil {
 		return nil, err

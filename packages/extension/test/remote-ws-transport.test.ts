@@ -752,4 +752,68 @@ describe("RemoteWsTransport liveness and ensureConnected", () => {
     expect(MockWebSocket.instances).toHaveLength(5);
     transport.stop();
   });
+
+  it("closes with 4003 on forged instanceId or string socksPort injection in status.update", async () => {
+    const rec = makeRecord();
+    const onStatusUpdate = vi.fn();
+    const onAuthError = vi.fn();
+    const transport = new RemoteWsTransport(rec, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: vi.fn(),
+      onStatusUpdate,
+      onAuthError,
+      onDisconnected: vi.fn(),
+    });
+
+    transport.start();
+    const ws = MockWebSocket.instances[0]!;
+    const { s2cKey } = await completeAuthHandshake(ws, rec);
+    await waitForCondition(() => transport.isConnected(), "connected for status validation");
+
+    const badFrame = await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, 0, {
+      type: "status.update",
+      status: {
+        instanceId: "forged-other-id",
+        label: "Host",
+        engineMode: "tailscale",
+        backendState: "Running",
+        controlUrl: "https://controlplane.tailscale.com",
+        magicDnsSuffix: "ts.net",
+        searchDomains: [],
+        derpHosts: [],
+        socksPort: "1; PROXY attacker.example:8080",
+        controlPort: rec.port,
+        selfNode: null,
+        peers: [],
+        acceptedSubnets: [],
+        activeExitNode: null,
+        prefs: defaultTailscalePrefs(),
+      },
+    });
+    ws.emitMessage(
+      badFrame.buffer.slice(badFrame.byteOffset, badFrame.byteOffset + badFrame.byteLength) as ArrayBuffer
+    );
+    await waitForCondition(() => ws.closedWith.length === 1, "4003 close on invalid status");
+    expect(ws.closedWith).toEqual([{ code: 4003, reason: "Invalid status payload" }]);
+    expect(onStatusUpdate).not.toHaveBeenCalled();
+    await flushMicrotasks();
+    expect(onAuthError).toHaveBeenCalledWith(rec.id, "Invalid status payload");
+    transport.stop();
+  });
+
+  it("handles cleared/empty persisted secret without opening a WebSocket", () => {
+    const rec = { ...makeRecord(), secret: "", authError: "Key revoked earlier" };
+    const onAuthError = vi.fn();
+    const transport = new RemoteWsTransport(rec, {
+      getProfileLabel: () => "Secondary",
+      onPairCredentials: vi.fn(),
+      onStatusUpdate: vi.fn(),
+      onAuthError,
+      onDisconnected: vi.fn(),
+    });
+    transport.start();
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(transport.getAuthError()).toBe("Key revoked earlier");
+    expect(onAuthError).toHaveBeenCalledWith(rec.id, "Key revoked earlier");
+  });
 });

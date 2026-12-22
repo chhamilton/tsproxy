@@ -113,6 +113,21 @@ export interface WsPairResult {
   handshakeSecretBytes: Uint8Array;
 }
 
+function httpReasonPhrase(status: number): string {
+  switch (status) {
+    case 400:
+      return "Bad Request";
+    case 403:
+      return "Forbidden";
+    case 404:
+      return "Not Found";
+    case 431:
+      return "Request Header Fields Too Large";
+    default:
+      return "Error";
+  }
+}
+
 export interface WsAuthDelegate {
   authenticateClient(params: {
     clientId: string;
@@ -129,6 +144,7 @@ export interface WsAuthDelegate {
     serverNonce: Uint8Array;
     macBytes: Uint8Array;
   }): Promise<WsPairResult | { ok: false; reason: string }>;
+  isClientAuthorized?(clientId: string): boolean;
   onClientConnected(clientId: string): void;
   onClientDisconnected(clientId: string): void;
   onDiagnosticChange?: () => void;
@@ -136,29 +152,38 @@ export interface WsAuthDelegate {
 
 interface ActiveWsSession {
   clientId: string;
-  sendEvent: (event: ReadonlyClientEvent) => Promise<void>;
+  readyForBroadcast: boolean;
+  sendStatus: (event: ReadonlyClientEvent) => Promise<void>;
   closeWithCode: (code: number, reason: string) => Promise<void>;
 }
 
 const DEFAULT_WS_MAX_CONNECTIONS = 32;
 const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 10_000;
+const DEFAULT_WS_WRITE_TIMEOUT_MS = 10_000;
+const MAX_WS_CONTROL_QUEUE = 32;
 
 export interface ReadonlyWsServerOptions {
   maxConnections?: number;
   handshakeTimeoutMs?: number;
+  writeTimeoutMs?: number;
 }
 
 export class ReadonlyWsServer {
   private serverSocket: TCPServerSocket | null = null;
+  private acceptReader: ReadableStreamDefaultReader<TCPSocket> | null = null;
+  private acceptDone: Promise<void> | null = null;
   private running = false;
   private port: number | null = null;
   private sessions = new Set<ActiveWsSession>();
   private sockets = new Set<TCPSocket>();
+  private activeClosers = new Map<TCPSocket, () => Promise<void>>();
+  private revocationEpoch = 0;
   private totalAccepted = 0;
   private lastReject: string | null = null;
   private lastError: string | null = null;
   private readonly maxConnections: number;
   private readonly handshakeTimeoutMs: number;
+  private readonly writeTimeoutMs: number;
 
   constructor(
     private readonly expectedExtensionId: string,
@@ -169,6 +194,7 @@ export class ReadonlyWsServer {
   ) {
     this.maxConnections = options?.maxConnections ?? DEFAULT_WS_MAX_CONNECTIONS;
     this.handshakeTimeoutMs = options?.handshakeTimeoutMs ?? DEFAULT_WS_HANDSHAKE_TIMEOUT_MS;
+    this.writeTimeoutMs = options?.writeTimeoutMs ?? DEFAULT_WS_WRITE_TIMEOUT_MS;
   }
 
   getPort(): number | null {
@@ -226,7 +252,7 @@ export class ReadonlyWsServer {
         this.running = true;
         this.lastError = null;
         this.authDelegate.onDiagnosticChange?.();
-        void this.acceptLoop(readable);
+        this.acceptDone = this.acceptLoop(readable, srv);
         return this.port;
       } catch (err) {
         lastErr = err;
@@ -246,7 +272,7 @@ export class ReadonlyWsServer {
         this.running = true;
         this.lastError = null;
         this.authDelegate.onDiagnosticChange?.();
-        void this.acceptLoop(readable);
+        this.acceptDone = this.acceptLoop(readable, srv);
         return this.port;
       } catch (err) {
         lastErr = err;
@@ -262,7 +288,9 @@ export class ReadonlyWsServer {
     const sanitized = sanitizeStatusForReadonly(status);
     const promises: Promise<void>[] = [];
     for (const session of this.sessions) {
-      promises.push(session.sendEvent({ type: "status.update", status: sanitized }));
+      if (session.readyForBroadcast) {
+        promises.push(session.sendStatus({ type: "status.update", status: sanitized }));
+      }
     }
     await Promise.allSettled(promises);
   }
@@ -273,15 +301,41 @@ export class ReadonlyWsServer {
   }
 
   async disconnectAll(reason = "All clients revoked"): Promise<void> {
+    this.revocationEpoch += 1;
     await Promise.allSettled([...this.sessions].map((s) => s.closeWithCode(4003, reason)));
   }
 
   async stop(): Promise<void> {
     this.running = false;
     this.port = null;
-    await this.disconnectAll("Server stopping");
     const srv = this.serverSocket;
     this.serverSocket = null;
+    const reader = this.acceptReader;
+    this.acceptReader = null;
+    const acceptDone = this.acceptDone;
+    this.acceptDone = null;
+
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore
+      }
+    }
+    if (acceptDone) {
+      await acceptDone.catch(() => {});
+    }
+
+    await this.disconnectAll("Server stopping");
+    const closers = [...this.activeClosers.values()];
+    this.activeClosers.clear();
+    await Promise.allSettled(closers.map((fn) => fn()));
+
     for (const sock of this.sockets) {
       try {
         await sock.close();
@@ -299,12 +353,13 @@ export class ReadonlyWsServer {
     }
   }
 
-  private async acceptLoop(readable: ReadableStream<TCPSocket>): Promise<void> {
+  private async acceptLoop(readable: ReadableStream<TCPSocket>, srv: TCPServerSocket): Promise<void> {
     const reader = readable.getReader();
+    this.acceptReader = reader;
     try {
-      while (this.running) {
+      while (this.running && this.serverSocket === srv) {
         const { value: sock, done } = await reader.read();
-        if (done || !sock) break;
+        if (done || !sock || !this.running || this.serverSocket !== srv) break;
         if (this.sockets.size >= this.maxConnections) {
           this.lastReject = `Too many control WS connections (${this.maxConnections})`;
           this.authDelegate.onDiagnosticChange?.();
@@ -319,11 +374,14 @@ export class ReadonlyWsServer {
         });
       }
     } catch (err) {
-      if (this.running) {
+      if (this.running && this.serverSocket === srv) {
         this.lastError = (err as Error)?.message || String(err);
         this.authDelegate.onDiagnosticChange?.();
       }
     } finally {
+      if (this.acceptReader === reader) {
+        this.acceptReader = null;
+      }
       try {
         reader.releaseLock();
       } catch {
@@ -337,11 +395,75 @@ export class ReadonlyWsServer {
     let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
     let activeSession: ActiveWsSession | null = null;
     let authenticatedClientId: string | null = null;
+    let notifiedConnected = false;
+    let closed = false;
+    let writeFailed = false;
+    let teardownPromise: Promise<void> | null = null;
+    let resolveQueued: () => void = () => {};
 
     // Serialize all socket writes per connection to keep seq ordering strict
     let enqueueWrite: (bytes: Uint8Array) => Promise<void> = async () => {};
 
+    const teardownClient = (closeFrame?: { code: number; reason: string }): Promise<void> => {
+      closed = true;
+      resolveQueued();
+      if (teardownPromise) return teardownPromise;
+      teardownPromise = (async () => {
+        if (closeFrame && writer && !writeFailed) {
+          try {
+            await withTimeout(
+              enqueueWrite(encodeWsCloseFrame(closeFrame.code, closeFrame.reason)),
+              1000,
+              "WS close frame"
+            );
+          } catch {
+            writeFailed = true;
+          }
+        }
+        if (writer) {
+          const w = writer;
+          writer = null;
+          if (!writeFailed) {
+            try {
+              await withTimeout(w.close(), 1000, "WS writer close");
+            } catch {
+              try {
+                await withTimeout(w.abort(), 1000, "WS writer abort");
+              } catch {
+                // Ignore
+              }
+            }
+          } else {
+            try {
+              await withTimeout(w.abort(), 1000, "WS writer abort");
+            } catch {
+              // Ignore
+            }
+          }
+          try {
+            w.releaseLock();
+          } catch {
+            // Ignore
+          }
+        }
+        if (buffered) {
+          const b = buffered;
+          buffered = null;
+          await b.cancelAndRelease();
+        }
+        try {
+          await sock.close();
+        } catch {
+          // Ignore
+        }
+      })();
+      return teardownPromise;
+    };
+
+    this.activeClosers.set(sock, () => teardownClient());
+
     const deadline = Date.now() + this.handshakeTimeoutMs;
+    const startRevocationEpoch = this.revocationEpoch;
     try {
       const opened = await withTimeout(
         sock.opened,
@@ -350,7 +472,12 @@ export class ReadonlyWsServer {
       );
       buffered = new BufferedStreamReader(opened.readable.getReader());
       writer = opened.writable.getWriter();
-      enqueueWrite = createWriteQueue(writer).write;
+      const rawWrite = createWriteQueue(writer).write;
+      enqueueWrite = (bytes: Uint8Array) =>
+        rawWrite(bytes).catch((err) => {
+          writeFailed = true;
+          throw err;
+        });
 
       const expectedHost = `127.0.0.1:${this.port}`;
       const expectedOrigin = `chrome-extension://${this.expectedExtensionId}`;
@@ -367,7 +494,7 @@ export class ReadonlyWsServer {
           this.authDelegate.onDiagnosticChange?.();
           const bodyBytes = textEncoder.encode(res.reason);
           const headerBytes = textEncoder.encode(
-            `HTTP/1.1 ${res.httpStatus} Forbidden\r\nConnection: close\r\nContent-Length: ${bodyBytes.byteLength}\r\n\r\n`
+            `HTTP/1.1 ${res.httpStatus} ${httpReasonPhrase(res.httpStatus)}\r\nConnection: close\r\nContent-Length: ${bodyBytes.byteLength}\r\n\r\n`
           );
           const msg = new Uint8Array(headerBytes.byteLength + bodyBytes.byteLength);
           msg.set(headerBytes, 0);
@@ -567,78 +694,163 @@ export class ReadonlyWsServer {
         );
       }
 
+      let serverSeq = 0;
+      let expectedClientSeq = 0;
+      let c2sKey: CryptoKey;
+      let s2cKey: CryptoKey;
+
+      type QueuedControl = { event: ReadonlyClientEvent; resolve: () => void };
+      const controlQueue: QueuedControl[] = [];
+      let pendingStatus: { event: ReadonlyClientEvent; resolve: () => void } | null = null;
+      let pumping = false;
+
+      resolveQueued = () => {
+        while (controlQueue.length > 0) {
+          controlQueue.shift()!.resolve();
+        }
+        if (pendingStatus) {
+          const p = pendingStatus;
+          pendingStatus = null;
+          p.resolve();
+        }
+      };
+
+      const startPump = () => {
+        if (pumping || closed) return;
+        pumping = true;
+        void (async () => {
+          try {
+            while (!closed) {
+              let item: { event: ReadonlyClientEvent; resolve: () => void } | null = null;
+              if (controlQueue.length > 0) {
+                item = controlQueue.shift()!;
+              } else if (pendingStatus) {
+                item = pendingStatus;
+                pendingStatus = null;
+              } else {
+                break;
+              }
+              try {
+                const seq = serverSeq;
+                serverSeq += 1;
+                const enc = await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, seq, item.event);
+                if (!closed) {
+                  await withTimeout(
+                    enqueueWrite(encodeWsFrame(WS_OPCODE_BINARY, enc)),
+                    this.writeTimeoutMs,
+                    "Control WS write"
+                  );
+                }
+              } catch {
+                writeFailed = true;
+                item.resolve();
+                void teardownClient();
+                break;
+              }
+              item.resolve();
+            }
+          } finally {
+            pumping = false;
+            if (!closed && (controlQueue.length > 0 || pendingStatus !== null)) {
+              startPump();
+            }
+          }
+        })();
+      };
+
+      const sendControlEvent = (event: ReadonlyClientEvent): Promise<void> => {
+        if (closed) return Promise.resolve();
+        if (controlQueue.length >= MAX_WS_CONTROL_QUEUE) {
+          void teardownClient({ code: 1011, reason: "Outbound queue overflow" });
+          return Promise.resolve();
+        }
+        return new Promise<void>((resolve) => {
+          controlQueue.push({ event, resolve });
+          startPump();
+        });
+      };
+
+      const sendStatusEvent = (event: ReadonlyClientEvent): Promise<void> => {
+        if (closed) return Promise.resolve();
+        if (pendingStatus) {
+          pendingStatus.resolve();
+        }
+        return new Promise<void>((resolve) => {
+          pendingStatus = { event, resolve };
+          startPump();
+        });
+      };
+
+      // Register immediately post-auth so concurrent revokeClient/disconnectAll cannot miss this session.
+      activeSession = {
+        clientId: sessionClientId,
+        readyForBroadcast: false,
+        sendStatus: sendStatusEvent,
+        closeWithCode: async (code: number, reason: string) => {
+          await teardownClient({ code, reason });
+        },
+      };
+      authenticatedClientId = sessionClientId;
+      this.sessions.add(activeSession);
+
+      const isStillAuthorized = (): boolean =>
+        !closed &&
+        this.revocationEpoch === startRevocationEpoch &&
+        (!this.authDelegate.isClientAuthorized ||
+          this.authDelegate.isClientAuthorized(sessionClientId));
+
+      if (!isStillAuthorized()) {
+        await activeSession.closeWithCode(4003, "Client revoked");
+        return;
+      }
+
       // 4. Derive AES-256-GCM session keys before sending auth_ok.
       // Future improvement: upgrade initial pairing to use ephemeral ML-KEM (or hybrid
       // P-384 + ML-KEM) so pair.credentials gains forward secrecy if the invite URI is
       // recovered later. Avoid bare 256-bit curves (P-256 / X25519).
-      const { c2sKey, s2cKey } = await deriveSessionKeys(
+      ({ c2sKey, s2cKey } = await deriveSessionKeys(
         handshakeSecretBytes,
         clientNonce,
         serverNonce
-      );
+      ));
+
+      if (!isStillAuthorized()) {
+        await activeSession.closeWithCode(4003, "Client revoked");
+        return;
+      }
 
       const authOkMsg: WsHandshakeMessage = {
         type: "auth_ok",
         serverMac: toBase64Url(serverMac),
       };
-      await enqueueWrite(encodeWsFrame(WS_OPCODE_TEXT, textEncoder.encode(JSON.stringify(authOkMsg))));
-
-      let serverSeq = 0;
-      let expectedClientSeq = 0;
-      let closed = false;
-      let sendQueue: Promise<void> = Promise.resolve();
-
-      const sendEncryptedEvent = (event: ReadonlyClientEvent): Promise<void> => {
-        const next = sendQueue.then(async () => {
-          if (closed) return;
-          const seq = serverSeq;
-          serverSeq += 1;
-          const enc = await encryptJsonFrame(s2cKey, DIR_SERVER_TO_CLIENT, seq, event);
-          await enqueueWrite(encodeWsFrame(WS_OPCODE_BINARY, enc));
-        });
-        sendQueue = next.catch(() => {});
-        return next;
-      };
-
-      activeSession = {
-        clientId: sessionClientId,
-        sendEvent: sendEncryptedEvent,
-        closeWithCode: async (code: number, reason: string) => {
-          if (closed) return;
-          closed = true;
-          try {
-            await enqueueWrite(encodeWsCloseFrame(code, reason));
-          } catch {
-            // Ignore
-          }
-          try {
-            await sock.close();
-          } catch {
-            // Ignore
-          }
-        },
-      };
-
-      authenticatedClientId = sessionClientId;
+      await withTimeout(
+        enqueueWrite(encodeWsFrame(WS_OPCODE_TEXT, textEncoder.encode(JSON.stringify(authOkMsg)))),
+        this.writeTimeoutMs,
+        "Control WS auth_ok write"
+      );
 
       if (issuedCredentials) {
-        await sendEncryptedEvent({
+        await sendControlEvent({
           type: "pair.credentials",
           clientId: issuedCredentials.clientId,
           clientSecret: issuedCredentials.clientSecret,
         });
       }
 
-      // Notify admin/UI before adding to sessions so broadcastAll() does not race initial frames.
-      this.authDelegate.onClientConnected(authenticatedClientId);
-
-      // Push initial encrypted status snapshot
-      await sendEncryptedEvent({
+      // Push initial encrypted status snapshot before opening session to broadcasts.
+      await sendControlEvent({
         type: "status.update",
         status: sanitizeStatusForReadonly(this.getStatusSnapshot()),
       });
 
-      this.sessions.add(activeSession);
+      if (!isStillAuthorized()) {
+        await activeSession.closeWithCode(4003, "Client revoked");
+        return;
+      }
+
+      activeSession.readyForBroadcast = true;
+      notifiedConnected = true;
+      this.authDelegate.onClientConnected(authenticatedClientId);
 
       // 5. Encrypted read-only command loop (ONLY control.ping allowed; zero mutating RPCs exist)
       while (!closed) {
@@ -648,9 +860,9 @@ export class ReadonlyWsServer {
           await activeSession.closeWithCode(1003, "Expected encrypted binary frame");
           break;
         }
-        let cmd: ReadonlyClientCommand;
+        let rawCmd: unknown;
         try {
-          cmd = await decryptJsonFrame<ReadonlyClientCommand>(
+          rawCmd = await decryptJsonFrame<unknown>(
             c2sKey,
             DIR_CLIENT_TO_SERVER,
             expectedClientSeq,
@@ -662,13 +874,23 @@ export class ReadonlyWsServer {
           break;
         }
 
+        if (!rawCmd || typeof rawCmd !== "object" || Array.isArray(rawCmd)) {
+          await activeSession.closeWithCode(1003, "Malformed command payload");
+          break;
+        }
+        const cmd = rawCmd as { type?: unknown; ts?: unknown };
+
         if (cmd.type === "control.ping") {
-          await sendEncryptedEvent({ type: "control.pong", ts: cmd.ts });
+          if (typeof cmd.ts !== "number" || !Number.isFinite(cmd.ts)) {
+            await activeSession.closeWithCode(1002, "Invalid control.ping timestamp");
+            break;
+          }
+          await sendControlEvent({ type: "control.pong", ts: cmd.ts });
         } else {
           recordReject(
-            `Forbidden command on read-only WS: ${String((cmd as { type?: unknown }).type ?? "unknown")}`
+            `Forbidden command on read-only WS: ${String(cmd.type ?? "unknown")}`
           );
-          await sendEncryptedEvent({
+          await sendControlEvent({
             type: "error",
             code: 403,
             message: "Read-only session: mutating commands are forbidden",
@@ -676,33 +898,24 @@ export class ReadonlyWsServer {
         }
       }
     } catch (err) {
-      this.lastError = (err as Error)?.message || String(err);
-      this.authDelegate.onDiagnosticChange?.();
+      if (!closed) {
+        this.lastError = (err as Error)?.message || String(err);
+        this.authDelegate.onDiagnosticChange?.();
+      }
     } finally {
+      this.activeClosers.delete(sock);
       if (activeSession) {
         this.sessions.delete(activeSession);
       }
-      if (authenticatedClientId) {
-        const stillConnected = [...this.sessions].some((s) => s.clientId === authenticatedClientId);
+      if (notifiedConnected && authenticatedClientId) {
+        const stillConnected = [...this.sessions].some(
+          (s) => s.clientId === authenticatedClientId && s.readyForBroadcast
+        );
         if (!stillConnected) {
           this.authDelegate.onClientDisconnected(authenticatedClientId);
         }
       }
-      if (writer) {
-        try {
-          writer.releaseLock();
-        } catch {
-          // Ignore
-        }
-      }
-      if (buffered) {
-        await buffered.cancelAndRelease();
-      }
-      try {
-        await sock.close();
-      } catch {
-        // Ignore
-      }
+      await teardownClient();
     }
   }
 }

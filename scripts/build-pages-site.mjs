@@ -10,6 +10,19 @@ const rootDir = path.resolve(__dirname, "..");
 export const GOOGLE_SITE_VERIFICATION = "EDr75Sz6Ye-GKLF-5Bkr3cR_4SojPbE8qeiF007ucBw";
 
 const SWBN_ASSET_RE = /^tsproxy-(\d+\.\d+\.\d+(?:\.\d+)?)\.swbn$/;
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function isValidHttpsUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
 
 const SITE_ASSETS = [
   "store-icon-128.png",
@@ -48,12 +61,22 @@ export function extractSwbnReleases(releases) {
     if (!swbnAsset) {
       continue;
     }
+    if (!isValidHttpsUrl(swbnAsset.browser_download_url)) {
+      throw new Error(
+        `Invalid non-HTTPS download URL for ${swbnAsset.name}: ${String(swbnAsset.browser_download_url)}`
+      );
+    }
     const sumsAsset = assets.find((a) => a?.name === "SHA256SUMS.txt") ?? null;
+    if (sumsAsset && !isValidHttpsUrl(sumsAsset.browser_download_url)) {
+      throw new Error(
+        `Invalid non-HTTPS download URL for SHA256SUMS.txt: ${String(sumsAsset.browser_download_url)}`
+      );
+    }
     matched.push({
       tagName: rel.tag_name,
       version: tagVersion,
       publishedAt: rel.published_at ?? null,
-      htmlUrl: rel.html_url ?? "",
+      htmlUrl: isValidHttpsUrl(rel.html_url) ? rel.html_url : "",
       swbnName: swbnAsset.name,
       swbnDownloadUrl: swbnAsset.browser_download_url,
       sumsDownloadUrl: sumsAsset?.browser_download_url ?? null,
@@ -65,6 +88,9 @@ export function extractSwbnReleases(releases) {
 
 export function buildUpdateManifest(swbnReleases, baseUrl) {
   const normalizedBase = baseUrl.replace(/\/+$/, "");
+  if (!isValidHttpsUrl(normalizedBase)) {
+    throw new Error(`Invalid base URL "${baseUrl}"; expected an https:// URL.`);
+  }
   const versions = swbnReleases.map((rel, idx) => ({
     version: rel.version,
     src: idx === 0 ? `${normalizedBase}/${rel.swbnName}` : rel.swbnDownloadUrl,
@@ -625,10 +651,10 @@ export function renderPrivacyHtml({ repo }) {
 }
 
 function defaultBaseUrlForRepo(repo) {
-  const [owner, name] = repo.split("/");
-  if (!owner || !name) {
+  if (typeof repo !== "string" || !REPO_SLUG_RE.test(repo)) {
     throw new Error(`Invalid repository "${repo}"; expected owner/name.`);
   }
+  const [owner, name] = repo.split("/");
   return `https://${owner.toLowerCase()}.github.io/${name}`;
 }
 
@@ -663,7 +689,13 @@ export async function buildPagesSite({
   skipDownload = false,
   downloadAsset = defaultDownloadAsset,
 }) {
+  if (typeof repo !== "string" || !REPO_SLUG_RE.test(repo)) {
+    throw new Error(`Invalid repository "${repo}"; expected owner/name.`);
+  }
   const normalizedBase = (baseUrl || defaultBaseUrlForRepo(repo)).replace(/\/+$/, "");
+  if (!isValidHttpsUrl(normalizedBase)) {
+    throw new Error(`Invalid base URL "${normalizedBase}"; expected an https:// URL.`);
+  }
   const manifestUrl = `${normalizedBase}/update_manifest.json`;
 
   const swbnReleases = extractSwbnReleases(releases);
@@ -696,16 +728,17 @@ export async function buildPagesSite({
         await downloadAsset(latestRelease.sumsDownloadUrl, sumsDest);
         const sumsText = fs.readFileSync(sumsDest, "utf-8");
         const expectedSha = parseExpectedSha256(sumsText, latestRelease.swbnName);
-        if (expectedSha) {
-          const actualSha = crypto
-            .createHash("sha256")
-            .update(fs.readFileSync(swbnDest))
-            .digest("hex");
-          if (actualSha !== expectedSha) {
-            throw new Error(
-              `SHA-256 mismatch for ${latestRelease.swbnName}: got ${actualSha}, expected ${expectedSha}`
-            );
-          }
+        if (!expectedSha) {
+          throw new Error(`SHA256SUMS.txt is missing an entry for ${latestRelease.swbnName}`);
+        }
+        const actualSha = crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(swbnDest))
+          .digest("hex");
+        if (actualSha !== expectedSha) {
+          throw new Error(
+            `SHA-256 mismatch for ${latestRelease.swbnName}: got ${actualSha}, expected ${expectedSha}`
+          );
         }
       } finally {
         fs.rmSync(sumsDest, { force: true });
@@ -762,21 +795,31 @@ function parseCliArgs(argv) {
     releasesJsonPath: "",
     skipDownload: false,
   };
+  const takeValue = (flag, idx) => {
+    const val = argv[idx + 1];
+    if (idx + 1 >= argv.length || !val || val.startsWith("--")) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return val;
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--out") {
-      opts.outDir = path.resolve(argv[++i]);
+      opts.outDir = path.resolve(takeValue(arg, i++));
     } else if (arg === "--repo") {
-      opts.repo = argv[++i];
+      opts.repo = takeValue(arg, i++);
     } else if (arg === "--base-url") {
-      opts.baseUrl = argv[++i] ?? "";
+      opts.baseUrl = takeValue(arg, i++);
     } else if (arg === "--releases-json") {
-      opts.releasesJsonPath = path.resolve(argv[++i]);
+      opts.releasesJsonPath = path.resolve(takeValue(arg, i++));
     } else if (arg === "--skip-download") {
       opts.skipDownload = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+  if (!REPO_SLUG_RE.test(opts.repo)) {
+    throw new Error(`Invalid repository "${opts.repo}"; expected owner/name.`);
   }
   return opts;
 }

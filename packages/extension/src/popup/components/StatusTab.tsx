@@ -3,6 +3,7 @@ import {
   WIREGUARD_PROTOCOL_PQ_HYBRID,
   WIREGUARD_PROTOCOL_V1,
   getNodeTailnetName,
+  isAllowedBrowseUrl,
 } from "@tsproxy/shared";
 import { AdminRpcBody, LocalIwaLaunchState, ManagedEngineView } from "../../shared-types.js";
 import { sendCommand } from "../rpc.js";
@@ -485,7 +486,7 @@ export function StatusTab({
             >
               {loginBusy ? "Opening…" : "Sign In with Browser"}
             </button>
-            {st.browseToUrl && (
+            {st.browseToUrl && isAllowedBrowseUrl(st.browseToUrl, st.controlUrl) && (
               <button
                 type="button"
                 class="btn"
@@ -507,6 +508,8 @@ export function StatusTab({
               <input
                 class="input mono"
                 type="password"
+                autoComplete="off"
+                spellcheck={false}
                 placeholder="tskey-auth-..."
                 value={authKey}
                 onInput={(e) => setAuthKey((e.currentTarget as HTMLInputElement).value)}

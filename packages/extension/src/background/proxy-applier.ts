@@ -4,6 +4,7 @@ import {
   ProxyMode,
   analyzeCombinedRoutes,
   generatePacScript,
+  isValidPort,
 } from "@tsproxy/shared";
 import { EnvironmentPreflight, FailClosedAlert } from "../shared-types.js";
 
@@ -131,7 +132,7 @@ export class ProxyApplier {
         );
       } else if (mode === "tailnet") {
         this.combinedConflicts = [];
-        if (activeEngine && activeEngine.socksPort) {
+        if (activeEngine && isValidPort(activeEngine.socksPort)) {
           const pac = generatePacScript({ mode: "tailnet", activeEngine });
           const proxyKey = `pac:${pac}`;
           if (force || proxyKey !== this.lastAppliedProxyKey) {
@@ -181,7 +182,7 @@ export class ProxyApplier {
         );
       } else if (mode === "exit_node") {
         this.combinedConflicts = [];
-        if (activeEngine && activeEngine.socksPort && activeEngine.activeExitNode) {
+        if (activeEngine && isValidPort(activeEngine.socksPort) && activeEngine.activeExitNode) {
           const pac = generatePacScript({ mode: "exit_node", activeEngine });
           const proxyKey = `pac:${pac}`;
           if (force || proxyKey !== this.lastAppliedProxyKey) {

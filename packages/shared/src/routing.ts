@@ -1,4 +1,4 @@
-import { ParsedCidr, normalizeHost, parseCidr, parseIpv4, parseIpv6 } from "./pac.js";
+import { ParsedCidr, normalizeHost, parseCidr, parseFlexibleIpv4, parseIpv6 } from "./pac.js";
 import { EngineStatus, ProxyMode, getNodeShortName } from "./types.js";
 
 export type TargetRouteAction = "tailscale" | "direct" | "block";
@@ -88,7 +88,7 @@ function isLoopbackParsed(h: string, v4: number | null, v6: number[] | null): bo
 export function isLoopbackHost(host: string): boolean {
   const h = normalizeHost(host);
   if (!h) return false;
-  const v4 = parseIpv4(h);
+  const v4 = parseFlexibleIpv4(h);
   const v6 = v4 === null ? parseIpv6(h) : null;
   return isLoopbackParsed(h, v4, v6);
 }
@@ -147,7 +147,7 @@ export function decideTargetRoute(host: string, ctx: TargetRouteContext): Target
     return { action: "block", reason: "Loopback target blocked: empty host" };
   }
 
-  const v4 = parseIpv4(h);
+  const v4 = parseFlexibleIpv4(h);
   const v6 = v4 === null ? parseIpv6(h) : null;
   if (isLoopbackParsed(h, v4, v6)) {
     return { action: "block", reason: "Loopback target blocked" };

@@ -5,6 +5,7 @@ import {
   CONTROL_PORT_MIN,
   INVITE_TTL_MS,
   LEGACY_RENDEZVOUS_SCHEME_V1,
+  MAX_RENDEZVOUS_URI_LENGTH,
   RENDEZVOUS_SCHEME,
   decodeRendezvousUri,
   encodeRendezvousUri,
@@ -120,5 +121,34 @@ describe("rendezvous codec", () => {
         label: "Bad Port",
       })
     ).toThrow(/port/i);
+
+    expect(() =>
+      encodeRendezvousUri({
+        v: 2,
+        id: "inst-abc123",
+        seq: 1,
+        port: 8080,
+        secret: toBase64Url(randomBytes(32)),
+        exp: now + INVITE_TTL_MS,
+        label: "Low Port",
+      })
+    ).toThrow(/port/i);
+
+    for (const badId of ["__proto__", "constructor", "prototype", "__local__", "bad id!"]) {
+      expect(() =>
+        encodeRendezvousUri({
+          v: 2,
+          id: badId,
+          seq: 1,
+          port: 61417,
+          secret: toBase64Url(randomBytes(32)),
+          exp: now + INVITE_TTL_MS,
+          label: "Bad ID",
+        })
+      ).toThrow(/instance id/i);
+    }
+
+    const oversized = `${RENDEZVOUS_SCHEME}${"a".repeat(MAX_RENDEZVOUS_URI_LENGTH)}`;
+    expect(() => decodeRendezvousUri(oversized, { nowMs: now })).toThrow(/maximum length/i);
   });
 });

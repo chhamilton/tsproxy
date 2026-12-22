@@ -132,7 +132,7 @@ export class IwaStateStore {
   private connectedClientIds = new Set<string>();
   private tsStateCache = new Map<string, string>();
   private tsWriteQueue: Promise<void> = Promise.resolve();
-  private pairLock: Promise<void> = Promise.resolve();
+  private authLock: Promise<void> = Promise.resolve();
   private lastWriteError: string | null = null;
   private storagePersisted: boolean | null = null;
   private warnedNonPersistent = false;
@@ -391,52 +391,77 @@ export class IwaStateStore {
     }
   }
 
+  private async withAuthLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.authLock;
+    this.authLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  isClientAuthorized(clientId: string): boolean {
+    if (!this.state) return false;
+    return Object.prototype.hasOwnProperty.call(this.state.clients, clientId);
+  }
+
   async createInvite(now = Date.now()): Promise<ActiveInviteStatus> {
-    const st = this.getState();
-    const seq = st.nextInviteSeq;
-    st.nextInviteSeq += 1;
-    st.lastExpiredSeq = null;
-    const secret = toBase64Url(randomBytes(32));
-    const expiresAt = now + INVITE_TTL_MS;
-    st.pendingInvite = {
-      seq,
-      secret,
-      createdAt: now,
-      expiresAt,
-    };
-    await this.save();
-    return {
-      uri: encodeRendezvousUri({
-        v: 2,
-        id: st.instanceId,
+    return this.withAuthLock(async () => {
+      const st = this.getState();
+      const seq = st.nextInviteSeq;
+      st.nextInviteSeq += 1;
+      st.lastExpiredSeq = null;
+      const secret = toBase64Url(randomBytes(32));
+      const expiresAt = now + INVITE_TTL_MS;
+      st.pendingInvite = {
         seq,
-        port: st.controlPort,
         secret,
-        exp: expiresAt,
-        label: st.label,
-      }),
-      seq,
-      createdAt: now,
-      expiresAt,
-    };
+        createdAt: now,
+        expiresAt,
+      };
+      await this.save();
+      return {
+        uri: encodeRendezvousUri({
+          v: 2,
+          id: st.instanceId,
+          seq,
+          port: st.controlPort,
+          secret,
+          exp: expiresAt,
+          label: st.label,
+        }),
+        seq,
+        createdAt: now,
+        expiresAt,
+      };
+    });
   }
 
   async revokeClient(clientId: string): Promise<boolean> {
-    const st = this.getState();
-    if (!Object.prototype.hasOwnProperty.call(st.clients, clientId)) return false;
-    delete st.clients[clientId];
-    this.connectedClientIds.delete(clientId);
-    await this.save();
-    return true;
+    return this.withAuthLock(async () => {
+      const st = this.getState();
+      if (!Object.prototype.hasOwnProperty.call(st.clients, clientId)) return false;
+      delete st.clients[clientId];
+      this.connectedClientIds.delete(clientId);
+      await this.save();
+      return true;
+    });
   }
 
   async revokeAllClients(): Promise<void> {
-    const st = this.getState();
-    st.clients = {};
-    this.connectedClientIds.clear();
-    st.pendingInvite = null;
-    st.lastExpiredSeq = null;
-    await this.save();
+    return this.withAuthLock(async () => {
+      const st = this.getState();
+      st.clients = {};
+      this.connectedClientIds.clear();
+      st.pendingInvite = null;
+      st.lastExpiredSeq = null;
+      await this.save();
+    });
   }
 
   getPendingInviteStatus(now = Date.now()): ActiveInviteStatus | null {
@@ -498,31 +523,36 @@ export class IwaStateStore {
     serverNonce: Uint8Array;
     macBytes: Uint8Array;
   }): Promise<{ ok: true; secretBytes: Uint8Array } | { ok: false; reason: string }> {
-    const st = this.getState();
-    const now = Date.now();
+    return this.withAuthLock(async () => {
+      const st = this.getState();
+      const now = Date.now();
 
-    if (!Object.prototype.hasOwnProperty.call(st.clients, params.clientId)) {
-      return { ok: false, reason: "This client was revoked by the host profile." };
-    }
-    const existing = st.clients[params.clientId]!;
+      if (!Object.prototype.hasOwnProperty.call(st.clients, params.clientId)) {
+        return { ok: false, reason: "This client was revoked by the host profile." };
+      }
+      const existing = st.clients[params.clientId]!;
 
-    const secretBytes = fromBase64Url(existing.secret);
-    const valid = await verifyHandshakeMac(
-      secretBytes,
-      "tsproxy-v1-client-auth",
-      params.clientNonce,
-      params.serverNonce,
-      st.instanceId,
-      params.clientId,
-      params.macBytes
-    );
-    if (!valid) {
-      return { ok: false, reason: "Invalid client HMAC" };
-    }
-    existing.label = params.label || existing.label;
-    existing.lastSeenAt = now;
-    await this.save();
-    return { ok: true, secretBytes };
+      const secretBytes = fromBase64Url(existing.secret);
+      const valid = await verifyHandshakeMac(
+        secretBytes,
+        "tsproxy-v1-client-auth",
+        params.clientNonce,
+        params.serverNonce,
+        st.instanceId,
+        params.clientId,
+        params.macBytes
+      );
+      if (!valid) {
+        return { ok: false, reason: "Invalid client HMAC" };
+      }
+      if (!Object.prototype.hasOwnProperty.call(st.clients, params.clientId)) {
+        return { ok: false, reason: "This client was revoked by the host profile." };
+      }
+      existing.label = params.label || existing.label;
+      existing.lastSeenAt = now;
+      await this.save();
+      return { ok: true, secretBytes };
+    });
   }
 
   async authenticatePair(params: {
@@ -537,13 +567,7 @@ export class IwaStateStore {
     | { ok: true; clientId: string; clientSecret: string; handshakeSecretBytes: Uint8Array }
     | { ok: false; reason: string }
   > {
-    let release!: () => void;
-    const prev = this.pairLock;
-    this.pairLock = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await prev;
-    try {
+    return this.withAuthLock(async () => {
       const st = this.getState();
       const now = params.now ?? Date.now();
       const invite = st.pendingInvite;
@@ -603,8 +627,6 @@ export class IwaStateStore {
         };
       }
       return { ok: false, reason: "Invalid pairing key." };
-    } finally {
-      release();
-    }
+    });
   }
 }

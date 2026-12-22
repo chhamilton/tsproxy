@@ -241,6 +241,8 @@ export function SharingTab({
             <input
               class="input mono"
               type="text"
+              autoComplete="off"
+              spellcheck={false}
               placeholder="tsproxy://v2/..."
               value={importUri}
               onInput={(e) => setImportUri((e.currentTarget as HTMLInputElement).value)}

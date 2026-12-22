@@ -13,6 +13,7 @@ import {
   fromBase64Url,
   randomBytes,
   toBase64Url,
+  validateRemoteEngineStatus,
   verifyHandshakeMac,
   verifyPairHandshakeMac,
 } from "@tsproxy/shared";
@@ -205,6 +206,23 @@ export class RemoteWsTransport {
       return;
     }
 
+    let secretBytes: Uint8Array;
+    try {
+      if (typeof this.record.secret !== "string" || this.record.secret.length === 0) {
+        throw new Error("Missing secret");
+      }
+      secretBytes = fromBase64Url(this.record.secret);
+      if (secretBytes.length !== 32) {
+        throw new Error("Invalid secret length");
+      }
+    } catch {
+      this.authError =
+        this.record.authError || "Revoked or unauthorized key — generate a new key from the host profile.";
+      this.lastConnectError = null;
+      this.callbacks.onAuthError(this.record.id, this.authError);
+      return;
+    }
+
     this.attemptCount += 1;
 
     let ws: WebSocket;
@@ -231,7 +249,6 @@ export class RemoteWsTransport {
       }
     }, this.handshakeTimeoutMs);
 
-    const secretBytes = fromBase64Url(this.record.secret);
     const inviteSeq = isPairing ? this.record.pendingInviteSeq! : 0;
     const inviteExpiresAt = isPairing ? this.record.pendingInviteExpiresAt! : 0;
     let awaitingCredentials = isPairing;
@@ -434,6 +451,10 @@ export class RemoteWsTransport {
             );
             expectedServerSeq += 1;
             this.lastInboundAt = Date.now();
+            if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+              ws.close(4003, "Malformed encrypted event");
+              return;
+            }
             if (awaitingCredentials) {
               if (ev.type !== "pair.credentials") {
                 ws.close(4003, "Expected pair credentials");
@@ -472,8 +493,13 @@ export class RemoteWsTransport {
               return;
             }
             if (ev.type === "status.update") {
-              this.status = ev.status;
-              this.callbacks.onStatusUpdate(this.record.id, ev.status);
+              const validated = validateRemoteEngineStatus(ev.status, this.record.id);
+              if (!validated) {
+                ws.close(4003, "Invalid status payload");
+                return;
+              }
+              this.status = validated;
+              this.callbacks.onStatusUpdate(this.record.id, validated);
             }
           } catch {
             ws.close(4003, "Session decryption failed");

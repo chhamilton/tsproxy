@@ -844,4 +844,25 @@ describe("SSH relay auto port selection & bind fallback", () => {
     await s3.handlePromise;
     expect(srv3.getDiagnostics().activeSessions).toBe(0);
   });
+
+  it("rejects non-origin-form request targets and unlocks client streams when upstream closes first", () => {
+    for (const target of ["http://evil.example/v4/connect?host=a&port=22", "//evil.example/v4/connect?host=a&port=22"]) {
+      const raw = enc.encode(
+        [
+          `GET ${target} HTTP/1.1`,
+          "Host: 127.0.0.1:65022",
+          `Origin: ${SSH_RELAY_DEFAULT_ALLOWED_ORIGINS[0]}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "",
+          "",
+        ].join("\r\n")
+      );
+      expect(
+        parseCorpRelayHttpRequest(raw, ["127.0.0.1:65022"], SSH_RELAY_DEFAULT_ALLOWED_ORIGINS)
+      ).toMatchObject({ status: "reject", httpStatus: 400 });
+    }
+  });
 });

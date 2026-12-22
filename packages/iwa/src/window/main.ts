@@ -14,24 +14,29 @@ import {
 import { SingletonLockHandle, acquireEngineSingletonLock } from "./singleton-lock.js";
 
 let trustedPolicy: TrustedTypePolicyLike | null = null;
+const ALLOWED_WORKER_PATHS = new Set(["/workers/clock-worker.js", "/workers/engine-worker.js"]);
+
+function assertAllowedWorkerUrl(input: string | URL): string {
+  const parsed = new URL(input.toString(), self.location.origin);
+  if (
+    parsed.origin !== self.location.origin ||
+    !ALLOWED_WORKER_PATHS.has(parsed.pathname) ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    throw new Error(`Blocked untrusted worker script: ${String(input)}`);
+  }
+  return parsed.toString();
+}
 
 function createTrustedWorker(scriptUrl: URL): Worker {
-  const urlStr = scriptUrl.toString();
-  if (scriptUrl.origin !== self.location.origin) {
-    throw new Error(`Refusing cross-origin worker URL: ${urlStr}`);
-  }
+  const urlStr = assertAllowedWorkerUrl(scriptUrl);
   const tt = (globalThis as unknown as { trustedTypes?: TrustedTypesFactoryLike }).trustedTypes;
   const WorkerCtor = globalThis.Worker as unknown as WorkerConstructor;
   if (tt) {
     if (!trustedPolicy) {
       trustedPolicy = tt.createPolicy("tsproxy-worker", {
-        createScriptURL: (input: string) => {
-          const parsed = new URL(input, self.location.origin);
-          if (parsed.origin !== self.location.origin) {
-            throw new Error(`Blocked untrusted worker script: ${input}`);
-          }
-          return parsed.toString();
-        },
+        createScriptURL: (input: string) => assertAllowedWorkerUrl(input),
       });
     }
     return new WorkerCtor(trustedPolicy.createScriptURL(urlStr), { type: "module" });
@@ -543,7 +548,7 @@ function callWorkerRpc<T = unknown>(req: AdminRpcRequest): Promise<T> {
       resolve: (v) => resolve(v as T),
       reject,
     });
-    worker.postMessage({ type: "rpc", req });
+    worker.postMessage({ type: "rpc", req, source: "window" });
   });
 }
 
@@ -767,7 +772,7 @@ function connectAdminPort(): void {
           });
           return;
         }
-        engineWorker?.postMessage({ type: "rpc", req: msg.req });
+        engineWorker?.postMessage({ type: "rpc", req: msg.req, source: "admin" });
       }
     });
 
@@ -837,18 +842,25 @@ async function bootEngine(): Promise<void> {
   worker.onmessageerror = () => {
     handleWorkerCrash("Worker message deserialization error");
   };
-  worker.onmessage = (ev: MessageEvent<AdminPortInbound>) => {
+  worker.onmessage = (ev: MessageEvent<AdminPortInbound & { source?: "window" | "admin" }>) => {
     const msg = ev.data;
-    if (msg.type === "RPC_RESPONSE" && msg.reqId.startsWith("iwa-win-")) {
-      const pending = pendingWindowRpcs.get(msg.reqId);
-      if (pending) {
-        pendingWindowRpcs.delete(msg.reqId);
-        if (msg.ok) {
-          pending.resolve(msg.result);
-        } else {
-          pending.reject(new Error(msg.error));
+    if (msg.type === "RPC_RESPONSE") {
+      if (msg.source === "window") {
+        const pending = pendingWindowRpcs.get(msg.reqId);
+        if (pending) {
+          pendingWindowRpcs.delete(msg.reqId);
+          if (msg.ok) {
+            pending.resolve(msg.result);
+          } else {
+            pending.reject(new Error(msg.error));
+          }
         }
+        return;
       }
+      const outbound: AdminPortInbound = msg.ok
+        ? { type: "RPC_RESPONSE", reqId: msg.reqId, ok: true, result: msg.result }
+        : { type: "RPC_RESPONSE", reqId: msg.reqId, ok: false, error: msg.error };
+      sendToAdminPort(outbound);
       return;
     }
     if (msg.type === "ANNOUNCE" || msg.type === "STATUS_UPDATE") {

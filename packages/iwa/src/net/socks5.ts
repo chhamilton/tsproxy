@@ -1,3 +1,4 @@
+import { isLoopbackHost } from "@tsproxy/shared";
 import { BufferedStreamReader, pumpBufferedToWritable, pumpReadableToWritable } from "./buffered-reader.js";
 import { isSelfLoopTarget, withTimeout } from "./net-utils.js";
 
@@ -149,25 +150,35 @@ const DEFAULT_SOCKS_HANDSHAKE_TIMEOUT_MS = 10_000;
 export interface DirectTcpDialerOptions {
   dialTimeoutMs?: number;
   getForbiddenSelfPorts?: () => Iterable<number>;
+  blockLoopback?: boolean;
 }
 
 export class DirectTcpDialer implements SocksDialer {
   private readonly dialTimeoutMs: number;
   private readonly getForbiddenSelfPorts?: () => Iterable<number>;
+  private readonly blockLoopback: boolean;
 
   constructor(options?: DirectTcpDialerOptions) {
     this.dialTimeoutMs = options?.dialTimeoutMs ?? DEFAULT_DIRECT_DIAL_TIMEOUT_MS;
     this.getForbiddenSelfPorts = options?.getForbiddenSelfPorts;
+    this.blockLoopback = options?.blockLoopback ?? true;
+  }
+
+  private assertAllowedTarget(target: string, port: number): void {
+    const selfPorts = this.getForbiddenSelfPorts?.();
+    if (selfPorts && isSelfLoopTarget(target, port, selfPorts)) {
+      throw new SocksDialError(SOCKS_REP_NOT_ALLOWED, "Refusing to dial TsProxy internal port");
+    }
+    if (this.blockLoopback && isLoopbackHost(target)) {
+      throw new SocksDialError(SOCKS_REP_NOT_ALLOWED, "Refusing to dial loopback target");
+    }
   }
 
   async dial(host: string, port: number): Promise<BidirectionalStream> {
-    if (port <= 0 || port > 65535) {
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       throw new SocksDialError(SOCKS_REP_GENERAL_FAILURE, `Invalid target port: ${port}`);
     }
-    const selfPorts = this.getForbiddenSelfPorts?.();
-    if (selfPorts && isSelfLoopTarget(host, port, selfPorts)) {
-      throw new SocksDialError(SOCKS_REP_NOT_ALLOWED, "Refusing to dial TsProxy internal port");
-    }
+    this.assertAllowedTarget(host, port);
     const socket = new TCPSocket(host, port, { noDelay: true });
     try {
       const opened = await withTimeout(
@@ -175,6 +186,9 @@ export class DirectTcpDialer implements SocksDialer {
         this.dialTimeoutMs,
         `Direct TCP dial ${host}:${port}`
       );
+      if (typeof opened.remoteAddress === "string" && opened.remoteAddress.length > 0) {
+        this.assertAllowedTarget(opened.remoteAddress, port);
+      }
       return {
         readable: opened.readable,
         writable: opened.writable,
@@ -182,6 +196,9 @@ export class DirectTcpDialer implements SocksDialer {
       };
     } catch (err) {
       void socket.close().catch(() => {});
+      if (err instanceof SocksDialError) {
+        throw err;
+      }
       const msg = (err as Error).message || String(err);
       const code = /refused/i.test(msg)
         ? SOCKS_REP_CONNECTION_REFUSED
@@ -208,10 +225,13 @@ export interface Socks5ServerOptions {
 
 export class Socks5Server {
   private serverSocket: TCPServerSocket | null = null;
+  private acceptReader: ReadableStreamDefaultReader<TCPSocket> | null = null;
+  private acceptDone: Promise<void> | null = null;
   private running = false;
   private port: number | null = null;
   private totalConnections = 0;
   private activeSockets = new Set<TCPSocket>();
+  private activeClosers = new Map<TCPSocket, () => Promise<void>>();
   private lastError: string | null = null;
   private lastErrorAt: number | null = null;
   private readonly maxConnections: number;
@@ -258,7 +278,7 @@ export class Socks5Server {
     this.lastErrorAt = null;
     this.emitStats();
 
-    void this.acceptLoop(readable);
+    this.acceptDone = this.acceptLoop(readable, server);
     return localPort;
   }
 
@@ -269,6 +289,31 @@ export class Socks5Server {
     this.lastErrorAt = null;
     const srv = this.serverSocket;
     this.serverSocket = null;
+    const reader = this.acceptReader;
+    this.acceptReader = null;
+    const acceptDone = this.acceptDone;
+    this.acceptDone = null;
+
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore
+      }
+    }
+    if (acceptDone) {
+      await acceptDone.catch(() => {});
+    }
+
+    const closers = [...this.activeClosers.values()];
+    this.activeClosers.clear();
+    await Promise.allSettled(closers.map((fn) => fn()));
+
     for (const sock of this.activeSockets) {
       try {
         await sock.close();
@@ -299,12 +344,13 @@ export class Socks5Server {
     this.onError?.(msg);
   }
 
-  private async acceptLoop(readable: ReadableStream<TCPSocket>): Promise<void> {
+  private async acceptLoop(readable: ReadableStream<TCPSocket>, srv: TCPServerSocket): Promise<void> {
     const reader = readable.getReader();
+    this.acceptReader = reader;
     try {
-      while (this.running) {
+      while (this.running && this.serverSocket === srv) {
         const { value: clientSocket, done } = await reader.read();
-        if (done || !clientSocket) break;
+        if (done || !clientSocket || !this.running || this.serverSocket !== srv) break;
         if (this.activeSockets.size >= this.maxConnections) {
           this.recordError(`SOCKS5 max concurrent connections (${this.maxConnections}) reached`);
           void clientSocket.close().catch(() => {});
@@ -319,10 +365,13 @@ export class Socks5Server {
         });
       }
     } catch (err) {
-      if (this.running) {
+      if (this.running && this.serverSocket === srv) {
         this.recordError((err as Error).message || String(err));
       }
     } finally {
+      if (this.acceptReader === reader) {
+        this.acceptReader = null;
+      }
       try {
         reader.releaseLock();
       } catch {
@@ -336,7 +385,54 @@ export class Socks5Server {
     let clientWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
     let upstream: BidirectionalStream | null = null;
     let handshakeCompleted = false;
+    let teardownPromise: Promise<void> | null = null;
     const deadline = Date.now() + this.handshakeTimeoutMs;
+
+    const closeClientResources = (): Promise<void> => {
+      if (teardownPromise) return teardownPromise;
+      teardownPromise = (async () => {
+        if (clientWriter) {
+          const w = clientWriter;
+          clientWriter = null;
+          try {
+            await withTimeout(w.abort(), 1000, "SOCKS5 writer abort");
+          } catch {
+            // Ignore
+          }
+          try {
+            w.releaseLock();
+          } catch {
+            // Ignore
+          }
+        }
+        if (buffered) {
+          const b = buffered;
+          buffered = null;
+          if (handshakeCompleted) {
+            b.release();
+          } else {
+            await b.cancelAndRelease();
+          }
+        }
+        if (upstream) {
+          const u = upstream;
+          upstream = null;
+          try {
+            await u.close();
+          } catch {
+            // Ignore
+          }
+        }
+        try {
+          await clientSocket.close();
+        } catch {
+          // Ignore
+        }
+      })();
+      return teardownPromise;
+    };
+
+    this.activeClosers.set(clientSocket, closeClientResources);
 
     try {
       const opened = await withTimeout(
@@ -410,32 +506,8 @@ export class Socks5Server {
     } catch {
       // Ignore connection teardown errors
     } finally {
-      if (clientWriter) {
-        try {
-          clientWriter.releaseLock();
-        } catch {
-          // Ignore
-        }
-      }
-      if (buffered) {
-        if (handshakeCompleted) {
-          buffered.release();
-        } else {
-          await buffered.cancelAndRelease();
-        }
-      }
-      if (upstream) {
-        try {
-          await upstream.close();
-        } catch {
-          // Ignore
-        }
-      }
-      try {
-        await clientSocket.close();
-      } catch {
-        // Ignore
-      }
+      this.activeClosers.delete(clientSocket);
+      await closeClientResources();
     }
   }
 }
