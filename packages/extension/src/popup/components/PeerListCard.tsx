@@ -66,10 +66,10 @@ export function PeerListCard({
       [peerId]: { status: "pending", text: "Pinging…" },
     }));
     try {
-      const res = (await sendCommand<{ latencyMs?: number; via?: string; error?: string }>({
+      const res = await sendCommand<{ latencyMs?: number; via?: string; error?: string }>({
         type: "engine.adminRpc",
         req: { method: "engine.ping", params: { peerId } },
-      })) as { latencyMs?: number; via?: string; error?: string };
+      });
       if (res?.error) {
         setPeerPings((prev) => ({
           ...prev,

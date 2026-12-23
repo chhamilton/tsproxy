@@ -16,7 +16,7 @@ import {
   verifyPairHandshakeMac,
   defaultTailscalePrefs,
 } from "@tsproxy/shared";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   WS_OPCODE_BINARY,
   WS_OPCODE_CLOSE,

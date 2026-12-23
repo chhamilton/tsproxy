@@ -95,9 +95,7 @@ export function StatusTab({
       | { type: "engine.focusLocal"; requestLocalNetworkPermission?: boolean }
   ) => {
     try {
-      const res = (await sendCommand<{ ok?: boolean; error?: string }>(cmd)) as
-        | { ok?: boolean; error?: string }
-        | undefined;
+      const res = await sendCommand<{ ok?: boolean; error?: string } | undefined>(cmd);
       if (res && res.ok === false && res.error) {
         onError(res.error);
       }

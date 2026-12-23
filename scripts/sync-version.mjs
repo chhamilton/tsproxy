@@ -1,17 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readAppVersion } from "./lib/build-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const versionPath = path.join(rootDir, "VERSION");
 
-const version = fs.readFileSync(versionPath, "utf-8").trim();
-if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(version)) {
-  throw new Error(
-    `Invalid VERSION "${version}" in ${versionPath}; expected Chrome numeric format X.Y.Z`
-  );
-}
+const version = readAppVersion(rootDir);
 
 const jsonTargets = [
   "package.json",

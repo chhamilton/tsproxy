@@ -4,7 +4,6 @@ import {
   DIR_CLIENT_TO_SERVER,
   DIR_SERVER_TO_CLIENT,
   EngineStatus,
-  ReadonlyClientCommand,
   ReadonlyClientEvent,
   WsHandshakeMessage,
   WsServerDiagnostics,
@@ -19,24 +18,18 @@ import {
   toBase64Url,
 } from "@tsproxy/shared";
 import { BufferedStreamReader } from "./buffered-reader.js";
-import { withTimeout } from "./net-utils.js";
+import { safeCancelReader, safeCloseWriter, withTimeout } from "./net-utils.js";
 import {
   MAX_HTTP_HEADER_BYTES,
   MAX_WS_PAYLOAD_BYTES,
   WS_OPCODE_BINARY,
-  WS_OPCODE_CLOSE,
-  WS_OPCODE_CONT,
-  WS_OPCODE_PING,
-  WS_OPCODE_PONG,
   WS_OPCODE_TEXT,
-  WsFrameDecodeResult,
   computeWebSocketAccept,
   createWriteQueue,
   encodeWsCloseFrame,
   encodeWsFrame,
   parseHttpRequestHead,
   readNextWsMessage,
-  tryDecodeWsClientFrame,
   validateWsUpgradeHeaders,
 } from "./ws-framing.js";
 
@@ -306,16 +299,7 @@ export class ReadonlyWsServer {
     this.acceptDone = null;
 
     if (reader) {
-      try {
-        await reader.cancel();
-      } catch {
-        // Ignore
-      }
-      try {
-        reader.releaseLock();
-      } catch {
-        // Ignore
-      }
+      await safeCancelReader(reader);
     }
     if (acceptDone) {
       await acceptDone.catch(() => {});
@@ -413,28 +397,11 @@ export class ReadonlyWsServer {
         if (writer) {
           const w = writer;
           writer = null;
-          if (!writeFailed) {
-            try {
-              await withTimeout(w.close(), 1000, "WS writer close");
-            } catch {
-              try {
-                await withTimeout(w.abort(), 1000, "WS writer abort");
-              } catch {
-                // Ignore
-              }
-            }
-          } else {
-            try {
-              await withTimeout(w.abort(), 1000, "WS writer abort");
-            } catch {
-              // Ignore
-            }
-          }
-          try {
-            w.releaseLock();
-          } catch {
-            // Ignore
-          }
+          await safeCloseWriter(w, {
+            timeoutMs: 1000,
+            label: "WS writer",
+            abortOnly: writeFailed,
+          });
         }
         if (buffered) {
           const b = buffered;
@@ -537,11 +504,14 @@ export class ReadonlyWsServer {
         this.lastReject = reason;
         this.authDelegate.onDiagnosticChange?.();
       };
+      const rejectAuth = async (reason: string): Promise<void> => {
+        recordReject(reason);
+        await enqueueWrite(encodeWsCloseFrame(4003, reason));
+      };
 
       const authFrame = await readNextWsFrame(deadline, MAX_PRE_AUTH_WS_BYTES);
       if (!authFrame || authFrame.opcode !== WS_OPCODE_TEXT) {
-        recordReject("Expected auth frame");
-        await enqueueWrite(encodeWsCloseFrame(4003, "Expected auth frame"));
+        await rejectAuth("Expected auth frame");
         return;
       }
 
@@ -549,26 +519,22 @@ export class ReadonlyWsServer {
       try {
         rawAuth = JSON.parse(textDecoder.decode(authFrame.payload));
       } catch {
-        recordReject("Malformed auth JSON");
-        await enqueueWrite(encodeWsCloseFrame(4003, "Malformed auth JSON"));
+        await rejectAuth("Malformed auth JSON");
         return;
       }
       if (!rawAuth || typeof rawAuth !== "object" || Array.isArray(rawAuth)) {
-        recordReject("Malformed auth JSON");
-        await enqueueWrite(encodeWsCloseFrame(4003, "Malformed auth JSON"));
+        await rejectAuth("Malformed auth JSON");
         return;
       }
       const parsedAuth = rawAuth as WsHandshakeMessage;
 
       if ((parsedAuth.type !== "auth" && parsedAuth.type !== "pair") || parsedAuth.instanceId !== instanceId) {
-        recordReject("Instance mismatch");
-        await enqueueWrite(encodeWsCloseFrame(4003, "Instance mismatch"));
+        await rejectAuth("Instance mismatch");
         return;
       }
 
       if (typeof parsedAuth.clientNonce !== "string" || typeof parsedAuth.mac !== "string") {
-        recordReject("Invalid auth encoding");
-        await enqueueWrite(encodeWsCloseFrame(4003, "Invalid auth encoding"));
+        await rejectAuth("Invalid auth encoding");
         return;
       }
 
@@ -578,13 +544,11 @@ export class ReadonlyWsServer {
         clientNonce = fromBase64Url(parsedAuth.clientNonce);
         macBytes = fromBase64Url(parsedAuth.mac);
       } catch {
-        recordReject("Invalid auth encoding");
-        await enqueueWrite(encodeWsCloseFrame(4003, "Invalid auth encoding"));
+        await rejectAuth("Invalid auth encoding");
         return;
       }
       if (clientNonce.length !== 32 || macBytes.length !== 32) {
-        recordReject("Invalid nonce/MAC length");
-        await enqueueWrite(encodeWsCloseFrame(4003, "Invalid nonce/MAC length"));
+        await rejectAuth("Invalid nonce/MAC length");
         return;
       }
 
@@ -604,8 +568,7 @@ export class ReadonlyWsServer {
           parsedAuth.clientId.length === 0 ||
           parsedAuth.clientId.length > 128
         ) {
-          recordReject("Invalid clientId");
-          await enqueueWrite(encodeWsCloseFrame(4003, "Invalid clientId"));
+          await rejectAuth("Invalid clientId");
           return;
         }
         const authRes = await this.authDelegate.authenticateClient({
@@ -617,8 +580,7 @@ export class ReadonlyWsServer {
         });
 
         if (!authRes.ok) {
-          recordReject(authRes.reason);
-          await enqueueWrite(encodeWsCloseFrame(4003, authRes.reason));
+          await rejectAuth(authRes.reason);
           return;
         }
 
@@ -635,8 +597,7 @@ export class ReadonlyWsServer {
         );
       } else {
         if (!this.authDelegate.authenticatePair) {
-          recordReject("Pairing is not supported");
-          await enqueueWrite(encodeWsCloseFrame(4003, "Pairing is not supported"));
+          await rejectAuth("Pairing is not supported");
           return;
         }
         if (
@@ -646,8 +607,7 @@ export class ReadonlyWsServer {
           !Number.isFinite(parsedAuth.expiresAt) ||
           parsedAuth.expiresAt <= 0
         ) {
-          recordReject("Invalid pairing parameters");
-          await enqueueWrite(encodeWsCloseFrame(4003, "Invalid pairing parameters"));
+          await rejectAuth("Invalid pairing parameters");
           return;
         }
 
@@ -661,8 +621,7 @@ export class ReadonlyWsServer {
         });
 
         if (!pairRes.ok) {
-          recordReject(pairRes.reason);
-          await enqueueWrite(encodeWsCloseFrame(4003, pairRes.reason));
+          await rejectAuth(pairRes.reason);
           return;
         }
 

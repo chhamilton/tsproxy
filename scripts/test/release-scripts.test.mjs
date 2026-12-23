@@ -21,6 +21,7 @@ import {
   renderPrivacyHtml,
 } from "../build-pages-site.mjs";
 import {
+  isValidChromeVersion,
   isValidExtensionId,
   isValidHttpsUrl,
   isValidIwaBundleId,
@@ -77,9 +78,16 @@ describe("release scripts", () => {
     expect(isValidExtensionId("abc")).toBe(false);
 
     expect(isValidHttpsUrl("https://example.com/manifest.json")).toBe(true);
+    expect(isValidHttpsUrl("https://")).toBe(false);
     expect(isValidHttpsUrl("http://example.com/manifest.json")).toBe(false);
     expect(isValidHttpsUrl("")).toBe(false);
     expect(isValidHttpsUrl("not-a-url")).toBe(false);
+
+    expect(isValidChromeVersion("0.4.3")).toBe(true);
+    expect(isValidChromeVersion("1.2.3.4")).toBe(true);
+    expect(isValidChromeVersion("v0.4.3")).toBe(false);
+    expect(isValidChromeVersion("0.4")).toBe(false);
+    expect(isValidChromeVersion("0.4.3-rc1")).toBe(false);
   });
 
   it("validates, signs, and re-verifies unsigned Web Bundles using an ephemeral Ed25519 key", async () => {
@@ -236,7 +244,6 @@ describe("release scripts", () => {
 
     const landing = renderLandingHtml({
       repo: "chhamilton/tsproxy",
-      baseUrl: "https://chhamilton.github.io/tsproxy/",
       prodConfig: {
         extensionId: "mbiepipaplbijmeomgnooeihkmcalchl",
         iwaBundleId: "a".repeat(56),

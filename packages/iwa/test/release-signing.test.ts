@@ -581,7 +581,6 @@ describe("CRX3 signing & verification", () => {
       signUnsignedWbn({
         inputPath: wbnWithMap,
         outputPath: swbnOut,
-        keyPath: path.join(dir, "unused.pem"),
         parsedKey: {
           privateKey: parsedKey,
           bundleIdStr: kp.bundleIdStr,

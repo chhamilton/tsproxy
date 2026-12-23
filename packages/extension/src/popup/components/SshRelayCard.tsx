@@ -10,7 +10,7 @@ import {
   buildNasshRelayOptions,
 } from "@tsproxy/shared";
 import { sendCommand } from "../rpc.js";
-import { writeClipboardText } from "../utils.js";
+import { copyWithFeedback } from "../utils.js";
 
 interface SshRelayCardProps {
   status: EngineStatus;
@@ -42,11 +42,7 @@ export function SshRelayCard({
     }
   }, [st.instanceId, st.sshRelayConfig?.enabled, st.sshRelayConfig?.port, showPortEditor]);
 
-  const copyStr = (val: string, desc: string) => {
-    void writeClipboardText(val)
-      .then(() => onNotice(`Copied ${desc}`))
-      .catch((err) => onError((err as Error).message));
-  };
+  const copyStr = (val: string, desc: string) => copyWithFeedback(val, desc, onNotice, onError);
 
   const handleToggleSshRelay = async (enabled: boolean) => {
     setSshRelayBusy(true);

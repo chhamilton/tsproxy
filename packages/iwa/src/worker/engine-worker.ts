@@ -135,22 +135,55 @@ const networkRecovery = new NetworkRecoveryScheduler({
   isRunning: () => Boolean(wasmEngine && latestWasmSnapshot?.backendState === "Running"),
 });
 
+function serializePrefsForWasm(prefs: TailscalePrefs): string {
+  return JSON.stringify({
+    ...prefs,
+    controlUrl: resolveControlUrl(prefs.controlUrl),
+  });
+}
+
+function clearInviteExpiryTimer(): void {
+  if (inviteExpiryTimer !== null) {
+    clearTimeout(inviteExpiryTimer);
+    inviteExpiryTimer = null;
+  }
+}
+
+function getSshRelayExcludePorts(fallbackControlPort: number): number[] {
+  const controlPort = wsServer?.getPort() ?? fallbackControlPort;
+  return controlPort ? [controlPort] : [];
+}
+
+function handleNetworkEvent(reason: string, forceReset: boolean): void {
+  if (reason === "offline") {
+    setNetworkOffline(true);
+    networkRecovery.notifyOffline();
+  } else if (reason === "online") {
+    setNetworkOffline(false);
+    networkRecovery.triggerRecovery("online", forceReset);
+  } else if (reason === "visible") {
+    if (typeof navigator !== "undefined") {
+      setNetworkOffline(navigator.onLine === false);
+    }
+    networkRecovery.triggerRecovery("visible", false);
+  } else {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      setNetworkOffline(true);
+    }
+    networkRecovery.triggerRecovery(reason, forceReset);
+  }
+}
+
 function attachNetworkListenersOnce(): void {
   if (networkListenersAttached || typeof self.addEventListener !== "function") {
     return;
   }
   networkListenersAttached = true;
-  self.addEventListener("online", () => {
-    setNetworkOffline(false);
-    networkRecovery.triggerRecovery("online");
-  });
-  self.addEventListener("offline", () => {
-    setNetworkOffline(true);
-    networkRecovery.notifyOffline();
-  });
-  self.navigator?.connection?.addEventListener("change", () => {
-    networkRecovery.triggerRecovery("connection-change");
-  });
+  self.addEventListener("online", () => handleNetworkEvent("online", false));
+  self.addEventListener("offline", () => handleNetworkEvent("offline", false));
+  self.navigator?.connection?.addEventListener("change", () =>
+    handleNetworkEvent("connection-change", false)
+  );
 }
 
 function combinedErrorMessage(): string | null {
@@ -374,7 +407,17 @@ function startWasmEngineInstance(prefs: TailscalePrefs): Promise<void> {
 }
 
 async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): Promise<void> {
-  if (gen !== engineGen || isShuttingDown) {
+  const isStale = () => gen !== engineGen || isShuttingDown;
+  let activeUdpBridge: DirectSocketsUdpBridge | undefined;
+  const disposeActiveUdp = () => {
+    activeUdpBridge?.closeAll();
+    if (activeUdpBridge && udpBridge === activeUdpBridge) {
+      udpBridge = null;
+    }
+    activeUdpBridge = undefined;
+  };
+
+  if (isStale()) {
     return;
   }
   const prevEngine = wasmEngine;
@@ -386,14 +429,13 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
     udpBridge.closeAll();
     udpBridge = null;
   }
-  if (gen !== engineGen || isShuttingDown) {
+  if (isStale()) {
     return;
   }
 
-  let activeUdpBridge: DirectSocketsUdpBridge | undefined;
   try {
     await ensureWasmRuntimeLoaded();
-    if (gen !== engineGen || isShuttingDown) {
+    if (isStale()) {
       return;
     }
 
@@ -401,36 +443,29 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
     if (prefs.directUdp !== false) {
       const candidateUdp = new DirectSocketsUdpBridge({
         onDiagnosticChange: () => {
-          if (gen === engineGen && !isShuttingDown) {
+          if (!isStale()) {
             broadcastAll();
           }
         },
         onRebindNeeded: () => {
-          if (gen === engineGen && !isShuttingDown) {
+          if (!isStale()) {
             networkRecovery.triggerRecovery("udp-rebind");
           }
         },
       });
-      if (await candidateUdp.probeAvailability()) {
-        if (gen !== engineGen || isShuttingDown) {
-          candidateUdp.closeAll();
-          return;
-        }
-        const probedPerm = candidateUdp.getDiagnostics().localNetworkPermission;
-        if (probedPerm && probedPerm !== "unknown") {
-          localNetworkPermission = probedPerm;
-        }
+      const available = await candidateUdp.probeAvailability();
+      if (isStale()) {
+        candidateUdp.closeAll();
+        return;
+      }
+      const probedPerm = candidateUdp.getDiagnostics().localNetworkPermission;
+      if (probedPerm && probedPerm !== "unknown") {
+        localNetworkPermission = probedPerm;
+      }
+      if (available) {
         udpBridge = candidateUdp;
         activeUdpBridge = candidateUdp;
       } else {
-        if (gen !== engineGen || isShuttingDown) {
-          candidateUdp.closeAll();
-          return;
-        }
-        const probedPerm = candidateUdp.getDiagnostics().localNetworkPermission;
-        if (probedPerm && probedPerm !== "unknown") {
-          localNetworkPermission = probedPerm;
-        }
         udpBridge = null;
         udpProbeError = candidateUdp.getDiagnostics().lastError;
         console.warn(
@@ -439,12 +474,8 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
         );
       }
     }
-    if (gen !== engineGen || isShuttingDown) {
-      activeUdpBridge?.closeAll();
-      if (udpBridge === activeUdpBridge) {
-        udpBridge = null;
-      }
-      activeUdpBridge = undefined;
+    if (isStale()) {
+      disposeActiveUdp();
       return;
     }
 
@@ -453,13 +484,10 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
         getState: (key: string) => store.getTailscaleState(key),
         setState: (key: string, valHex: string) => store.setTailscaleState(key, valHex),
       },
-      prefsJson: JSON.stringify({
-        ...prefs,
-        controlUrl: resolveControlUrl(prefs.controlUrl),
-      }),
+      prefsJson: serializePrefsForWasm(prefs),
       callbacks: {
         onSnapshot: (rawJson: string) => {
-          if (gen !== engineGen || isShuttingDown) {
+          if (isStale()) {
             return;
           }
           try {
@@ -472,7 +500,7 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
           }
         },
         onPanic: (errMsg: string) => {
-          if (gen !== engineGen || isShuttingDown) {
+          if (isStale()) {
             return;
           }
           wasmError = `Tailscale WASM panic: ${errMsg}`;
@@ -484,13 +512,9 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
       udpBridge: activeUdpBridge,
     });
 
-    if (gen !== engineGen || isShuttingDown) {
+    if (isStale()) {
       await handle.shutdown?.().catch(() => {});
-      activeUdpBridge?.closeAll();
-      if (udpBridge === activeUdpBridge) {
-        udpBridge = null;
-      }
-      activeUdpBridge = undefined;
+      disposeActiveUdp();
       return;
     }
     if (handle.error) {
@@ -501,11 +525,8 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
     networkRecovery.start();
     broadcastAll();
   } catch (err) {
-    activeUdpBridge?.closeAll();
-    if (activeUdpBridge && udpBridge === activeUdpBridge) {
-      udpBridge = null;
-    }
-    if (gen !== engineGen || isShuttingDown) {
+    disposeActiveUdp();
+    if (isStale()) {
       return;
     }
     wasmError = `WASM engine init failed: ${(err as Error).message || String(err)}`;
@@ -600,8 +621,7 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   sshRelayServer.setEnabledState(st.sshRelay.enabled);
   if (st.sshRelay.enabled) {
     try {
-      const controlPort = wsServer?.getPort() ?? st.controlPort;
-      const excludePorts = controlPort ? [controlPort] : [];
+      const excludePorts = getSshRelayExcludePorts(st.controlPort);
       const boundPort = await retryPreferredPort(
         6,
         250,
@@ -710,12 +730,7 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
           }
         } else {
           const eng = await requireEngine();
-          await eng.setPrefs(
-            JSON.stringify({
-              ...updated,
-              controlUrl: resolveControlUrl(updated.controlUrl),
-            })
-          );
+          await eng.setPrefs(serializePrefsForWasm(updated));
         }
         broadcastAll();
         result = updated;
@@ -749,10 +764,7 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
         break;
       }
       case "engine.revokeAllClients": {
-        if (inviteExpiryTimer !== null) {
-          clearTimeout(inviteExpiryTimer);
-          inviteExpiryTimer = null;
-        }
+        clearInviteExpiryTimer();
         await store.revokeAllClients();
         await wsServer?.disconnectAll("All clients revoked by host profile");
         broadcastAll();
@@ -761,10 +773,7 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
       }
       case "engine.createInvite": {
         const invite = await store.createInvite();
-        if (inviteExpiryTimer !== null) {
-          clearTimeout(inviteExpiryTimer);
-          inviteExpiryTimer = null;
-        }
+        clearInviteExpiryTimer();
         const delayMs = Math.max(50, invite.expiresAt - Date.now() + 50);
         inviteExpiryTimer = setTimeout(() => {
           inviteExpiryTimer = null;
@@ -786,8 +795,7 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
         if (nextEnabled) {
           const requestedPort = explicitPort ?? cur.port;
           const allowFallback = explicitPort === undefined;
-          const controlPort = wsServer?.getPort() ?? store.getState().controlPort;
-          const excludePorts = controlPort ? [controlPort] : [];
+          const excludePorts = getSshRelayExcludePorts(store.getState().controlPort);
           let boundPort = requestedPort;
           if (sshRelayServer) {
             try {
@@ -868,10 +876,7 @@ async function handleShutdown(): Promise<void> {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
-  if (inviteExpiryTimer !== null) {
-    clearTimeout(inviteExpiryTimer);
-    inviteExpiryTimer = null;
-  }
+  clearInviteExpiryTimer();
   udpBridge?.closeAll();
   await engineStartChain.catch(() => {});
   await Promise.allSettled([
@@ -890,23 +895,7 @@ self.onmessage = (ev: MessageEvent<WorkerInbound>) => {
   } else if (msg.type === "rpc") {
     void handleRpc(msg.req, msg.source);
   } else if (msg.type === "network-event") {
-    if (msg.reason === "offline") {
-      setNetworkOffline(true);
-      networkRecovery.notifyOffline();
-    } else if (msg.reason === "online") {
-      setNetworkOffline(false);
-      networkRecovery.triggerRecovery("online", true);
-    } else if (msg.reason === "visible") {
-      if (typeof navigator !== "undefined") {
-        setNetworkOffline(navigator.onLine === false);
-      }
-      networkRecovery.triggerRecovery("visible", false);
-    } else {
-      if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        setNetworkOffline(true);
-      }
-      networkRecovery.triggerRecovery(msg.reason, true);
-    }
+    handleNetworkEvent(msg.reason, true);
   } else if (msg.type === "local-network-permission") {
     handleLocalNetworkPermissionUpdate(msg.state);
   } else if (msg.type === "shutdown") {

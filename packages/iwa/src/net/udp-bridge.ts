@@ -3,7 +3,7 @@ import {
   UdpBridgeDiagnostics as SharedUdpBridgeDiagnostics,
 } from "@tsproxy/shared";
 import { PermissionsLike, queryLocalNetworkPermissionState } from "./local-network-permission.js";
-import { withTimeout } from "./net-utils.js";
+import { safeCancelReader, safeCloseWriter, withTimeout } from "./net-utils.js";
 
 export type UdpBridgeDiagnostics = Omit<SharedUdpBridgeDiagnostics, "enabled">;
 
@@ -188,8 +188,35 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
       return false;
     } finally {
       if (sock) {
-        await withTimeout(sock.close(), CLOSE_TIMEOUT_MS, "UDP probe close").catch(() => {});
+        await this.closeSocketQuietly(sock, "UDP probe close");
       }
+    }
+  }
+
+  private async closeSocketQuietly(sock: UdpSocketLike, label: string): Promise<void> {
+    await withTimeout(sock.close(), CLOSE_TIMEOUT_MS, label).catch(() => {});
+  }
+
+  private async openSocketWithTimeout(
+    opts: UDPSocketOptions,
+    label: string,
+    timeoutMs: number
+  ): Promise<{
+    sock: UdpSocketLike;
+    info: {
+      readable: ReadableStream<UDPMessage>;
+      writable: WritableStream<UDPMessage>;
+      localAddress?: string;
+      localPort?: number;
+    };
+  }> {
+    const sock = this.factory(opts);
+    try {
+      const info = await withTimeout(sock.opened, timeoutMs, label);
+      return { sock, info };
+    } catch (err) {
+      await this.closeSocketQuietly(sock, `${label} close`);
+      throw err;
     }
   }
 
@@ -226,7 +253,7 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
           // Best-effort probe; unreachable targets (e.g. IPv6 off, air-gapped LAN) are ignored.
         } finally {
           if (sock) {
-            await withTimeout(sock.close(), CLOSE_TIMEOUT_MS, "UDP probe close").catch(() => {});
+            await this.closeSocketQuietly(sock, "UDP probe close");
           }
         }
       })
@@ -295,13 +322,11 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
     try {
       info = await withTimeout(socket.opened, OPEN_TIMEOUT_MS, `UDP open ${network}`);
     } catch (err) {
-      await withTimeout(socket.close(), CLOSE_TIMEOUT_MS, "UDP open error close").catch(() => {});
+      await this.closeSocketQuietly(socket, "UDP open error close");
       throw err;
     }
     if (this.closed) {
-      await withTimeout(socket.close(), CLOSE_TIMEOUT_MS, "UDP closed bridge close").catch(
-        () => {}
-      );
+      await this.closeSocketQuietly(socket, "UDP closed bridge close");
       throw new Error("Direct Sockets UDP bridge is closed");
     }
 
@@ -608,6 +633,14 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
     }
 
     let shouldRetry = false;
+    const recordReopenFailure = (err: unknown): void => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = `UDP reopen ${managed.network} failed: ${msg}`;
+      console.warn("[tsproxy-udp]", this.lastError);
+      this.onDiagnosticChange?.();
+      shouldRetry = true;
+    };
+
     const attempt = (async () => {
       let sock: UdpSocketLike | null = null;
       let usedFallbackPort = false;
@@ -625,54 +658,32 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
           return;
         }
         try {
-          sock = this.factory(
-            this.buildSocketOptions(managed.bindAddr, managed.boundPort, managed.ipv6Only)
+          const opened = await this.openSocketWithTimeout(
+            this.buildSocketOptions(managed.bindAddr, managed.boundPort, managed.ipv6Only),
+            `UDP reopen ${managed.network}:${managed.boundPort}`,
+            PROBE_TIMEOUT_MS
           );
-          info = await withTimeout(
-            sock.opened,
-            PROBE_TIMEOUT_MS,
-            `UDP reopen ${managed.network}:${managed.boundPort}`
-          );
+          sock = opened.sock;
+          info = opened.info;
         } catch (err) {
-          if (sock) {
-            await withTimeout(sock.close(), CLOSE_TIMEOUT_MS, "UDP reopen close").catch(() => {});
-            sock = null;
-          }
           if (managed.closed) {
             return;
           }
-          if (managed.boundPort > 0) {
-            try {
-              usedFallbackPort = true;
-              sock = this.factory(
-                this.buildSocketOptions(managed.bindAddr, 0, managed.ipv6Only)
-              );
-              info = await withTimeout(
-                sock.opened,
-                PROBE_TIMEOUT_MS,
-                `UDP reopen ${managed.network}:0`
-              );
-            } catch (fallbackErr) {
-              if (sock) {
-                await withTimeout(sock.close(), CLOSE_TIMEOUT_MS, "UDP reopen close").catch(
-                  () => {}
-                );
-                sock = null;
-              }
-              const msg =
-                fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-              this.lastError = `UDP reopen ${managed.network} failed: ${msg}`;
-              console.warn("[tsproxy-udp]", this.lastError);
-              this.onDiagnosticChange?.();
-              shouldRetry = true;
-              return;
-            }
-          } else {
-            const msg = err instanceof Error ? err.message : String(err);
-            this.lastError = `UDP reopen ${managed.network} failed: ${msg}`;
-            console.warn("[tsproxy-udp]", this.lastError);
-            this.onDiagnosticChange?.();
-            shouldRetry = true;
+          if (managed.boundPort <= 0) {
+            recordReopenFailure(err);
+            return;
+          }
+          try {
+            usedFallbackPort = true;
+            const opened = await this.openSocketWithTimeout(
+              this.buildSocketOptions(managed.bindAddr, 0, managed.ipv6Only),
+              `UDP reopen ${managed.network}:0`,
+              PROBE_TIMEOUT_MS
+            );
+            sock = opened.sock;
+            info = opened.info;
+          } catch (fallbackErr) {
+            recordReopenFailure(fallbackErr);
             return;
           }
         }
@@ -682,9 +693,7 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
           return;
         }
         if (managed.closed || managed.underlying !== null) {
-          await withTimeout(sock.close(), CLOSE_TIMEOUT_MS, "UDP stale reopen close").catch(
-            () => {}
-          );
+          await this.closeSocketQuietly(sock, "UDP stale reopen close");
           return;
         }
 
@@ -700,15 +709,9 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
         }
       } catch (err) {
         if (sock) {
-          await withTimeout(sock.close(), CLOSE_TIMEOUT_MS, "UDP reopen error close").catch(
-            () => {}
-          );
+          await this.closeSocketQuietly(sock, "UDP reopen error close");
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        this.lastError = `UDP reopen ${managed.network} failed: ${msg}`;
-        console.warn("[tsproxy-udp]", this.lastError);
-        this.onDiagnosticChange?.();
-        shouldRetry = true;
+        recordReopenFailure(err);
       }
     })();
 
@@ -733,36 +736,21 @@ export class DirectSocketsUdpBridge implements WasmUdpBridge {
     underlying.tornDown = true;
     underlying.failed = true;
 
-    try {
-      await withTimeout(underlying.reader.cancel(), CLOSE_TIMEOUT_MS, "UDP reader cancel");
-    } catch {
-      // Ignore cancel errors during teardown
-    }
-    try {
-      underlying.reader.releaseLock();
-    } catch {
-      // Ignore
-    }
-    try {
-      await withTimeout(underlying.writer.abort(), CLOSE_TIMEOUT_MS, "UDP writer abort");
-    } catch {
-      // Ignore
-    }
-    try {
-      underlying.writer.releaseLock();
-    } catch {
-      // Ignore
-    }
+    await safeCancelReader(underlying.reader, {
+      timeoutMs: CLOSE_TIMEOUT_MS,
+      label: "UDP reader",
+    });
+    await safeCloseWriter(underlying.writer, {
+      timeoutMs: CLOSE_TIMEOUT_MS,
+      label: "UDP writer",
+      abortOnly: true,
+    });
     try {
       await withTimeout(underlying.rxDone, CLOSE_TIMEOUT_MS, "UDP rxDone teardown");
     } catch {
       // Ignore
     }
-    try {
-      await withTimeout(underlying.socket.close(), CLOSE_TIMEOUT_MS, "UDP socket close");
-    } catch {
-      // Ignore
-    }
+    await this.closeSocketQuietly(underlying.socket, "UDP socket close");
   }
 
   private async teardownLogical(managed: ManagedUdpSocket): Promise<void> {

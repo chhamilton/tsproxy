@@ -6,7 +6,7 @@ import { SettingsTab } from "./components/SettingsTab.js";
 import { SharingTab } from "./components/SharingTab.js";
 import { StatusTab } from "./components/StatusTab.js";
 import { sendCommand } from "./rpc.js";
-import { openOrCopyChromeUrl } from "./utils.js";
+import { applyThemePreference, openOrCopyChromeUrl } from "./utils.js";
 
 type TabId = "status" | "sharing" | "settings";
 
@@ -104,12 +104,7 @@ export function App() {
 
   useEffect(() => {
     if (!snapshot?.theme) return;
-    document.documentElement.dataset.theme = snapshot.theme;
-    try {
-      localStorage.setItem("tsproxy-theme", snapshot.theme);
-    } catch {
-      // Ignore storage errors
-    }
+    applyThemePreference(snapshot.theme);
   }, [snapshot?.theme]);
 
   const flashNotice = (msg: string) => {
@@ -215,9 +210,7 @@ export function App() {
 
   const handleHeaderLocalAction = async (cmd: { type: "engine.minimizeLocal" } | { type: "engine.launchLocal" }) => {
     try {
-      const res = (await sendCommand<{ ok?: boolean; error?: string }>(cmd)) as
-        | { ok?: boolean; error?: string }
-        | undefined;
+      const res = await sendCommand<{ ok?: boolean; error?: string } | undefined>(cmd);
       if (res && res.ok === false && res.error) {
         setErrorMsg(res.error);
       }
@@ -248,12 +241,7 @@ export function App() {
   const handleCycleTheme = async () => {
     const curIdx = THEME_ORDER.indexOf(snapshot.theme);
     const nextTheme = THEME_ORDER[(curIdx + 1) % THEME_ORDER.length]!;
-    document.documentElement.dataset.theme = nextTheme;
-    try {
-      localStorage.setItem("tsproxy-theme", nextTheme);
-    } catch {
-      // Ignore
-    }
+    applyThemePreference(nextTheme);
     try {
       const next = await sendCommand<ExtensionStateSnapshot>({ type: "ui.setTheme", theme: nextTheme });
       setSnapshot(next);

@@ -415,7 +415,27 @@ export class IwaStateStore {
 
   isClientAuthorized(clientId: string): boolean {
     if (!this.state) return false;
-    return Object.prototype.hasOwnProperty.call(this.state.clients, clientId);
+    return Object.hasOwn(this.state.clients, clientId);
+  }
+
+  private formatInviteStatus(
+    st: PersistedEngineState,
+    invite: NonNullable<PersistedEngineState["pendingInvite"]>
+  ): ActiveInviteStatus {
+    return {
+      uri: encodeRendezvousUri({
+        v: 2,
+        id: st.instanceId,
+        seq: invite.seq,
+        port: st.controlPort,
+        secret: invite.secret,
+        exp: invite.expiresAt,
+        label: st.label,
+      }),
+      seq: invite.seq,
+      createdAt: invite.createdAt,
+      expiresAt: invite.expiresAt,
+    };
   }
 
   async createInvite(now = Date.now()): Promise<ActiveInviteStatus> {
@@ -426,34 +446,22 @@ export class IwaStateStore {
       st.lastExpiredSeq = null;
       const secret = toBase64Url(randomBytes(32));
       const expiresAt = now + INVITE_TTL_MS;
-      st.pendingInvite = {
+      const invite = {
         seq,
         secret,
         createdAt: now,
         expiresAt,
       };
+      st.pendingInvite = invite;
       await this.save();
-      return {
-        uri: encodeRendezvousUri({
-          v: 2,
-          id: st.instanceId,
-          seq,
-          port: st.controlPort,
-          secret,
-          exp: expiresAt,
-          label: st.label,
-        }),
-        seq,
-        createdAt: now,
-        expiresAt,
-      };
+      return this.formatInviteStatus(st, invite);
     });
   }
 
   async revokeClient(clientId: string): Promise<boolean> {
     return this.withAuthLock(async () => {
       const st = this.getState();
-      if (!Object.prototype.hasOwnProperty.call(st.clients, clientId)) return false;
+      if (!Object.hasOwn(st.clients, clientId)) return false;
       delete st.clients[clientId];
       this.connectedClientIds.delete(clientId);
       await this.save();
@@ -482,27 +490,14 @@ export class IwaStateStore {
       this.saveInBackground();
       return null;
     }
-    return {
-      uri: encodeRendezvousUri({
-        v: 2,
-        id: st.instanceId,
-        seq: invite.seq,
-        port: st.controlPort,
-        secret: invite.secret,
-        exp: invite.expiresAt,
-        label: st.label,
-      }),
-      seq: invite.seq,
-      createdAt: invite.createdAt,
-      expiresAt: invite.expiresAt,
-    };
+    return this.formatInviteStatus(st, invite);
   }
 
   setClientConnected(clientId: string, connected: boolean): void {
     if (connected) {
       this.connectedClientIds.add(clientId);
       const st = this.getState();
-      if (Object.prototype.hasOwnProperty.call(st.clients, clientId)) {
+      if (Object.hasOwn(st.clients, clientId)) {
         st.clients[clientId]!.lastSeenAt = Date.now();
         this.saveInBackground();
       }
@@ -535,7 +530,7 @@ export class IwaStateStore {
       const st = this.getState();
       const now = Date.now();
 
-      if (!Object.prototype.hasOwnProperty.call(st.clients, params.clientId)) {
+      if (!Object.hasOwn(st.clients, params.clientId)) {
         return { ok: false, reason: "This client was revoked by the host profile." };
       }
       const existing = st.clients[params.clientId]!;
@@ -552,9 +547,6 @@ export class IwaStateStore {
       );
       if (!valid) {
         return { ok: false, reason: "Invalid client HMAC" };
-      }
-      if (!Object.prototype.hasOwnProperty.call(st.clients, params.clientId)) {
-        return { ok: false, reason: "This client was revoked by the host profile." };
       }
       existing.label = params.label || existing.label;
       existing.lastSeenAt = now;

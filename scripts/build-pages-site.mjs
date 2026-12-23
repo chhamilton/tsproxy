@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isValidExtensionId, isValidHttpsUrl } from "./lib/build-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -11,18 +12,6 @@ export const GOOGLE_SITE_VERIFICATION = "EDr75Sz6Ye-GKLF-5Bkr3cR_4SojPbE8qeiF007
 
 const SWBN_ASSET_RE = /^tsproxy-(\d+\.\d+\.\d+(?:\.\d+)?)\.swbn$/;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-
-function isValidHttpsUrl(raw) {
-  if (typeof raw !== "string" || !raw.trim()) {
-    return false;
-  }
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "https:" && parsed.hostname.length > 0;
-  } catch {
-    return false;
-  }
-}
 
 const SITE_ASSETS = [
   "store-icon-128.png",
@@ -359,7 +348,7 @@ export function renderLandingHtml({
   latestRelease,
 }) {
   const extId = typeof prodConfig?.extensionId === "string" ? prodConfig.extensionId : "";
-  const hasRealExtId = /^[a-p]{32}$/.test(extId);
+  const hasRealExtId = isValidExtensionId(extId);
   const cwsUrl = hasRealExtId
     ? `https://chromewebstore.google.com/detail/${extId}`
     : `https://github.com/${repo}/releases`;

@@ -6,6 +6,7 @@ import {
   randomIdHex,
 } from "@tsproxy/shared";
 import { AdminRpcBody, LocalIwaLaunchState } from "../shared-types.js";
+import { persistSessionKey } from "./config-store.js";
 
 export interface LocalTransportCallbacks {
   onAnnounce: (status: EngineStatus) => void;
@@ -151,19 +152,7 @@ export class LocalPortTransport {
   }
 
   private persistLastKnownWindowId(id: number | null): void {
-    const session = chrome.storage?.session;
-    if (!session) return;
-    try {
-      const p =
-        id === null
-          ? session.remove?.([LOCAL_IWA_WIN_ID_STORAGE_KEY])
-          : session.set?.({ [LOCAL_IWA_WIN_ID_STORAGE_KEY]: id });
-      if (p && typeof p.catch === "function") {
-        void p.catch(() => {});
-      }
-    } catch {
-      // Ignore storage errors in restricted/mock environments
-    }
+    persistSessionKey(LOCAL_IWA_WIN_ID_STORAGE_KEY, id);
   }
 
   async loadPersistedWindowId(): Promise<void> {
@@ -247,7 +236,7 @@ export class LocalPortTransport {
     return this.verifyLiveness("Stale connection on check");
   }
 
-  async verifyLiveness(reason: string): Promise<boolean> {
+  private async verifyLiveness(reason: string): Promise<boolean> {
     if (!this.port) {
       return false;
     }
@@ -486,11 +475,7 @@ export class LocalPortTransport {
     }
     this.lastKnownWindowId = null;
     this.persistLastKnownWindowId(null);
-    if (
-      staleWinId !== null &&
-      staleWinId !== this.pendingLaunchWinId &&
-      typeof chrome.windows?.remove === "function"
-    ) {
+    if (staleWinId !== null && typeof chrome.windows?.remove === "function") {
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
         await Promise.race([
@@ -570,8 +555,7 @@ export class LocalPortTransport {
           this.lastWindowMinimized = true;
         }
         this.pendingLaunchWinId = winId;
-        this.launchState = "launching";
-        this.callbacks.onLaunchStateChange("launching");
+        this.setLaunchState("launching");
 
         this.launchVerifyTimer = setTimeout(() => {
           void this.handleLaunchTimeout(winId);
@@ -606,8 +590,7 @@ export class LocalPortTransport {
     } catch {
       // Ignore if already closed
     }
-    this.launchState = "not_installed";
-    this.callbacks.onLaunchStateChange("not_installed");
+    this.setLaunchState("not_installed");
     this.callbacks.onLaunchNotInstalled();
   }
 

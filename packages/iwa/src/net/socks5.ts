@@ -1,6 +1,6 @@
 import { isLoopbackHost } from "@tsproxy/shared";
 import { BufferedStreamReader, pumpBufferedToWritable, pumpReadableToWritable } from "./buffered-reader.js";
-import { isSelfLoopTarget, withTimeout } from "./net-utils.js";
+import { isSelfLoopTarget, safeCancelReader, safeCloseWriter, withTimeout } from "./net-utils.js";
 
 export const SOCKS_VERSION = 0x05;
 export const SOCKS_AUTH_NONE = 0x00;
@@ -325,16 +325,7 @@ export class Socks5Server {
     this.acceptDone = null;
 
     if (reader) {
-      try {
-        await reader.cancel();
-      } catch {
-        // Ignore
-      }
-      try {
-        reader.releaseLock();
-      } catch {
-        // Ignore
-      }
+      await safeCancelReader(reader);
     }
     if (acceptDone) {
       await acceptDone.catch(() => {});
@@ -424,16 +415,11 @@ export class Socks5Server {
         if (clientWriter) {
           const w = clientWriter;
           clientWriter = null;
-          try {
-            await withTimeout(w.abort(), 1000, "SOCKS5 writer abort");
-          } catch {
-            // Ignore
-          }
-          try {
-            w.releaseLock();
-          } catch {
-            // Ignore
-          }
+          await safeCloseWriter(w, {
+            timeoutMs: 1000,
+            label: "SOCKS5 writer",
+            abortOnly: true,
+          });
         }
         if (buffered) {
           const b = buffered;

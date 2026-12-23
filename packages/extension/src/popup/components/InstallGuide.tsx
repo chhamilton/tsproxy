@@ -1,6 +1,6 @@
 import { ExtensionStateSnapshot } from "../../shared-types.js";
 import { sendCommand } from "../rpc.js";
-import { openOrCopyChromeUrl, writeClipboardText } from "../utils.js";
+import { copyWithFeedback, openOrCopyChromeUrl } from "../utils.js";
 
 interface InstallGuideProps {
   snapshot: ExtensionStateSnapshot;
@@ -13,11 +13,7 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
   const isLaunching = snapshot.localIwaLaunchState === "launching";
   const wasNotInstalled = snapshot.localIwaLaunchState === "not_installed";
 
-  const copyText = (val: string, desc: string) => {
-    void writeClipboardText(val)
-      .then(() => onNotice(`Copied ${desc}`))
-      .catch((err) => onError((err as Error).message));
-  };
+  const copyText = (val: string, desc: string) => copyWithFeedback(val, desc, onNotice, onError);
 
   const handleOpenIwaDev = async () => {
     await openOrCopyChromeUrl(
@@ -30,9 +26,9 @@ export function InstallGuide({ snapshot, onClose, onNotice, onError }: InstallGu
 
   const handleTryLaunch = async () => {
     try {
-      const res = (await sendCommand<{ ok: boolean; error?: string }>({
+      const res = await sendCommand<{ ok: boolean; error?: string }>({
         type: "engine.launchLocal",
-      })) as { ok: boolean; error?: string };
+      });
       if (!res?.ok && res?.error) {
         onError(res.error);
       }

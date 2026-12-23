@@ -176,7 +176,6 @@ function waitForPong(
 function attachPrimaryChannel(
   channel: SingletonChannelLike | null,
   myId: string,
-  releaseAndClose: () => void,
   onDuplicatePing: (() => void) | undefined,
   triggerTakeover: () => void
 ): void {
@@ -198,7 +197,6 @@ function attachPrimaryChannel(
       typeof msg.senderId === "string" &&
       msg.senderId.length > 0
     ) {
-      releaseAndClose();
       triggerTakeover();
     }
   };
@@ -261,13 +259,7 @@ export async function acquireEngineSingletonLock(
   ): SingletonLockHandle => {
     rawRelease = hold.release;
     activeChannel = existingChannel ?? createChannel(channelName);
-    attachPrimaryChannel(
-      activeChannel,
-      myId,
-      releaseAndClose,
-      options?.onDuplicatePing,
-      triggerTakeover
-    );
+    attachPrimaryChannel(activeChannel, myId, options?.onDuplicatePing, triggerTakeover);
     if (activeChannel) {
       try {
         activeChannel.postMessage({

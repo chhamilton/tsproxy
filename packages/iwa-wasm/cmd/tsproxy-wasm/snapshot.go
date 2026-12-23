@@ -213,8 +213,8 @@ func (e *wasmEngine) buildSnapshot() wasmSnapshot {
 		}
 	}
 	slices.SortFunc(peers, func(a, b wasmPeerInfo) int {
-		aLabel := strings.ToLower(tailnetNodeLabel(a.DNSName, a.HostName, magicSuffix, a.ID))
-		bLabel := strings.ToLower(tailnetNodeLabel(b.DNSName, b.HostName, magicSuffix, b.ID))
+		aLabel := strings.ToLower(peerLabelByID[a.ID])
+		bLabel := strings.ToLower(peerLabelByID[b.ID])
 		if c := strings.Compare(aLabel, bLabel); c != 0 {
 			return c
 		}

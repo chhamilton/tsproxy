@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as wbn from "wbn";
 import * as wbnSign from "wbn-sign";
-import { promptMuted } from "../../../scripts/lib/prompt.mjs";
+import { readPemWithPassphrase } from "../../../scripts/lib/prompt.mjs";
 
 export const IWA_CSP = [
   "base-uri 'none'",
@@ -92,21 +92,11 @@ export function validateUnsignedBundle(unsignedBytes, expectedOriginWithSlash, o
 }
 
 export async function readPrivateKeyFromPem(keyPath, explicitPassphrase) {
-  if (!fs.existsSync(keyPath)) {
-    throw new Error(`Missing IWA signing key at ${keyPath}.`);
-  }
-  const pem = fs.readFileSync(keyPath, "utf-8");
-  let passphrase = explicitPassphrase ?? process.env.IWA_SIGNING_KEY_PASSPHRASE;
-
-  if (passphrase === undefined && pem.includes("ENCRYPTED")) {
-    if (process.stdin.isTTY) {
-      passphrase = await promptMuted(`Enter passphrase for ${keyPath}: `);
-    } else {
-      throw new Error(
-        `Signing key ${keyPath} is encrypted; set IWA_SIGNING_KEY_PASSPHRASE or run interactively.`
-      );
-    }
-  }
+  const { pem, passphrase } = await readPemWithPassphrase(keyPath, {
+    envVar: "IWA_SIGNING_KEY_PASSPHRASE",
+    label: "IWA signing key",
+    explicitPassphrase,
+  });
 
   const privateKey = wbnSign.parsePemKey(pem, passphrase);
   const webBundleId = new wbnSign.WebBundleId(privateKey);

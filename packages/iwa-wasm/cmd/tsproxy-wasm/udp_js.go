@@ -235,7 +235,6 @@ func (l *jsPacketListener) ListenPacket(ctx context.Context, network, address st
 		rxCh:      make(chan udpPacket, 256),
 		closeCh:   make(chan struct{}),
 		readWake:  make(chan struct{}, 1),
-		network:   network,
 		localAddr: &net.UDPAddr{IP: net.IPv4zero, Port: port},
 	}
 
@@ -320,7 +319,6 @@ func (l *jsPacketListener) ListenPacket(ctx context.Context, network, address st
 type jsPacketConn struct {
 	bridge    js.Value
 	id        int
-	network   string
 	localAddr *net.UDPAddr
 
 	rxCh     chan udpPacket
@@ -337,8 +335,10 @@ type jsPacketConn struct {
 	onCloseFn      js.Func
 }
 
-func (c *jsPacketConn) markClosed(byBridge bool) {
+func (c *jsPacketConn) markClosed(byBridge bool) bool {
+	first := false
 	c.closeOnce.Do(func() {
+		first = true
 		c.mu.Lock()
 		c.closed = true
 		if byBridge {
@@ -347,6 +347,7 @@ func (c *jsPacketConn) markClosed(byBridge bool) {
 		c.mu.Unlock()
 		close(c.closeCh)
 	})
+	return first
 }
 
 func (c *jsPacketConn) releaseCallbacks() {
@@ -453,12 +454,10 @@ func (c *jsPacketConn) LocalAddr() net.Addr {
 }
 
 func (c *jsPacketConn) Close() error {
-	c.mu.Lock()
-	alreadyClosed := c.closed
-	id := c.id
-	c.mu.Unlock()
-	if !alreadyClosed {
-		c.markClosed(false)
+	if c.markClosed(false) {
+		c.mu.Lock()
+		id := c.id
+		c.mu.Unlock()
 		if id > 0 {
 			c.bridge.Call("closeSocket", id)
 		}

@@ -17,10 +17,19 @@ export function readPrivateKeyFromPem(
   bundleIdStr: string;
   baseOriginWithSlash: string;
 }>;
+export function signAndVerifyBundle(
+  unsignedBytes: Uint8Array,
+  privateKey: unknown,
+  bundleIdStr: string,
+  outputPath: string
+): Promise<{
+  signedBytes: Uint8Array;
+  sha256: string;
+}>;
 export function signUnsignedWbn(opts: {
   inputPath: string;
   outputPath: string;
-  keyPath: string;
+  keyPath?: string;
   passphrase?: string;
   parsedKey?: {
     privateKey: unknown;

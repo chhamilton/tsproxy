@@ -1,15 +1,11 @@
 import {
-  ParsedCidr,
+  LAN_CIDRS,
+  TAILSCALE_BASE_CIDRS,
   cidrsOverlap,
   extractHostnameFromUrl,
   isIpLiteral,
   normalizeHost,
   parseCidr,
-  parseFlexibleIpv4,
-  parseIpv4,
-  parseIpv4Cidr,
-  parseIpv6,
-  parseIpv6Cidr,
 } from "./cidr.js";
 import {
   CombinedConflict,
@@ -46,6 +42,43 @@ export function analyzeCombinedRoutes(engines: EngineStatus[]): CombinedAnalysis
   );
   const conflicts: CombinedConflict[] = [];
 
+  const detectDomainConflicts = (
+    kind: "magic_dns_suffix" | "search_domain",
+    domainMap: Map<string, Iterable<EngineStatus>>,
+    colliding: Set<string>
+  ) => {
+    const keys = [...domainMap.keys()];
+    for (let i = 0; i < keys.length; i++) {
+      const dA = keys[i]!;
+      const listA = [...domainMap.get(dA)!];
+      if (listA.length > 1) {
+        colliding.add(dA);
+        conflicts.push({
+          kind,
+          value: dA,
+          engines: listA.map((x) => ({ id: x.instanceId, label: x.label })),
+        });
+      }
+      for (let j = i + 1; j < keys.length; j++) {
+        const dB = keys[j]!;
+        if (!domainsOverlap(dA, dB)) continue;
+        const merged = new Map<string, { id: string; label: string }>();
+        for (const x of [...listA, ...domainMap.get(dB)!]) {
+          merged.set(x.instanceId, { id: x.instanceId, label: x.label });
+        }
+        if (merged.size > 1) {
+          colliding.add(dA);
+          colliding.add(dB);
+          conflicts.push({
+            kind,
+            value: `${dA} <-> ${dB}`,
+            engines: [...merged.values()],
+          });
+        }
+      }
+    }
+  };
+
   // 1. MagicDNS suffixes
   const suffixMap = new Map<string, EngineStatus[]>();
   for (const e of eligible) {
@@ -56,35 +89,7 @@ export function analyzeCombinedRoutes(engines: EngineStatus[]): CombinedAnalysis
     suffixMap.set(suffix, list);
   }
   const collidingSuffixes = new Set<string>();
-  const allSuffixes = [...suffixMap.keys()];
-  for (let i = 0; i < allSuffixes.length; i++) {
-    const sA = allSuffixes[i]!;
-    const eA = suffixMap.get(sA)!;
-    if (eA.length > 1) {
-      collidingSuffixes.add(sA);
-      conflicts.push({
-        kind: "magic_dns_suffix",
-        value: sA,
-        engines: eA.map((x) => ({ id: x.instanceId, label: x.label })),
-      });
-    }
-    for (let j = i + 1; j < allSuffixes.length; j++) {
-      const sB = allSuffixes[j]!;
-      if (domainsOverlap(sA, sB)) {
-        collidingSuffixes.add(sA);
-        collidingSuffixes.add(sB);
-        const combinedEngines = new Map<string, { id: string; label: string }>();
-        for (const x of [...eA, ...suffixMap.get(sB)!]) {
-          combinedEngines.set(x.instanceId, { id: x.instanceId, label: x.label });
-        }
-        conflicts.push({
-          kind: "magic_dns_suffix",
-          value: `${sA} <-> ${sB}`,
-          engines: [...combinedEngines.values()],
-        });
-      }
-    }
-  }
+  detectDomainConflicts("magic_dns_suffix", suffixMap, collidingSuffixes);
 
   // 2. Search domains
   const searchMap = new Map<string, Set<EngineStatus>>();
@@ -98,37 +103,7 @@ export function analyzeCombinedRoutes(engines: EngineStatus[]): CombinedAnalysis
     }
   }
   const collidingSearchDomains = new Set<string>();
-  const allSearch = [...searchMap.keys()];
-  for (let i = 0; i < allSearch.length; i++) {
-    const dA = allSearch[i]!;
-    const setA = searchMap.get(dA)!;
-    if (setA.size > 1) {
-      collidingSearchDomains.add(dA);
-      conflicts.push({
-        kind: "search_domain",
-        value: dA,
-        engines: [...setA].map((x) => ({ id: x.instanceId, label: x.label })),
-      });
-    }
-    for (let j = i + 1; j < allSearch.length; j++) {
-      const dB = allSearch[j]!;
-      if (domainsOverlap(dA, dB)) {
-        const merged = new Map<string, { id: string; label: string }>();
-        for (const x of [...setA, ...searchMap.get(dB)!]) {
-          merged.set(x.instanceId, { id: x.instanceId, label: x.label });
-        }
-        if (merged.size > 1) {
-          collidingSearchDomains.add(dA);
-          collidingSearchDomains.add(dB);
-          conflicts.push({
-            kind: "search_domain",
-            value: `${dA} <-> ${dB}`,
-            engines: [...merged.values()],
-          });
-        }
-      }
-    }
-  }
+  detectDomainConflicts("search_domain", searchMap, collidingSearchDomains);
 
   // 2b. Cross-category overlap between MagicDNS suffixes and search/split DNS domains
   for (const [suffix, eList] of suffixMap.entries()) {
@@ -442,7 +417,7 @@ function isLoopback(h, v4, v6) {
 }
 `.trim();
 
-function serializeCidrMatchers(cidrs: string[]): {
+function serializeCidrMatchers(cidrs: readonly string[]): {
   v4: { net: number; mask: number }[];
   v6: { words: number[]; prefix: number }[];
 } {
@@ -470,7 +445,7 @@ export function generatePacScript(input: PacBuildInput): string {
       // Fail-closed blocks tailnet domains & CGNAT/ULA + active subnets to blackhole SOCKS5, while leaving loopback DIRECT.
       // Or if no specific tailnet routes remain known, block *.ts.net + 100.64.0.0/10 + fd7a:115c:a1e0::/48 + non-loopback if exit_node.
       const domains = new Set<string>(["ts.net"]);
-      const subnets = new Set<string>(["100.64.0.0/10", "fd7a:115c:a1e0::/48"]);
+      const subnets = new Set<string>(TAILSCALE_BASE_CIDRS);
       const shortNames = new Set<string>();
       for (const e of allEngines) {
         if (!e || typeof e !== "object") continue;
@@ -628,7 +603,7 @@ function FindProxyForURL(url, host) {
         if (!covered) domains.add(fqdn);
       }
     }
-    const cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48", ...engine.acceptedSubnets];
+    const cidrs = [...TAILSCALE_BASE_CIDRS, ...engine.acceptedSubnets];
     const { v4, v6 } = serializeCidrMatchers(cidrs);
 
     return `
@@ -673,15 +648,8 @@ function FindProxyForURL(url, host) {
   // exit_node mode
   // Note: Tailscale ULA (fd7a:115c:a1e0::/48) sits inside fc00::/7, so we check Tailscale IPs
   // BEFORE checking allowLan LAN ranges (10/8, 172.16/12, 192.168/16, 169.254/16, fe80::/10, fc00::/7).
-  const tsCidrs = serializeCidrMatchers(["100.64.0.0/10", "fd7a:115c:a1e0::/48"]);
-  const lanCidrs = serializeCidrMatchers([
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "169.254.0.0/16",
-    "fe80::/10",
-    "fc00::/7",
-  ]);
+  const tsCidrs = serializeCidrMatchers(TAILSCALE_BASE_CIDRS);
+  const lanCidrs = serializeCidrMatchers(LAN_CIDRS);
   const acceptedCidrs = serializeCidrMatchers(engine.acceptedSubnets);
   const allowLan = Boolean(engine.prefs.allowLan);
 

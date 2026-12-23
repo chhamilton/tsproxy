@@ -1,4 +1,6 @@
 import {
+  LAN_CIDRS,
+  TAILSCALE_BASE_CIDRS,
   ipInCidrs,
   normalizeHost,
   parseFlexibleIpv4,
@@ -29,16 +31,6 @@ export interface TargetRouteContext {
     | "prefs"
   >;
 }
-
-const TAILSCALE_BASE_CIDRS = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"] as const;
-const LAN_CIDRS = [
-  "10.0.0.0/8",
-  "172.16.0.0/12",
-  "192.168.0.0/16",
-  "169.254.0.0/16",
-  "fe80::/10",
-  "fc00::/7",
-] as const;
 
 function isLoopbackParsed(h: string, v4: number | null, v6: number[] | null): boolean {
   if (h === "localhost" || h.endsWith(".localhost")) return true;

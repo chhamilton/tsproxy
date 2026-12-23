@@ -86,8 +86,8 @@ func run() error {
 	shortStamp := fmt.Sprintf("%s-tsproxy-%s", tsVer, ver)
 	longStamp := fmt.Sprintf("%s-tsproxy-%s-wasm", tsVer, ver)
 	ldflags := fmt.Sprintf(
-		"-s -w -X main.AppVersion=%s -X tailscale.com/version.shortStamp=%s -X tailscale.com/version.longStamp=%s",
-		ver, shortStamp, longStamp,
+		"-s -w -X tailscale.com/version.shortStamp=%s -X tailscale.com/version.longStamp=%s",
+		shortStamp, longStamp,
 	)
 
 	compressGzip := strings.HasSuffix(absOut, ".gz")
@@ -226,18 +226,9 @@ func copyWasmExec(dstPath string) error {
 		return fmt.Errorf("wasm_exec.js not found under GOROOT=%s", runtime.GOROOT())
 	}
 
-	src, err := os.Open(srcPath)
+	data, err := os.ReadFile(srcPath)
 	if err != nil {
 		return err
 	}
-	defer src.Close()
-
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-
-	_, err = io.Copy(dst, src)
-	return err
+	return os.WriteFile(dstPath, data, 0o644)
 }

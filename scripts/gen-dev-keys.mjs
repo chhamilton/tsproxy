@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as wbnSign from "wbn-sign";
+import { isValidExtensionId } from "./lib/build-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -59,7 +60,7 @@ for (let i = 0; i < 16; i++) {
   extensionId += alphabet[(b >> 4) & 0xf] + alphabet[b & 0xf];
 }
 
-if (!/^[a-p]{32}$/.test(extensionId)) {
+if (!isValidExtensionId(extensionId)) {
   throw new Error(`Derived invalid Chrome extensionId: ${extensionId}`);
 }
 

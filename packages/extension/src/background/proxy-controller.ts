@@ -213,9 +213,7 @@ export class ProxyController {
     if (
       typeof storedDeferred === "string" &&
       storedDeferred.length > 0 &&
-      this.config.localEngineDesiredRunning &&
-      this.hasLocalEngineEntry() &&
-      !this.localTransport.isConnected()
+      this.shouldAutoStartLocalEngine()
     ) {
       this.pendingStartupDeferredReason = storedDeferred;
     } else if (storedDeferred !== undefined) {
@@ -229,10 +227,7 @@ export class ProxyController {
     await this.refreshPreflight();
 
     const localNeedsStartupRecovery =
-      this.pendingStartupDeferredReason === null &&
-      this.config.localEngineDesiredRunning &&
-      this.hasLocalEngineEntry() &&
-      !this.localTransport.isConnected();
+      this.pendingStartupDeferredReason === null && this.shouldAutoStartLocalEngine();
     if (localNeedsStartupRecovery) {
       this.startupRecoveryPending = true;
     }
@@ -271,11 +266,7 @@ export class ProxyController {
         this.startupRecoveryTimer = null;
         void this.readyPromise.then(() => {
           this.startupRecoveryPending = false;
-          if (
-            this.config.localEngineDesiredRunning &&
-            this.hasLocalEngineEntry() &&
-            !this.localTransport.isConnected()
-          ) {
+          if (this.shouldAutoStartLocalEngine()) {
             void this.scheduleLocalAutoRestartWhenWindowReady(
               "Engine offline after browser/worker restart"
             );
@@ -365,9 +356,6 @@ export class ProxyController {
         }
         this.config.activeEngineId = cmd.engineId;
         await this.saveConfig();
-        if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
-          await this.clearFailClosedAlert();
-        }
         await this.reconcileActiveProxy();
         this.broadcastState();
         return this.getSnapshot();
@@ -454,9 +442,6 @@ export class ProxyController {
         }
         await this.saveConfig();
         void this.syncHealthAlarm();
-        if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
-          await this.clearFailClosedAlert();
-        }
         await this.reconcileActiveProxy();
         this.broadcastState();
         return this.getSnapshot();
@@ -521,10 +506,7 @@ export class ProxyController {
           throw new Error(`Invalid recovery action: ${String(cmd.action)}`);
         }
         if (cmd.action === "start") {
-          this.startupRecoveryPending = false;
-          this.clearStartupRecoveryTimer();
-          this.cancelAutoRestart();
-          this.clearDeferredStartupWindow();
+          this.clearLocalRecoveryState();
           await this.localTransport.sendRpc({ method: "engine.up" });
           this.broadcastState();
           return this.getSnapshot();
@@ -549,10 +531,7 @@ export class ProxyController {
   private async relaunchLocalIwa(
     fallbackError: string
   ): Promise<{ ok: boolean; error?: string }> {
-    this.startupRecoveryPending = false;
-    this.clearStartupRecoveryTimer();
-    this.cancelAutoRestart();
-    this.clearDeferredStartupWindow();
+    this.clearLocalRecoveryState();
     this.autoRestartPolicy.reset();
     this.persistAutoRestartAttempts();
     this.pendingMinimizeOnAutoRestart = false;
@@ -579,10 +558,7 @@ export class ProxyController {
       this.hasLocalEngineEntry()
     );
     if (action === "start" || (action === "relaunch" && this.isLocalEnginePaused())) {
-      this.startupRecoveryPending = false;
-      this.clearStartupRecoveryTimer();
-      this.cancelAutoRestart();
-      this.clearDeferredStartupWindow();
+      this.clearLocalRecoveryState();
       try {
         await this.localTransport.sendRpc({ method: "engine.up" });
       } catch (err) {
@@ -662,11 +638,7 @@ export class ProxyController {
     for (const remote of this.remoteTransports.values()) {
       remote.ensureConnected();
     }
-    if (
-      this.config.localEngineDesiredRunning &&
-      this.hasLocalEngineEntry() &&
-      !this.localTransport.isConnected()
-    ) {
+    if (this.shouldAutoStartLocalEngine()) {
       this.clearStartupRecoveryTimer();
       await this.scheduleLocalAutoRestartWhenWindowReady("Engine offline on browser startup");
     }
@@ -676,7 +648,7 @@ export class ProxyController {
     await this.readyPromise;
     if (this.localTransport.isConnected()) {
       await this.localTransport.checkLivenessIfStale(15_000);
-    } else if (this.config.localEngineDesiredRunning && this.hasLocalEngineEntry()) {
+    } else if (this.shouldAutoStartLocalEngine()) {
       await this.scheduleLocalAutoRestartWhenWindowReady("Engine offline on health check");
     }
     for (const remote of this.remoteTransports.values()) {
@@ -720,6 +692,38 @@ export class ProxyController {
     }
   }
 
+  private clearLocalRecoveryState(): void {
+    this.startupRecoveryPending = false;
+    this.clearStartupRecoveryTimer();
+    this.cancelAutoRestart();
+    this.clearDeferredStartupWindow();
+  }
+
+  private shouldAutoStartLocalEngine(): boolean {
+    return (
+      this.config.localEngineDesiredRunning &&
+      this.hasLocalEngineEntry() &&
+      !this.localTransport.isConnected()
+    );
+  }
+
+  private isEngineReady(eng: EngineStatus | null): boolean {
+    return Boolean(eng && eng.backendState === "Running" && isValidPort(eng.socksPort));
+  }
+
+  private isLocalEngineSelected(): boolean {
+    const activeId = this.config.activeEngineId;
+    return !activeId || activeId === "__local__" || activeId === this.config.localEngineId;
+  }
+
+  private canScheduleLocalAutoRestart(): boolean {
+    return (
+      this.shouldAutoStartLocalEngine() &&
+      !this.isLocalRestartInFlight() &&
+      this.autoRestartTimer === null
+    );
+  }
+
   private async handleWindowCreated(): Promise<void> {
     await this.readyPromise;
     const reason = this.pendingStartupDeferredReason;
@@ -727,11 +731,7 @@ export class ProxyController {
       return;
     }
     this.clearDeferredStartupWindow();
-    if (
-      this.config.localEngineDesiredRunning &&
-      this.hasLocalEngineEntry() &&
-      !this.localTransport.isConnected()
-    ) {
+    if (this.shouldAutoStartLocalEngine()) {
       this.scheduleLocalAutoRestart(reason, { delayOverrideMs: 2500 });
     } else {
       this.syncFailClosedNotification();
@@ -759,14 +759,7 @@ export class ProxyController {
 
   private async scheduleLocalAutoRestartWhenWindowReady(reason: string): Promise<void> {
     this.startupRecoveryPending = false;
-    if (
-      !this.config.localEngineDesiredRunning ||
-      !this.hasLocalEngineEntry() ||
-      this.localTransport.isConnected() ||
-      this.isLocalRestartInFlight() ||
-      this.autoRestartTimer !== null ||
-      this.pendingStartupDeferredReason !== null
-    ) {
+    if (!this.canScheduleLocalAutoRestart() || this.pendingStartupDeferredReason !== null) {
       this.syncFailClosedNotification();
       return;
     }
@@ -779,14 +772,7 @@ export class ProxyController {
       this.scheduleLocalAutoRestart(reason);
       return;
     }
-    if (
-      !this.config.localEngineDesiredRunning ||
-      !this.hasLocalEngineEntry() ||
-      this.localTransport.isConnected() ||
-      this.isLocalRestartInFlight() ||
-      this.autoRestartTimer !== null ||
-      this.pendingStartupDeferredReason !== null
-    ) {
+    if (!this.canScheduleLocalAutoRestart() || this.pendingStartupDeferredReason !== null) {
       this.syncFailClosedNotification();
       return;
     }
@@ -834,10 +820,7 @@ export class ProxyController {
     this.clearStabilityTimer();
     const localId = this.config.localEngineId ?? "__local__";
     if (intentional) {
-      this.startupRecoveryPending = false;
-      this.clearStartupRecoveryTimer();
-      this.cancelAutoRestart();
-      this.clearDeferredStartupWindow();
+      this.clearLocalRecoveryState();
       this.pendingMinimizeOnAutoRestart = false;
       this.pendingTailnetAutoSwitch = false;
       this.config.localEngineDesiredRunning = false;
@@ -851,14 +834,7 @@ export class ProxyController {
   }
 
   private scheduleLocalAutoRestart(reason: string, opts?: { delayOverrideMs?: number }): void {
-    if (
-      !this.config.localEngineDesiredRunning ||
-      !this.hasLocalEngineEntry() ||
-      this.localTransport.isConnected() ||
-      this.localTransport.getLaunchState() === "launching" ||
-      this.localAutoRestartState?.status === "relaunching" ||
-      this.autoRestartTimer !== null
-    ) {
+    if (!this.canScheduleLocalAutoRestart()) {
       return;
     }
     this.startupRecoveryPending = false;
@@ -916,11 +892,8 @@ export class ProxyController {
 
   private async handleLocalLaunchNotInstalled(): Promise<void> {
     await this.readyPromise;
-    this.startupRecoveryPending = false;
-    this.clearStartupRecoveryTimer();
+    this.clearLocalRecoveryState();
     this.setLocalEngineBooting(false);
-    this.cancelAutoRestart();
-    this.clearDeferredStartupWindow();
     this.clearStabilityTimer();
     this.pendingMinimizeOnAutoRestart = false;
     this.pendingTailnetAutoSwitch = false;
@@ -939,8 +912,7 @@ export class ProxyController {
 
   private async handleLocalAnnounce(status: EngineStatus): Promise<void> {
     await this.readyPromise;
-    this.startupRecoveryPending = false;
-    this.clearStartupRecoveryTimer();
+    this.clearLocalRecoveryState();
     if (status.backendState === "Stopped") {
       this.setLocalEngineBooting(true, true);
     } else if (status.backendState === "Starting") {
@@ -948,8 +920,6 @@ export class ProxyController {
     } else {
       this.setLocalEngineBooting(false);
     }
-    this.cancelAutoRestart();
-    this.clearDeferredStartupWindow();
     this.clearStabilityTimer();
     if (status.udpDiag?.localNetworkPermission) {
       this.lastKnownLocalNetPerm = status.udpDiag.localNetworkPermission;
@@ -961,7 +931,7 @@ export class ProxyController {
       this.config.activeEngineId = status.instanceId;
     }
     if (this.pendingTailnetAutoSwitch) {
-      if (status.backendState === "Running" && isValidPort(status.socksPort)) {
+      if (this.isEngineReady(status)) {
         this.pendingTailnetAutoSwitch = false;
         this.config.proxyMode = "tailnet";
       } else if (status.backendState === "Error") {
@@ -991,10 +961,6 @@ export class ProxyController {
     await this.saveConfig();
     void this.syncHealthAlarm();
 
-    if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
-      await this.clearFailClosedAlert();
-    }
-
     await this.reconcileActiveProxy();
     this.syncModeToLocalIwa(true);
     this.broadcastState();
@@ -1020,7 +986,7 @@ export class ProxyController {
       configDirty = true;
     }
     if (this.pendingTailnetAutoSwitch) {
-      if (status.backendState === "Running" && isValidPort(status.socksPort)) {
+      if (this.isEngineReady(status)) {
         this.pendingTailnetAutoSwitch = false;
         this.config.proxyMode = "tailnet";
         configDirty = true;
@@ -1052,19 +1018,12 @@ export class ProxyController {
       this.lastOpenedBrowseUrl = null;
     }
 
-    if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
-      await this.clearFailClosedAlert();
-    }
-
     await this.reconcileActiveProxy();
     this.broadcastState();
   }
 
   private async handleRemoteStatusUpdate(_engineId: string, _status: EngineStatus): Promise<void> {
     await this.readyPromise;
-    if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
-      await this.clearFailClosedAlert();
-    }
     await this.reconcileActiveProxy();
     this.broadcastState();
   }
@@ -1093,14 +1052,18 @@ export class ProxyController {
     this.broadcastState();
   }
 
+  private async commitProxyMode(mode: ProxyMode): Promise<void> {
+    this.pendingTailnetAutoSwitch = false;
+    this.config.proxyMode = mode;
+    await this.saveConfig();
+    await this.clearFailClosedAlert();
+    await this.applyEffectiveProxy(true);
+    this.broadcastState();
+  }
+
   private async setProxyMode(mode: ProxyMode): Promise<void> {
     if (mode === "default") {
-      this.pendingTailnetAutoSwitch = false;
-      this.config.proxyMode = mode;
-      await this.saveConfig();
-      await this.clearFailClosedAlert();
-      await this.applyEffectiveProxy(true);
-      this.broadcastState();
+      await this.commitProxyMode(mode);
       return;
     }
 
@@ -1113,20 +1076,12 @@ export class ProxyController {
     }
 
     if (mode === "direct") {
-      this.pendingTailnetAutoSwitch = false;
-      this.config.proxyMode = mode;
-      await this.saveConfig();
-      await this.clearFailClosedAlert();
-      await this.applyEffectiveProxy(true);
-      this.broadcastState();
+      await this.commitProxyMode(mode);
       return;
     }
 
     // If user chooses tunnel mode while local IWA isn't running yet, auto-launch it if local engine is selected
-    const targetingLocal =
-      !this.config.activeEngineId ||
-      this.config.activeEngineId === "__local__" ||
-      this.config.activeEngineId === this.config.localEngineId;
+    const targetingLocal = this.isLocalEngineSelected();
 
     if (mode === "tailnet" && !this.localTransport.isConnected() && targetingLocal) {
       if (!this.hasLocalEngineEntry()) {
@@ -1148,8 +1103,7 @@ export class ProxyController {
     }
 
     if (mode === "tailnet") {
-      const eng = this.getActiveEngineStatus();
-      if (!eng || eng.backendState !== "Running" || !isValidPort(eng.socksPort)) {
+      if (!this.isEngineReady(this.getActiveEngineStatus())) {
         this.lastError = "Active engine must be running before enabling Tailnet mode.";
         this.broadcastState();
         return;
@@ -1158,7 +1112,7 @@ export class ProxyController {
 
     if (mode === "exit_node") {
       const eng = this.getActiveEngineStatus();
-      if (!eng || eng.backendState !== "Running" || !isValidPort(eng.socksPort)) {
+      if (!eng || !this.isEngineReady(eng)) {
         this.lastError = "Active engine must be running before enabling Exit Node mode.";
         this.broadcastState();
         return;
@@ -1176,12 +1130,7 @@ export class ProxyController {
       return;
     }
 
-    this.pendingTailnetAutoSwitch = false;
-    this.config.proxyMode = mode;
-    await this.saveConfig();
-    await this.clearFailClosedAlert();
-    await this.applyEffectiveProxy(true);
-    this.broadcastState();
+    await this.commitProxyMode(mode);
   }
 
   private describeUnavailableActiveEngine(eng: EngineStatus | null): string {
@@ -1199,6 +1148,9 @@ export class ProxyController {
   }
 
   private async reconcileActiveProxy(): Promise<void> {
+    if (this.failClosed.isActive() && this.hasReadyRouteForCurrentMode()) {
+      await this.clearFailClosedAlert();
+    }
     const mode = this.config.proxyMode;
     if (mode === "default" || mode === "direct" || this.failClosed.isActive()) {
       return;
@@ -1206,7 +1158,7 @@ export class ProxyController {
 
     if (mode === "exit_node" || mode === "tailnet") {
       const eng = this.getActiveEngineStatus();
-      if (!eng || eng.backendState !== "Running" || !isValidPort(eng.socksPort)) {
+      if (!eng || !this.isEngineReady(eng)) {
         await this.triggerFailSafe(this.describeUnavailableActiveEngine(eng));
         return;
       }
@@ -1234,7 +1186,7 @@ export class ProxyController {
     if (mode === "default" || mode === "direct") return true;
     if (mode === "combined") return this.getAllRunningEngines().length > 0;
     const eng = this.getActiveEngineStatus();
-    if (!eng || eng.backendState !== "Running" || !isValidPort(eng.socksPort)) return false;
+    if (!eng || !this.isEngineReady(eng)) return false;
     if (mode === "exit_node" && !eng.activeExitNode) return false;
     return true;
   }
@@ -1375,9 +1327,7 @@ export class ProxyController {
   }
 
   private getAllRunningEngines(): EngineStatus[] {
-    return this.getAllStatuses().filter(
-      (s) => s.backendState === "Running" && isValidPort(s.socksPort)
-    );
+    return this.getAllStatuses().filter((s) => this.isEngineReady(s));
   }
 
   private getActiveEngineStatus(): EngineStatus | null {
@@ -1457,10 +1407,7 @@ export class ProxyController {
     const localEnginePaused =
       !this.localEngineBooting &&
       this.isLocalEnginePaused() &&
-      (mode === "combined" ||
-        !this.config.activeEngineId ||
-        this.config.activeEngineId === this.config.localEngineId ||
-        this.config.activeEngineId === "__local__");
+      (mode === "combined" || this.isLocalEngineSelected());
 
     this.failClosedNotifier.sync(
       deriveFailClosedNotification({

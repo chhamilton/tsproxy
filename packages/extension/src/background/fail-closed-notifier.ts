@@ -1,4 +1,5 @@
 import { FailClosedAlert, LocalAutoRestartState } from "../shared-types.js";
+import { persistSessionKey } from "./config-store.js";
 import {
   DEFAULT_FAIL_CLOSED_NOTIFY_GRACE_MS,
   FAIL_CLOSED_NOTIF_ID,
@@ -178,26 +179,16 @@ export class FailClosedNotifier {
   }
 
   private persistState(): void {
-    const session = chrome.storage?.session;
-    if (!session) {
-      return;
-    }
-    try {
-      const p = this.shown
-        ? session.set?.({
-            [FAIL_CLOSED_NOTIFIER_STORAGE_KEY]: {
-              shown: this.shown,
-              shownSpec: this.shownSpec,
-              lastAlertAt: this.lastAlertAt,
-            },
-          })
-        : session.remove?.([FAIL_CLOSED_NOTIFIER_STORAGE_KEY]);
-      if (p && typeof p.catch === "function") {
-        void p.catch(() => {});
-      }
-    } catch {
-      // Ignore storage errors in restricted/mock environments
-    }
+    persistSessionKey(
+      FAIL_CLOSED_NOTIFIER_STORAGE_KEY,
+      this.shown
+        ? {
+            shown: this.shown,
+            shownSpec: this.shownSpec,
+            lastAlertAt: this.lastAlertAt,
+          }
+        : null
+    );
   }
 
   private specChanged(

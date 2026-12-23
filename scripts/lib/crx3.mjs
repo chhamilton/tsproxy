@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { promptMuted } from "./prompt.mjs";
+import { readPemWithPassphrase } from "./prompt.mjs";
 
 const CRX3_MAGIC = Buffer.from("Cr24", "ascii");
 const CRX3_SIGNATURE_CONTEXT = Buffer.from("CRX3 SignedData\x00", "utf-8"); // 16 bytes
@@ -82,20 +82,11 @@ function parseLengthDelimitedFields(buf) {
 }
 
 export async function readRsaPrivateKey(keyPath, explicitPassphrase) {
-  if (!fs.existsSync(keyPath)) {
-    throw new Error(`Missing CRX3 RSA signing key at ${keyPath}.`);
-  }
-  const pem = fs.readFileSync(keyPath, "utf-8");
-  let passphrase = explicitPassphrase ?? process.env.CRX_SIGNING_KEY_PASSPHRASE;
-  if (passphrase === undefined && pem.includes("ENCRYPTED")) {
-    if (process.stdin.isTTY) {
-      passphrase = await promptMuted(`Enter passphrase for ${keyPath}: `);
-    } else {
-      throw new Error(
-        `Signing key ${keyPath} is encrypted; set CRX_SIGNING_KEY_PASSPHRASE or run interactively.`
-      );
-    }
-  }
+  const { pem, passphrase } = await readPemWithPassphrase(keyPath, {
+    envVar: "CRX_SIGNING_KEY_PASSPHRASE",
+    label: "CRX3 RSA signing key",
+    explicitPassphrase,
+  });
 
   const privateKey = crypto.createPrivateKey({
     key: pem,

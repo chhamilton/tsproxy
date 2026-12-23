@@ -16,15 +16,23 @@ import (
 	"tailscale.com/ipn"
 )
 
-func parseConnID(v js.Value) (uint64, bool) {
+func parseJSIntRange(v js.Value, minVal, maxVal int64) (int64, bool) {
 	if v.Type() != js.TypeNumber {
 		return 0, false
 	}
 	f := v.Float()
-	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f >= 1<<53 || math.Trunc(f) != f {
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < float64(minVal) || f > float64(maxVal) {
 		return 0, false
 	}
-	return uint64(f), true
+	return int64(f), true
+}
+
+func parseConnID(v js.Value) (uint64, bool) {
+	n, ok := parseJSIntRange(v, 1, (1<<53)-1)
+	if !ok {
+		return 0, false
+	}
+	return uint64(n), true
 }
 
 func (e *wasmEngine) dial(host string, port int) (uint64, error) {
@@ -102,15 +110,11 @@ func (e *wasmEngine) connWrite(id uint64, uint8Arr js.Value) (any, error) {
 		return 0, net.ErrClosed
 	}
 
-	bl := uint8Arr.Get("byteLength")
-	if bl.Type() != js.TypeNumber {
-		return 0, errors.New("connWrite requires Uint8Array with numeric byteLength")
+	bl, ok := parseJSIntRange(uint8Arr.Get("byteLength"), 0, (1<<53)-1)
+	if !ok {
+		return 0, errors.New("connWrite requires Uint8Array with valid numeric byteLength")
 	}
-	blFloat := bl.Float()
-	if math.IsNaN(blFloat) || math.IsInf(blFloat, 0) || blFloat < 0 || blFloat >= 1<<53 || math.Trunc(blFloat) != blFloat {
-		return 0, errors.New("invalid byteLength")
-	}
-	length := int(blFloat)
+	length := int(bl)
 	if length == 0 {
 		return 0, nil
 	}

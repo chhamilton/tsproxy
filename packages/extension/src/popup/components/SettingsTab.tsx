@@ -10,7 +10,7 @@ import {
   ThemePreference,
 } from "../../shared-types.js";
 import { sendCommand } from "../rpc.js";
-import { openOrCopyChromeUrl, writeClipboardText } from "../utils.js";
+import { applyThemePreference, copyWithFeedback, openOrCopyChromeUrl } from "../utils.js";
 import { PreflightCard } from "./PreflightCard.js";
 import { SshRelayCard } from "./SshRelayCard.js";
 
@@ -106,22 +106,13 @@ export function SettingsTab({
     }
   };
 
-  const copyStr = (val: string, desc: string) => {
-    void writeClipboardText(val)
-      .then(() => onNotice(`Copied ${desc}`))
-      .catch((err) => onError((err as Error).message));
-  };
+  const copyStr = (val: string, desc: string) => copyWithFeedback(val, desc, onNotice, onError);
 
   const openChromeUrl = (url: string, desc: string) =>
     openOrCopyChromeUrl(url, desc, onNotice, onError);
 
   const handleThemeChange = async (theme: ThemePreference) => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      localStorage.setItem("tsproxy-theme", theme);
-    } catch {
-      // Ignore
-    }
+    applyThemePreference(theme);
     try {
       await sendCommand({ type: "ui.setTheme", theme });
     } catch (err) {

@@ -105,48 +105,48 @@ function buildPassiveDom(): StubElements {
   const sectionPresence = document.createElement("section");
   sectionPresence.className = "section";
 
-  const rowMain = document.createElement("div");
-  rowMain.className = "row";
-  const mainTitle = document.createElement("span");
-  mainTitle.className = "row-label";
-  mainTitle.textContent = "Main Profile Extension";
-  const mainRight = document.createElement("span");
-  mainRight.className = "row-val";
-  const mainDot = document.createElement("span");
-  mainDot.className = "dot dot-warn";
-  const mainLabel = document.createElement("span");
-  mainLabel.textContent = "Connecting…";
-  mainRight.append(mainDot, mainLabel);
-  rowMain.append(mainTitle, mainRight);
+  const createStatusRow = (
+    titleText: string,
+    dotClass: string,
+    valueText: string,
+    opts?: { mono?: boolean; datasetRow?: string }
+  ) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    if (opts?.datasetRow) {
+      row.dataset.row = opts.datasetRow;
+    }
+    const title = document.createElement("span");
+    title.className = "row-label";
+    title.textContent = titleText;
+    const right = document.createElement("span");
+    right.className = opts?.mono ? "row-val mono" : "row-val";
+    const dot = document.createElement("span");
+    dot.className = `dot ${dotClass}`;
+    const label = document.createElement("span");
+    label.textContent = valueText;
+    right.append(dot, label);
+    row.append(title, right);
+    return { row, dot, label };
+  };
 
-  const rowEngine = document.createElement("div");
-  rowEngine.className = "row";
-  const engTitle = document.createElement("span");
-  engTitle.className = "row-label";
-  engTitle.textContent = "Engine Status";
-  const engineRight = document.createElement("span");
-  engineRight.className = "row-val mono";
-  const engineDot = document.createElement("span");
-  engineDot.className = "dot dot-warn";
-  const engineState = document.createElement("span");
-  engineState.textContent = "Starting…";
-  engineRight.append(engineDot, engineState);
-  rowEngine.append(engTitle, engineRight);
-
-  const rowSsh = document.createElement("div");
-  rowSsh.className = "row";
-  rowSsh.dataset.row = "ssh-relay";
-  const sshTitle = document.createElement("span");
-  sshTitle.className = "row-label";
-  sshTitle.textContent = "SSH Relay";
-  const sshRight = document.createElement("span");
-  sshRight.className = "row-val mono";
-  const sshDot = document.createElement("span");
-  sshDot.className = "dot dot-off";
-  const sshLabel = document.createElement("span");
-  sshLabel.textContent = "Disabled";
-  sshRight.append(sshDot, sshLabel);
-  rowSsh.append(sshTitle, sshRight);
+  const { row: rowMain, dot: mainDot, label: mainLabel } = createStatusRow(
+    "Main Profile Extension",
+    "dot-warn",
+    "Connecting…"
+  );
+  const { row: rowEngine, dot: engineDot, label: engineState } = createStatusRow(
+    "Engine Status",
+    "dot-warn",
+    "Starting…",
+    { mono: true }
+  );
+  const { row: rowSsh, dot: sshDot, label: sshLabel } = createStatusRow(
+    "SSH Relay",
+    "dot-off",
+    "Disabled",
+    { mono: true, datasetRow: "ssh-relay" }
+  );
 
   const rowSecondary = document.createElement("div");
   rowSecondary.className = "row";
@@ -385,15 +385,14 @@ function renderUi(): void {
   const connectedClients = (latestStatus.sharedClients ?? []).filter((c) => c.connected);
   ui.secondaryCount.textContent = `${connectedClients.length} connected`;
 
-  while (ui.secondaryList.firstChild) {
-    ui.secondaryList.removeChild(ui.secondaryList.firstChild);
-  }
-  for (const client of connectedClients) {
-    const chip = document.createElement("span");
-    chip.className = "chip";
-    chip.textContent = client.label;
-    ui.secondaryList.appendChild(chip);
-  }
+  ui.secondaryList.replaceChildren(
+    ...connectedClients.map((client) => {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = client.label;
+      return chip;
+    })
+  );
 
   renderInviteUi();
   renderPermissionCallout();
@@ -716,8 +715,12 @@ function handleWorkerCrash(reason: string): void {
   ui.mainLabel.textContent = "Reconnecting…";
 }
 
+function getChromeRuntime(): typeof chrome.runtime | undefined {
+  return (globalThis as unknown as { chrome?: typeof chrome }).chrome?.runtime;
+}
+
 function requestCloseDuplicateWindow(): void {
-  const rt = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.runtime;
+  const rt = getChromeRuntime();
   if (typeof rt?.sendMessage === "function") {
     try {
       const res = rt.sendMessage(__TSPROXY_CONFIG__.extensionId, { type: "DUPLICATE_IWA_CLOSE" });
@@ -746,6 +749,7 @@ function handleSingletonTakeover(): void {
   ui.engineDot.className = "dot dot-warn";
   ui.engineState.textContent = "Engine moved — closing…";
   ui.copyBtn.disabled = true;
+  ui.newKeyBtn.disabled = true;
   if (hadEngineWorker) {
     window.setTimeout(requestCloseDuplicateWindow, 200);
   } else {
@@ -762,6 +766,13 @@ function sendToAdminPort(msg: AdminPortInbound): void {
   }
 }
 
+function scheduleAdminReconnect(): void {
+  if (workerFailed) return;
+  const delay = backoffMs;
+  backoffMs = Math.min(5000, backoffMs * 2);
+  reconnectTimer = window.setTimeout(connectAdminPort, delay);
+}
+
 function connectAdminPort(): void {
   if (workerFailed) {
     return;
@@ -770,7 +781,7 @@ function connectAdminPort(): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  const rt = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.runtime;
+  const rt = getChromeRuntime();
   if (!rt?.connect) {
     mainExtConnected = false;
     renderUi();
@@ -811,17 +822,12 @@ function connectAdminPort(): void {
       }
       mainExtConnected = false;
       renderUi();
-      if (workerFailed) return;
-      const delay = backoffMs;
-      backoffMs = Math.min(5000, backoffMs * 2);
-      reconnectTimer = window.setTimeout(connectAdminPort, delay);
+      scheduleAdminReconnect();
     });
   } catch {
     mainExtConnected = false;
     renderUi();
-    const delay = backoffMs;
-    backoffMs = Math.min(5000, backoffMs * 2);
-    reconnectTimer = window.setTimeout(connectAdminPort, delay);
+    scheduleAdminReconnect();
   }
 }
 
@@ -844,6 +850,7 @@ async function bootEngine(): Promise<void> {
     ui.engineDot.className = "dot dot-warn";
     ui.engineState.textContent = "Duplicate window — closing…";
     ui.copyBtn.disabled = true;
+    ui.newKeyBtn.disabled = true;
     requestCloseDuplicateWindow();
     return;
   }

@@ -230,4 +230,78 @@ describe("BufferedStreamReader deadlines and cancelAndRelease", () => {
     );
     expect(dstAborted).toBe(true);
   });
+
+  it("safeCloseWriter and safeCancelReader handle close fallback, abortOnly, closeOnly, timeouts, and releaseLock errors", async () => {
+    const { safeCancelReader, safeCloseWriter } = await import("../src/net/net-utils.js");
+
+    const calls: string[] = [];
+    await safeCloseWriter(
+      {
+        close: async () => {
+          calls.push("close-fail");
+          throw new Error("boom");
+        },
+        abort: async () => {
+          calls.push("abort");
+        },
+        releaseLock: () => {
+          calls.push("release");
+        },
+      },
+      { timeoutMs: 200, label: "w1" }
+    );
+    expect(calls).toEqual(["close-fail", "abort", "release"]);
+
+    const abortCalls: string[] = [];
+    await safeCloseWriter(
+      {
+        close: async () => {
+          abortCalls.push("close");
+        },
+        abort: async () => {
+          abortCalls.push("abort");
+        },
+        releaseLock: () => {
+          abortCalls.push("release");
+          throw new Error("unlock-fail");
+        },
+      },
+      { abortOnly: true }
+    );
+    expect(abortCalls).toEqual(["abort", "release"]);
+
+    const closeOnlyCalls: string[] = [];
+    await safeCloseWriter(
+      {
+        close: async () => {
+          closeOnlyCalls.push("close");
+          throw new Error("close-err");
+        },
+        abort: async () => {
+          closeOnlyCalls.push("abort");
+        },
+        releaseLock: () => {
+          closeOnlyCalls.push("release");
+        },
+      },
+      { closeOnly: true }
+    );
+    expect(closeOnlyCalls).toEqual(["close", "release"]);
+
+    const readerCalls: string[] = [];
+    await safeCancelReader(
+      {
+        cancel: async () => {
+          readerCalls.push("cancel");
+          throw new Error("cancel-err");
+        },
+        releaseLock: () => {
+          readerCalls.push("release");
+          throw new Error("release-err");
+        },
+      },
+      { timeoutMs: 200, label: "r1" }
+    );
+    expect(readerCalls).toEqual(["cancel", "release"]);
+  });
 });

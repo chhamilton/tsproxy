@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadBuildConfig, readAppVersion } from "./lib/build-config.mjs";
+import { isValidChromeVersion, loadBuildConfig, readAppVersion } from "./lib/build-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -35,7 +35,7 @@ function parseArgs(argv) {
     }
   }
 
-  if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(version)) {
+  if (!isValidChromeVersion(version)) {
     throw new Error(
       "Usage: npm run release:bump -- <X.Y.Z> [--push] [--dry-run]"
     );

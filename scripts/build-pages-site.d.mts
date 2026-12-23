@@ -17,6 +17,20 @@ export function buildUpdateManifest(
   swbnReleases: SwbnReleaseEntry[],
   baseUrl: string
 ): UpdateManifest;
+export function renderLandingHtml(opts: {
+  repo: string;
+  prodConfig?: { extensionId?: string; iwaBundleId?: string; iwaOrigin?: string } | null;
+  latestRelease?: SwbnReleaseEntry | null;
+}): string;
+export function renderIwaHtml(opts: {
+  repo: string;
+  baseUrl: string;
+  manifestUrl: string;
+  prodConfig?: { extensionId?: string; iwaBundleId?: string; iwaOrigin?: string } | null;
+  latestRelease?: SwbnReleaseEntry | null;
+  manifest: UpdateManifest;
+}): string;
+export function renderPrivacyHtml(opts: { repo: string }): string;
 export function buildPagesSite(opts: {
   rootDir?: string;
   outDir: string;

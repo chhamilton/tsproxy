@@ -10,7 +10,6 @@ import {
 import { BufferedStreamReader } from "./buffered-reader.js";
 import {
   CORP_RELAY_MAX_DATA_CHUNK,
-  CORP_RELAY_TAG_DATA,
   CorpRelayHttpParseResult,
   buildCorpRelayJsonResponse,
   decodeCorpV4ClientPacket,
@@ -19,7 +18,7 @@ import {
   encodeCorpV4Data,
   parseCorpRelayHttpRequest,
 } from "./corp-relay-protocol.js";
-import { withTimeout } from "./net-utils.js";
+import { safeCancelReader, safeCloseWriter, withTimeout } from "./net-utils.js";
 import { BidirectionalStream, SocksDialer } from "./socks5.js";
 import {
   MAX_HTTP_HEADER_BYTES,
@@ -34,7 +33,6 @@ import {
 } from "./ws-framing.js";
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 function buildOptionsResponse(origin: string): Uint8Array {
   return textEncoder.encode(
@@ -289,36 +287,7 @@ export class CorpRelayV4Server {
     this.lastError = null;
     this.lastErrorAt = null;
 
-    if (prevReader) {
-      try {
-        await prevReader.cancel();
-      } catch {
-        // Ignore
-      }
-      try {
-        prevReader.releaseLock();
-      } catch {
-        // Ignore
-      }
-    }
-    if (prevAcceptDone) {
-      await prevAcceptDone.catch(() => {});
-    }
-    await Promise.allSettled(prevClosers.map((fn) => fn()));
-    for (const sock of prevSockets) {
-      try {
-        await sock.close();
-      } catch {
-        // Ignore
-      }
-    }
-    if (prevSrv) {
-      try {
-        await prevSrv.close();
-      } catch (err) {
-        console.warn("[tsproxy-ssh-relay] server close failed:", (err as Error)?.message ?? String(err));
-      }
-    }
+    await this.teardownListener(prevReader, prevAcceptDone, prevClosers, prevSockets, prevSrv);
 
     this.acceptDone = this.acceptLoop(newReadable, newSrv);
     this.onDiagnosticChange?.();
@@ -334,36 +303,37 @@ export class CorpRelayV4Server {
     this.acceptReader = null;
     const acceptDone = this.acceptDone;
     this.acceptDone = null;
+    const closers = [...this.activeClosers.values()];
+    this.activeClosers.clear();
+    const sockets = [...this.activeSockets];
+    this.activeSockets.clear();
 
+    await this.teardownListener(reader, acceptDone, closers, sockets, srv);
+    this.onDiagnosticChange?.();
+  }
+
+  private async teardownListener(
+    reader: ReadableStreamDefaultReader<TCPSocket> | null,
+    acceptDone: Promise<void> | null,
+    closers: Array<() => Promise<void>>,
+    sockets: Iterable<TCPSocket>,
+    srv: TCPServerSocket | null
+  ): Promise<void> {
     // Direct Sockets TCPServerSocket.close() fails while opened.readable is locked.
     if (reader) {
-      try {
-        await reader.cancel();
-      } catch {
-        // Ignore
-      }
-      try {
-        reader.releaseLock();
-      } catch {
-        // Ignore
-      }
+      await safeCancelReader(reader);
     }
     if (acceptDone) {
       await acceptDone.catch(() => {});
     }
-
-    const closers = [...this.activeClosers.values()];
-    this.activeClosers.clear();
     await Promise.allSettled(closers.map((fn) => fn()));
-
-    for (const sock of this.activeSockets) {
+    for (const sock of sockets) {
       try {
         await sock.close();
       } catch {
         // Ignore
       }
     }
-    this.activeSockets.clear();
     if (srv) {
       try {
         await srv.close();
@@ -371,7 +341,6 @@ export class CorpRelayV4Server {
         console.warn("[tsproxy-ssh-relay] server close failed:", (err as Error)?.message ?? String(err));
       }
     }
-    this.onDiagnosticChange?.();
   }
 
   private recordError(msg: string): void {
@@ -436,28 +405,11 @@ export class CorpRelayV4Server {
       if (clientWriter) {
         const w = clientWriter;
         clientWriter = null;
-        if (clean) {
-          try {
-            await withTimeout(w.close(), 1000, "SSH relay writer close");
-          } catch {
-            try {
-              await withTimeout(w.abort(), 1000, "SSH relay writer abort");
-            } catch {
-              // Ignore
-            }
-          }
-        } else {
-          try {
-            await withTimeout(w.abort(), 1000, "SSH relay writer abort");
-          } catch {
-            // Ignore
-          }
-        }
-        try {
-          w.releaseLock();
-        } catch {
-          // Ignore
-        }
+        await safeCloseWriter(w, {
+          timeoutMs: 1000,
+          label: "SSH relay writer",
+          abortOnly: !clean,
+        });
       }
       if (buffered) {
         const b = buffered;
@@ -472,30 +424,12 @@ export class CorpRelayV4Server {
       if (upstreamWriter) {
         const uw = upstreamWriter;
         upstreamWriter = null;
-        try {
-          await uw.abort();
-        } catch {
-          // Ignore
-        }
-        try {
-          uw.releaseLock();
-        } catch {
-          // Ignore
-        }
+        await safeCloseWriter(uw, { abortOnly: true });
       }
       if (upstreamReader) {
         const ur = upstreamReader;
         upstreamReader = null;
-        try {
-          await ur.cancel();
-        } catch {
-          // Ignore
-        }
-        try {
-          ur.releaseLock();
-        } catch {
-          // Ignore
-        }
+        await safeCancelReader(ur);
       }
       try {
         await upstream.close();
@@ -668,16 +602,7 @@ export class CorpRelayV4Server {
         } finally {
           if (upstreamWriter === localUpstreamWriter) {
             upstreamWriter = null;
-            try {
-              await localUpstreamWriter.close();
-            } catch {
-              // Ignore
-            }
-            try {
-              localUpstreamWriter.releaseLock();
-            } catch {
-              // Ignore
-            }
+            await safeCloseWriter(localUpstreamWriter, { closeOnly: true });
           }
         }
       })();
@@ -720,30 +645,12 @@ export class CorpRelayV4Server {
       if (upstreamReader) {
         const ur = upstreamReader;
         upstreamReader = null;
-        try {
-          await ur.cancel();
-        } catch {
-          // Ignore
-        }
-        try {
-          ur.releaseLock();
-        } catch {
-          // Ignore
-        }
+        await safeCancelReader(ur);
       }
       if (upstreamWriter) {
         const uw = upstreamWriter;
         upstreamWriter = null;
-        try {
-          await uw.close();
-        } catch {
-          // Ignore
-        }
-        try {
-          uw.releaseLock();
-        } catch {
-          // Ignore
-        }
+        await safeCloseWriter(uw, { closeOnly: true });
       }
       await Promise.allSettled([clientPump, upstreamPump]);
       await Promise.allSettled([closeUpstreamOnce(), closeClientOnce()]);

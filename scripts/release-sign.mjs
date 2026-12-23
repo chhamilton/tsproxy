@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPrivateKeyFromPem, signUnsignedWbn } from "../packages/iwa/scripts/sign-wbn.mjs";
-import { loadBuildConfig, readAppVersion } from "./lib/build-config.mjs";
+import { isValidChromeVersion, loadBuildConfig, readAppVersion } from "./lib/build-config.mjs";
 import { signZipToCrx3 } from "./lib/crx3.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -64,10 +64,66 @@ function stripDraftNotice(body) {
     .trim();
 }
 
+async function signAndVerifyArtifacts({
+  inputWbn,
+  outputSwbn,
+  inputCws,
+  outputCrx,
+  sumsPath,
+  swbnName,
+  cwsZipName,
+  cwsCrxName,
+  sumsName,
+  iwaKeyPath,
+  parsedIwaKey,
+  crxKeyPath,
+  skipCrx,
+  version,
+  updateManifestUrl,
+}) {
+  const signResult = await signUnsignedWbn({
+    inputPath: inputWbn,
+    outputPath: outputSwbn,
+    keyPath: iwaKeyPath,
+    parsedKey: parsedIwaKey,
+    expectedVersion: version,
+    expectedUpdateManifestUrl: updateManifestUrl,
+  });
+
+  const sumsLines = [`${signResult.sha256}  ${swbnName}`];
+  sumsLines.push(`${sha256File(inputCws)}  ${cwsZipName}`);
+
+  let crxResult = null;
+  if (!skipCrx) {
+    crxResult = await signZipToCrx3({
+      zipPath: inputCws,
+      outputPath: outputCrx,
+      keyPath: crxKeyPath,
+    });
+    sumsLines.push(`${crxResult.sha256}  ${cwsCrxName}`);
+  }
+
+  fs.writeFileSync(sumsPath, `${sumsLines.join("\n")}\n`, "utf-8");
+
+  const mb = (signResult.byteLength / (1024 * 1024)).toFixed(2);
+  console.log(`Signed & verified ${swbnName} (${mb} MB, ${signResult.exchangeCount} exchanges)`);
+  console.log(`  Bundle ID:  ${signResult.bundleIdStr}`);
+  console.log(`  Update URL: ${signResult.updateManifestUrl}`);
+  if (crxResult) {
+    console.log(
+      `Signed & verified ${cwsCrxName} (${(crxResult.byteLength / 1024).toFixed(1)} KB, crx_id ${crxResult.crxIdHex})`
+    );
+  }
+  console.log(`  ${sumsName}:`);
+  for (const line of sumsLines) console.log(`    ${line}`);
+
+  return { signResult, crxResult };
+}
+
 async function main() {
   const { tagArg, localMode, force, dryRun, skipCrx } = parseArgs(process.argv.slice(2));
   const rawVersion = tagArg ? tagArg.replace(/^v/, "") : readAppVersion(rootDir);
-  if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(rawVersion)) {
+  if (!isValidChromeVersion(rawVersion)) {
     throw new Error(`Invalid release tag/version "${tagArg}"; expected vX.Y.Z`);
   }
   const version = rawVersion;
@@ -129,44 +185,31 @@ async function main() {
     try {
       const stagedCws = path.join(tmpDir, cwsZipName);
       fs.copyFileSync(localCws, stagedCws);
+      const sumsPath = path.join(rootDir, "packages/iwa/dist", sumsName);
 
-      const signResult = await signUnsignedWbn({
-        inputPath: localWbn,
-        outputPath: localSwbnOut,
-        keyPath: iwaKeyPath,
-        parsedKey: parsedIwaKey,
-        expectedVersion: version,
-        expectedUpdateManifestUrl: prodCfg.updateManifestUrl,
+      const { crxResult } = await signAndVerifyArtifacts({
+        inputWbn: localWbn,
+        outputSwbn: localSwbnOut,
+        inputCws: stagedCws,
+        outputCrx: localCrxOut,
+        sumsPath,
+        swbnName,
+        cwsZipName,
+        cwsCrxName,
+        sumsName,
+        iwaKeyPath,
+        parsedIwaKey,
+        crxKeyPath,
+        skipCrx,
+        version,
+        updateManifestUrl: prodCfg.updateManifestUrl,
       });
 
-      const sumsLines = [`${signResult.sha256}  ${swbnName}`];
-      const cwsSha = sha256File(stagedCws);
-      sumsLines.push(`${cwsSha}  ${cwsZipName}`);
-
       const uploadAssets = [localSwbnOut, stagedCws];
-      let crxResult = null;
-      if (!skipCrx) {
-        crxResult = await signZipToCrx3({
-          zipPath: stagedCws,
-          outputPath: localCrxOut,
-          keyPath: crxKeyPath,
-        });
-        sumsLines.push(`${crxResult.sha256}  ${cwsCrxName}`);
+      if (crxResult) {
         uploadAssets.push(localCrxOut);
       }
-
-      const sumsPath = path.join(rootDir, "packages/iwa/dist", sumsName);
-      fs.writeFileSync(sumsPath, `${sumsLines.join("\n")}\n`, "utf-8");
       uploadAssets.push(sumsPath);
-
-      const mb = (signResult.byteLength / (1024 * 1024)).toFixed(2);
-      console.log(`Signed & verified ${swbnName} (${mb} MB, ${signResult.exchangeCount} exchanges)`);
-      console.log(`  Bundle ID: ${signResult.bundleIdStr}`);
-      if (crxResult) {
-        console.log(`Signed & verified ${cwsCrxName} (${(crxResult.byteLength / 1024).toFixed(1)} KB, crx_id ${crxResult.crxIdHex})`);
-      }
-      console.log(`  ${sumsName}:`);
-      for (const line of sumsLines) console.log(`    ${line}`);
 
       if (dryRun) {
         console.log(`[dry-run] Would create/publish GitHub Release ${tag} with ${uploadAssets.map((p) => path.basename(p)).join(", ")}`);
@@ -258,32 +301,28 @@ async function main() {
     const outputCrx = path.join(tmpDir, cwsCrxName);
     const sumsPath = path.join(tmpDir, sumsName);
 
-    const signResult = await signUnsignedWbn({
-      inputPath: inputWbn,
-      outputPath: outputSwbn,
-      keyPath: iwaKeyPath,
-      parsedKey: parsedIwaKey,
-      expectedVersion: version,
-      expectedUpdateManifestUrl: prodCfg.updateManifestUrl,
+    const { crxResult } = await signAndVerifyArtifacts({
+      inputWbn,
+      outputSwbn,
+      inputCws,
+      outputCrx,
+      sumsPath,
+      swbnName,
+      cwsZipName,
+      cwsCrxName,
+      sumsName,
+      iwaKeyPath,
+      parsedIwaKey,
+      crxKeyPath,
+      skipCrx,
+      version,
+      updateManifestUrl: prodCfg.updateManifestUrl,
     });
 
-    const sumsLines = [`${signResult.sha256}  ${swbnName}`];
-    const cwsSha = sha256File(inputCws);
-    sumsLines.push(`${cwsSha}  ${cwsZipName}`);
-
     const uploadAssets = [outputSwbn];
-    let crxResult = null;
-    if (!skipCrx) {
-      crxResult = await signZipToCrx3({
-        zipPath: inputCws,
-        outputPath: outputCrx,
-        keyPath: crxKeyPath,
-      });
-      sumsLines.push(`${crxResult.sha256}  ${cwsCrxName}`);
+    if (crxResult) {
       uploadAssets.push(outputCrx);
     }
-
-    fs.writeFileSync(sumsPath, `${sumsLines.join("\n")}\n`, "utf-8");
     uploadAssets.push(sumsPath);
 
     // Save verified local copies for offline inspection / direct CWS upload
@@ -293,16 +332,6 @@ async function main() {
       fs.mkdirSync(path.dirname(localCrxOut), { recursive: true });
       fs.copyFileSync(outputCrx, localCrxOut);
     }
-
-    const mb = (signResult.byteLength / (1024 * 1024)).toFixed(2);
-    console.log(`Signed & verified ${swbnName} (${mb} MB, ${signResult.exchangeCount} exchanges)`);
-    console.log(`  Bundle ID:  ${signResult.bundleIdStr}`);
-    console.log(`  Update URL: ${signResult.updateManifestUrl}`);
-    if (crxResult) {
-      console.log(`Signed & verified ${cwsCrxName} (${(crxResult.byteLength / 1024).toFixed(1)} KB, crx_id ${crxResult.crxIdHex})`);
-    }
-    console.log(`  ${sumsName}:`);
-    for (const line of sumsLines) console.log(`    ${line}`);
 
     if (dryRun) {
       console.log(

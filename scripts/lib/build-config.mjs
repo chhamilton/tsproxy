@@ -12,13 +12,17 @@ export function isValidExtensionId(val) {
   return typeof val === "string" && /^[a-p]{32}$/.test(val);
 }
 
+export function isValidChromeVersion(val) {
+  return typeof val === "string" && /^\d+\.\d+\.\d+(\.\d+)?$/.test(val);
+}
+
 export function isValidHttpsUrl(val) {
   if (typeof val !== "string" || !val.trim()) {
     return false;
   }
   try {
     const u = new URL(val);
-    return u.protocol === "https:";
+    return u.protocol === "https:" && u.hostname.length > 0;
   } catch {
     return false;
   }
@@ -27,7 +31,7 @@ export function isValidHttpsUrl(val) {
 export function readAppVersion(rootDir) {
   const versionPath = path.join(rootDir, "VERSION");
   const version = fs.readFileSync(versionPath, "utf-8").trim();
-  if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(version)) {
+  if (!isValidChromeVersion(version)) {
     throw new Error(
       `Invalid VERSION "${version}" in ${versionPath}; expected Chrome numeric format X.Y.Z`
     );

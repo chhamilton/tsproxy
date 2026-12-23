@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net"
 	"net/netip"
 	"strings"
@@ -33,9 +32,6 @@ import (
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/netstack"
 )
-
-// AppVersion is stamped at build time via -ldflags "-X main.AppVersion=...".
-var AppVersion = "0.0.0-dev"
 
 var configuredHostname atomic.Pointer[string]
 
@@ -63,12 +59,14 @@ var bufPool = sync.Pool{
 	},
 }
 
+func rejectPromise(msg string) js.Value {
+	return js.Global().Get("Promise").Call("reject", msg)
+}
+
 func main() {
 	js.Global().Set("__tsproxyCreateEngine", js.FuncOf(func(this js.Value, args []js.Value) any {
 		if len(args) != 1 {
-			return makePromise(func() (any, error) {
-				return nil, errors.New("Usage: __tsproxyCreateEngine(config)")
-			})
+			return rejectPromise("Usage: __tsproxyCreateEngine(config)")
 		}
 		cfg := args[0]
 		return makePromise(func() (any, error) {
@@ -149,12 +147,26 @@ func makePromiseWithPanic(onPanic func(string), f func() (any, error)) js.Value 
 	return js.Global().Get("Promise").New(handler)
 }
 
+func (e *wasmEngine) notifyPanic(msg string) {
+	if fn := e.callbacks.Get("onPanic"); fn.Type() == js.TypeFunction {
+		fn.Invoke(msg)
+	}
+}
+
 func (e *wasmEngine) makePromise(f func() (any, error)) js.Value {
-	return makePromiseWithPanic(func(msg string) {
-		if fn := e.callbacks.Get("onPanic"); fn.Type() == js.TypeFunction {
-			fn.Invoke(msg)
-		}
-	}, f)
+	return makePromiseWithPanic(e.notifyPanic, f)
+}
+
+func (e *wasmEngine) setWantRunning(want bool) error {
+	e.waitStarted()
+	_, err := e.lb.EditPrefs(&ipn.MaskedPrefs{
+		Prefs:          ipn.Prefs{WantRunning: want},
+		WantRunningSet: true,
+	})
+	if err == nil {
+		e.triggerStatusPush()
+	}
+	return err
 }
 
 func (e *wasmEngine) waitStarted() {
@@ -363,9 +375,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	lb.SetNotifyCallback(func(n ipn.Notify) {
 		defer func() {
 			if r := recover(); r != nil {
-				if fn := jsCallbacks.Get("onPanic"); fn.Type() == js.TypeFunction {
-					fn.Invoke(fmt.Sprint(r))
-				}
+				engine.notifyPanic(fmt.Sprint(r))
 			}
 		}()
 
@@ -414,28 +424,12 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	methods := map[string]js.Func{
 		"up": js.FuncOf(func(this js.Value, args []js.Value) any {
 			return engine.makePromise(func() (any, error) {
-				engine.waitStarted()
-				_, err := engine.lb.EditPrefs(&ipn.MaskedPrefs{
-					Prefs:          ipn.Prefs{WantRunning: true},
-					WantRunningSet: true,
-				})
-				if err == nil {
-					engine.triggerStatusPush()
-				}
-				return nil, err
+				return nil, engine.setWantRunning(true)
 			})
 		}),
 		"down": js.FuncOf(func(this js.Value, args []js.Value) any {
 			return engine.makePromise(func() (any, error) {
-				engine.waitStarted()
-				_, err := engine.lb.EditPrefs(&ipn.MaskedPrefs{
-					Prefs:          ipn.Prefs{WantRunning: false},
-					WantRunningSet: true,
-				})
-				if err == nil {
-					engine.triggerStatusPush()
-				}
-				return nil, err
+				return nil, engine.setWantRunning(false)
 			})
 		}),
 		"login": js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -459,11 +453,6 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 					}); err != nil {
 						return nil, err
 					}
-					if err := engine.lb.StartLoginInteractive(context.Background()); err != nil {
-						return nil, err
-					}
-					engine.triggerStatusPush()
-					return nil, nil
 				}
 				if err := engine.lb.StartLoginInteractive(context.Background()); err != nil {
 					return nil, err
@@ -502,9 +491,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 		}),
 		"setPrefs": js.FuncOf(func(this js.Value, args []js.Value) any {
 			if len(args) != 1 || args[0].Type() != js.TypeString {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("setPrefs requires JSON string")
-				})
+				return rejectPromise("setPrefs requires JSON string")
 			}
 			rawJson := args[0].String()
 			return engine.makePromise(func() (any, error) {
@@ -535,9 +522,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 		}),
 		"ping": js.FuncOf(func(this js.Value, args []js.Value) any {
 			if len(args) != 1 || args[0].Type() != js.TypeString {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("ping requires peerId string")
-				})
+				return rejectPromise("ping requires peerId string")
 			}
 			peerID := args[0].String()
 			return engine.makePromise(func() (any, error) {
@@ -546,18 +531,14 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 		}),
 		"dial": js.FuncOf(func(this js.Value, args []js.Value) any {
 			if len(args) != 2 || args[0].Type() != js.TypeString || args[1].Type() != js.TypeNumber {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("dial requires (host: string, port: number)")
-				})
+				return rejectPromise("dial requires (host: string, port: number)")
 			}
 			host := args[0].String()
-			portFloat := args[1].Float()
-			if math.IsNaN(portFloat) || math.IsInf(portFloat, 0) || math.Trunc(portFloat) != portFloat || portFloat < 1 || portFloat > 65535 {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("dial port must be an integer between 1 and 65535")
-				})
+			portVal, ok := parseJSIntRange(args[1], 1, 65535)
+			if !ok {
+				return rejectPromise("dial port must be an integer between 1 and 65535")
 			}
-			port := int(portFloat)
+			port := int(portVal)
 			return engine.makePromise(func() (any, error) {
 				id, err := engine.dial(host, port)
 				if err != nil {
@@ -568,21 +549,16 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 		}),
 		"connRead": js.FuncOf(func(this js.Value, args []js.Value) any {
 			if len(args) < 1 {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("connRead requires (connId, maxBytes)")
-				})
+				return rejectPromise("connRead requires (connId, maxBytes)")
 			}
 			connID, ok := parseConnID(args[0])
 			if !ok {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("invalid connId")
-				})
+				return rejectPromise("invalid connId")
 			}
 			maxBytes := 32768
-			if len(args) >= 2 && args[1].Type() == js.TypeNumber {
-				mbFloat := args[1].Float()
-				if !math.IsNaN(mbFloat) && !math.IsInf(mbFloat, 0) && mbFloat >= 1 && mbFloat <= maxReadChunkSize && math.Trunc(mbFloat) == mbFloat {
-					maxBytes = int(mbFloat)
+			if len(args) >= 2 {
+				if mb, ok := parseJSIntRange(args[1], 1, maxReadChunkSize); ok {
+					maxBytes = int(mb)
 				}
 			}
 			return engine.makePromise(func() (any, error) {
@@ -591,21 +567,15 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 		}),
 		"connWrite": js.FuncOf(func(this js.Value, args []js.Value) any {
 			if len(args) != 2 {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("connWrite requires (connId, uint8Array)")
-				})
+				return rejectPromise("connWrite requires (connId, uint8Array)")
 			}
 			connID, ok := parseConnID(args[0])
 			if !ok {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("invalid connId")
-				})
+				return rejectPromise("invalid connId")
 			}
 			arr := args[1]
-			if arr.Type() != js.TypeObject || arr.IsNull() || arr.Get("byteLength").Type() != js.TypeNumber {
-				return engine.makePromise(func() (any, error) {
-					return nil, errors.New("connWrite requires Uint8Array")
-				})
+			if arr.Type() != js.TypeObject || arr.IsNull() {
+				return rejectPromise("connWrite requires Uint8Array")
 			}
 			return engine.makePromise(func() (any, error) {
 				return engine.connWrite(connID, arr)

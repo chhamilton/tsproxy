@@ -474,8 +474,8 @@ body {
 
 .chip-pq {
   color: var(--ok);
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(34, 197, 94, 0.35);
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
 }
 
 .chip-warn {
@@ -497,7 +497,7 @@ body {
 .dot-err { background: var(--danger); }
 .dot-off { background: var(--dot-off); }
 
-.input, .textarea {
+.input {
   width: 100%;
   background: var(--bg);
   color: var(--text);
@@ -508,7 +508,7 @@ body {
   font-family: inherit;
 }
 
-.input::placeholder, .textarea::placeholder {
+.input::placeholder {
   color: var(--muted);
   opacity: 0.6;
 }

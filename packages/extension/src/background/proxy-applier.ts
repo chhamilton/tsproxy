@@ -32,7 +32,7 @@ function proxyClear(details: chrome.types.ChromeSettingClearDetails): Promise<vo
   });
 }
 
-export type ActionIndicatorIcon =
+type ActionIndicatorIcon =
   | "default"
   | "direct"
   | "tailnet"
@@ -83,6 +83,19 @@ export class ProxyApplier {
     this.lastAppliedProxyKey = proxyKey;
   }
 
+  private applyPac(pac: string, force: boolean, onAttempt: () => void): Promise<void> {
+    return this.applyProxyIfChanged(
+      `pac:${pac}`,
+      force,
+      () =>
+        proxySet({
+          value: { mode: "pac_script", pacScript: { data: pac } },
+          scope: "regular",
+        }),
+      onAttempt
+    );
+  }
+
   async apply(input: ProxyApplyInput): Promise<ProxyApplyResult> {
     const { mode, failClosedAlert, preflight, activeEngine, allEngines, runningEngines } = input;
     const force = Boolean(input.force);
@@ -99,16 +112,7 @@ export class ProxyApplier {
           allEngines,
         });
         if (preflight.proxyApiAvailable && preflight.hasProxyPermission) {
-          await this.applyProxyIfChanged(
-            `pac:${pac}`,
-            force,
-            () =>
-              proxySet({
-                value: { mode: "pac_script", pacScript: { data: pac } },
-                scope: "regular",
-              }),
-            markAttempt
-          );
+          await this.applyPac(pac, force, markAttempt);
         }
         await this.updateActionIndicator(
           "alert",
@@ -148,16 +152,7 @@ export class ProxyApplier {
         this.combinedConflicts = [];
         if (activeEngine && isValidPort(activeEngine.socksPort)) {
           const pac = generatePacScript({ mode: "tailnet", activeEngine });
-          await this.applyProxyIfChanged(
-            `pac:${pac}`,
-            force,
-            () =>
-              proxySet({
-                value: { mode: "pac_script", pacScript: { data: pac } },
-                scope: "regular",
-              }),
-            markAttempt
-          );
+          await this.applyPac(pac, force, markAttempt);
         }
         const isOffline = Boolean(activeEngine?.networkOffline);
         await this.updateActionIndicator(
@@ -172,16 +167,7 @@ export class ProxyApplier {
         this.combinedConflicts = analysis.conflicts;
         if (runningEngines.length > 0) {
           const pac = generatePacScript({ mode: "combined", allEngines: runningEngines });
-          await this.applyProxyIfChanged(
-            `pac:${pac}`,
-            force,
-            () =>
-              proxySet({
-                value: { mode: "pac_script", pacScript: { data: pac } },
-                scope: "regular",
-              }),
-            markAttempt
-          );
+          await this.applyPac(pac, force, markAttempt);
         }
         const isOffline =
           runningEngines.length > 0 && runningEngines.every((e) => Boolean(e.networkOffline));
@@ -200,16 +186,7 @@ export class ProxyApplier {
         this.combinedConflicts = [];
         if (activeEngine && isValidPort(activeEngine.socksPort) && activeEngine.activeExitNode) {
           const pac = generatePacScript({ mode: "exit_node", activeEngine });
-          await this.applyProxyIfChanged(
-            `pac:${pac}`,
-            force,
-            () =>
-              proxySet({
-                value: { mode: "pac_script", pacScript: { data: pac } },
-                scope: "regular",
-              }),
-            markAttempt
-          );
+          await this.applyPac(pac, force, markAttempt);
         }
         const isOffline = Boolean(activeEngine?.networkOffline);
         const baseTitle = `TsProxy: Exit Node (${activeEngine?.activeExitNode?.label ?? "None"})`;
