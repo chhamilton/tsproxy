@@ -295,6 +295,7 @@ export class LocalPortTransport {
     this.port = null;
     this.status = null;
     this.windowId = null;
+    this.tabId = null;
     this.intentionalShutdown = false;
     try {
       oldPort?.disconnect();

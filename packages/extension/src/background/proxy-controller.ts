@@ -312,7 +312,9 @@ export class ProxyController {
 
   async handleCommand(cmd: PopupCommand): Promise<unknown> {
     await this.readyPromise;
-    this.lastError = null;
+    if (cmd.type !== "popup.getState") {
+      this.lastError = null;
+    }
 
     switch (cmd.type) {
       case "popup.getState": {
@@ -1174,6 +1176,7 @@ export class ProxyController {
       return;
     }
 
+    this.pendingTailnetAutoSwitch = false;
     this.config.proxyMode = mode;
     await this.saveConfig();
     await this.clearFailClosedAlert();

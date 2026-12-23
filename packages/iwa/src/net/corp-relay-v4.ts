@@ -67,7 +67,9 @@ function buildHttpErrorResponse(status: number, reason: string, origin?: string)
               ? "Gone"
               : status === 431
                 ? "Request Header Fields Too Large"
-                : "Error";
+                : status === 503
+                  ? "Service Unavailable"
+                  : "Error";
   const body = `${reason}\n`;
   const bodyBytes = textEncoder.encode(body);
   const lines = [

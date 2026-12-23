@@ -515,10 +515,16 @@ function legacyExecCopy(text: string): boolean {
   return ok;
 }
 
+let copyFeedbackTimer: number | null = null;
+
 function showCopyFeedback(msg: string, isError = false): void {
   ui.copyFeedback.textContent = msg;
   ui.copyFeedback.style.color = isError ? "var(--err)" : "var(--ok)";
-  window.setTimeout(() => {
+  if (copyFeedbackTimer !== null) {
+    clearTimeout(copyFeedbackTimer);
+  }
+  copyFeedbackTimer = window.setTimeout(() => {
+    copyFeedbackTimer = null;
     if (ui.copyFeedback.textContent === msg) {
       ui.copyFeedback.textContent = "";
     }
@@ -589,15 +595,21 @@ ui.newKeyBtn.addEventListener("click", () => {
 ui.permActionBtn.addEventListener("click", () => {
   const perm = latestStatus?.udpDiag?.localNetworkPermission ?? "unknown";
   if (perm === "denied") {
-    ui.permActionBtn.disabled = true;
-    ui.permActionBtn.textContent = "Checking…";
-    void queryLocalNetworkPermissionState()
-      .then((state) => {
+    if (permissionPromptInFlight) {
+      return;
+    }
+    const attempt = (async () => {
+      try {
+        const state = await queryLocalNetworkPermissionState();
         engineWorker?.postMessage({ type: "local-network-permission", state });
-      })
-      .finally(() => {
+        return state;
+      } finally {
+        permissionPromptInFlight = null;
         renderPermissionCallout();
-      });
+      }
+    })();
+    permissionPromptInFlight = attempt;
+    renderPermissionCallout();
     return;
   }
   void triggerLocalNetworkPermissionPrompt(true);

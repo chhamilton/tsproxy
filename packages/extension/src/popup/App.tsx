@@ -166,7 +166,6 @@ export function App() {
     try {
       const next = await sendCommand<ExtensionStateSnapshot>({ type: "proxy.setMode", mode });
       setSnapshot(next);
-      if (next.lastError) setErrorMsg(next.lastError);
     } catch (err) {
       setErrorMsg((err as Error).message);
     }

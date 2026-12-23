@@ -6,8 +6,8 @@
   "scripts": {
     "build:wasm": "node ../../scripts/prepare-tailscale.mjs && cd ../iwa-wasm && go run ./cmd/build-wasm",
     "build:dev": "npm run build:wasm && vite build && node scripts/pack-swbn.mjs",
-    "build:prod:unsigned": "npm run build:wasm && TSPROXY_ENV=prod vite build && TSPROXY_ENV=prod node scripts/pack-swbn.mjs --unsigned",
-    "build:prod": "npm run build:wasm && TSPROXY_ENV=prod vite build && TSPROXY_ENV=prod node scripts/pack-swbn.mjs",
+    "build:prod:unsigned": "TSPROXY_ENV=prod npm run build:wasm && TSPROXY_ENV=prod vite build && TSPROXY_ENV=prod node scripts/pack-swbn.mjs --unsigned",
+    "build:prod": "TSPROXY_ENV=prod npm run build:wasm && TSPROXY_ENV=prod vite build && TSPROXY_ENV=prod node scripts/pack-swbn.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

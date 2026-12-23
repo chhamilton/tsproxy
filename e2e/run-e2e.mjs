@@ -39,7 +39,12 @@ function buildHarnessBinary() {
     ["build", "-tags", "ts_omit_logtail", "-o", outPath, "./cmd/e2e-harness"],
     {
       cwd: path.join(rootDir, "packages/iwa-wasm"),
-      env: { ...process.env, CGO_ENABLED: "0", GOOS: "linux", GOARCH: "amd64" },
+      env: {
+        ...process.env,
+        CGO_ENABLED: "0",
+        GOOS: "linux",
+        GOARCH: process.arch === "arm64" ? "arm64" : "amd64",
+      },
       stdio: "inherit",
     }
   );

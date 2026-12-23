@@ -634,7 +634,6 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   postInbound({ type: "ANNOUNCE", status: buildStatus() });
 
   wasmReadyPromise = startWasmEngineInstance(st.prefs);
-  networkRecovery.start();
 
   lastHeartbeatIntervalWall = Date.now();
   if (clockSab) {
@@ -843,6 +842,9 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
       case "control.ping": {
         result = { ts: Date.now(), clockStats: readClockStats() };
         break;
+      }
+      default: {
+        throw new Error(`Unsupported RPC method: ${String((req as { method?: unknown }).method)}`);
       }
     }
     postInbound({ type: "RPC_RESPONSE", reqId: req.reqId, ok: true, result, source });

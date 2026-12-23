@@ -186,6 +186,8 @@ type wasmEngine struct {
 
 	statusTrigger chan struct{}
 	startDone     chan struct{}
+	stopCtx       context.Context
+	stopCancel    context.CancelFunc
 	stopCh        chan struct{}
 	stopOnce      sync.Once
 
@@ -245,7 +247,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	if jsUdp := jsCfg.Get("udpBridge"); jsUdp.Type() == js.TypeObject && !jsUdp.IsNull() {
 		udpListener = newJSPacketListener(jsUdp)
 		udpListener.registerInterfaces()
-		_, _ = udpListener.refreshLocalInterfaces(initPrefs.ControlURL)
+		_, _ = udpListener.refreshLocalInterfaces(context.Background(), initPrefs.ControlURL)
 		packetLn = udpListener
 		logf("Direct Sockets UDPSocket bridge enabled")
 	} else {
@@ -342,6 +344,7 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 	if m, ok := sys.NetMon.GetOK(); ok {
 		nm = m
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	engine := &wasmEngine{
 		lb:            lb,
 		dialer:        dialer,
@@ -351,6 +354,8 @@ func createWasmEngine(jsCfg js.Value) (map[string]any, error) {
 		callbacks:     jsCallbacks,
 		statusTrigger: make(chan struct{}, 1),
 		startDone:     make(chan struct{}),
+		stopCtx:       stopCtx,
+		stopCancel:    stopCancel,
 		stopCh:        make(chan struct{}),
 		conns:         make(map[uint64]net.Conn),
 	}
@@ -694,6 +699,7 @@ func (e *wasmEngine) applyPrefs(in wasmPrefsInput) error {
 func (e *wasmEngine) shutdown() {
 	e.stopOnce.Do(func() {
 		close(e.stopCh)
+		e.stopCancel()
 
 		e.connMu.Lock()
 		e.closed = true

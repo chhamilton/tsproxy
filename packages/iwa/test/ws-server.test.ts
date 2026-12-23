@@ -1325,4 +1325,61 @@ describe("ReadonlyWsServer end-to-end handshake & encryption", () => {
       }
     }
   });
+
+  it("closes TCPServerSocket if fallback opened resolves without localPort", async () => {
+    const origServer = (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+    let fallbackClosed = false;
+    (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = class {
+      opened: Promise<TCPServerSocketOpenInfo>;
+      constructor(_host: string, opts?: { localPort?: number }) {
+        if (opts?.localPort) {
+          this.opened = Promise.reject(new Error("port in use"));
+        } else {
+          this.opened = Promise.resolve({
+            readable: new ReadableStream<TCPSocket>({ start() {} }),
+            localPort: 0,
+          });
+        }
+      }
+      async close() {
+        fallbackClosed = true;
+      }
+    };
+    try {
+      const srv = new ReadonlyWsServer(
+        extId,
+        () => instanceId,
+        () => ({
+          instanceId,
+          label: "Host",
+          engineMode: "tailscale",
+          backendState: "Running",
+          controlUrl: "https://controlplane.tailscale.com",
+          magicDnsSuffix: "tail.ts.net",
+          searchDomains: [],
+          derpHosts: [],
+          socksPort: 41234,
+          controlPort: 61888,
+          selfNode: null,
+          peers: [],
+          acceptedSubnets: [],
+          activeExitNode: null,
+          prefs: defaultTailscalePrefs(),
+        }),
+        {
+          authenticateClient: async () => ({ ok: true, secretBytes }),
+          onClientConnected: vi.fn(),
+          onClientDisconnected: vi.fn(),
+        }
+      );
+      await expect(srv.start(61888, { allowFallback: true })).rejects.toThrow(/without localPort/);
+      expect(fallbackClosed).toBe(true);
+    } finally {
+      if (origServer === undefined) {
+        delete (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket;
+      } else {
+        (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = origServer;
+      }
+    }
+  });
 });

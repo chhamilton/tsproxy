@@ -31,10 +31,14 @@ export function SharingTab({
   const rawInvite = localStatus?.pendingInvite ?? null;
 
   useEffect(() => {
-    if (!rawInvite) return;
+    if (!rawInvite || Date.now() >= rawInvite.expiresAt) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => {
-      setNowMs(Date.now());
+      const now = Date.now();
+      setNowMs(now);
+      if (now >= rawInvite.expiresAt) {
+        clearInterval(id);
+      }
     }, 1000);
     return () => clearInterval(id);
   }, [rawInvite?.seq, rawInvite?.expiresAt]);

@@ -340,14 +340,13 @@ func (e *wasmEngine) needsTransportRecovery() bool {
 }
 
 func (e *wasmEngine) refreshNetwork(reason string, forceReset bool) (string, error) {
+	e.waitStarted()
 	e.refreshMu.Lock()
 	defer e.refreshMu.Unlock()
 
-	select {
-	case <-e.stopCh:
+	if e.stopCtx.Err() != nil {
 		raw, _ := json.Marshal(wasmRefreshResult{})
 		return string(raw), nil
-	default:
 	}
 
 	prefs := e.lb.Prefs()
@@ -362,7 +361,12 @@ func (e *wasmEngine) refreshNetwork(reason string, forceReset bool) (string, err
 	if reason == "offline" {
 		hasIP = false
 	} else if e.udpListener != nil {
-		changed, hasIP = e.udpListener.refreshLocalInterfaces(ctrlURL)
+		changed, hasIP = e.udpListener.refreshLocalInterfaces(e.stopCtx, ctrlURL)
+	}
+
+	if e.stopCtx.Err() != nil {
+		raw, _ := json.Marshal(wasmRefreshResult{})
+		return string(raw), nil
 	}
 
 	if e.netMon != nil && (changed || forceReset || reason == "online" || reason == "offline") {

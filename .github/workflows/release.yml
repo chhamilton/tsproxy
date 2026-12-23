@@ -71,11 +71,12 @@ jobs:
       - name: Prepare pinned Tailscale source and patches
         run: npm run prepare:tailscale
 
-      - name: Go vet (wasm and host tools)
+      - name: Go vet and unit tests
         working-directory: packages/iwa-wasm
         run: |
           GOOS=js GOARCH=wasm go vet ./cmd/tsproxy-wasm
-          go vet ./cmd/build-wasm ./cmd/e2e-harness
+          go vet ./cmd/build-wasm ./cmd/e2e-harness ./cmd/tsproxy-wasm
+          go test -v ./cmd/tsproxy-wasm
 
       - name: Build shared package
         run: npm run build -w @tsproxy/shared

@@ -2101,4 +2101,70 @@ describe("ProxyController lifecycle hardening", () => {
     await flush();
     expect(controller.getSnapshot().lastError).toContain("up RPC failed");
   });
+
+  it("preserves lastError across popup.getState and clears pendingTailnetAutoSwitch on combined mode", async () => {
+    const env = createControllerEnv({
+      proxyMode: "default",
+      failSafeMode: "fail_closed",
+      theme: "system",
+      activeEngineId: "local-inst-1",
+      localEngineId: "local-inst-1",
+      localEngineLabel: "Local Engine",
+      localEngineDesiredRunning: true,
+      profileLabel: "Primary",
+      remoteEngines: {
+        "remote-1": {
+          id: "remote-1",
+          uri: "tsproxy://v2/test",
+          instanceId: "remote-1",
+          label: "Remote Engine",
+          port: 61420,
+          secretB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          clientId: "client-1",
+          addedAt: 1,
+        },
+      },
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+    env.chromeMock.windows.create.mockRejectedValue(new Error("launch denied"));
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+
+    // Force a lastError via a failed proxy.setMode while local is disconnected
+    await controller.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    expect(controller.getSnapshot().lastError).toContain("launch denied");
+
+    // popup.getState must NOT erase lastError
+    await controller.handleCommand({ type: "popup.getState" });
+    expect(controller.getSnapshot().lastError).toContain("launch denied");
+
+    // ui.clearError explicitly clears it
+    await controller.handleCommand({ type: "ui.clearError" });
+    expect(controller.getSnapshot().lastError).toBeNull();
+
+    // Trigger pendingTailnetAutoSwitch, then switch to combined via a running remote engine
+    env.chromeMock.windows.create.mockResolvedValue({ id: 99 });
+    await controller.handleCommand({ type: "proxy.setMode", mode: "tailnet" });
+    const remoteStatus = makeStatus({
+      instanceId: "remote-1",
+      backendState: "Running",
+      socksPort: 41299,
+    });
+    const remoteTransport = controller["remoteTransports"].get("remote-1")!;
+    remoteTransport.isConnected = () => true;
+    remoteTransport.getStatus = () => remoteStatus;
+    await controller["handleRemoteStatusUpdate"]("remote-1", remoteStatus);
+    await controller.handleCommand({ type: "proxy.setMode", mode: "combined" });
+    expect(controller.getSnapshot().proxyMode).toBe("combined");
+
+    // Subsequent local ANNOUNCE(Running) must NOT overwrite combined back to tailnet
+    const iwa = env.connectLocalIwa(99);
+    iwa.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({ instanceId: "local-inst-1", backendState: "Running", socksPort: 41234 }),
+    });
+    await flush();
+    expect(controller.getSnapshot().proxyMode).toBe("combined");
+  });
 });

@@ -1754,4 +1754,79 @@ describe("Popup utilities and Preact components", () => {
       }
     }
   });
+
+  it("App clears displayed proxy.setMode error when snapshot.lastError clears, and SharingTab stops invite interval after expiry", async () => {
+    vi.useFakeTimers();
+    try {
+      const clearSpy = vi.spyOn(window, "clearInterval");
+      const now = Date.now();
+      const baseSnap = makeSnapshot({
+        engines: [
+          {
+            id: "local-1",
+            label: "Local",
+            role: "admin",
+            connected: true,
+            status: makeStatus({
+              pendingInvite: {
+                seq: 1,
+                uri: "tsproxy://v2/invite",
+                createdAt: now - 1000,
+                expiresAt: now + 1500,
+              },
+            }),
+          },
+        ],
+      });
+      let currentSnap = baseSnap;
+      installChromeMock(baseSnap);
+      (globalThis as { chrome: { runtime: { sendMessage: unknown } } }).chrome.runtime.sendMessage =
+        vi.fn(async (msg: unknown) => {
+          const raw = msg as { type?: string };
+          if (raw.type === "proxy.setMode") {
+            currentSnap = { ...baseSnap, lastError: "Mode switch blocked" };
+            return { ok: true, data: currentSnap };
+          }
+          if (raw.type === "ui.clearError") {
+            currentSnap = { ...baseSnap, lastError: null };
+            return { ok: true, data: currentSnap };
+          }
+          return { ok: true, data: currentSnap };
+        });
+
+      render(<App />, container);
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+
+      const tailnetBtn = [...container.querySelectorAll<HTMLButtonElement>(".mode-btn")].find(
+        (b) => b.textContent?.trim() === "Tailnet"
+      )!;
+      tailnetBtn.click();
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      expect(container.textContent).toContain("Mode switch blocked");
+
+      const dismissBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss error"]')!;
+      dismissBtn.click();
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      expect(container.textContent).not.toContain("Mode switch blocked");
+
+      // Switch to Clients & Keys tab and verify invite countdown clears after expiry
+      const sharingTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+        (b) => b.textContent?.includes("Clients")
+      )!;
+      sharingTab.click();
+      await vi.advanceTimersByTimeAsync(0);
+      await flush();
+      clearSpy.mockClear();
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await flush();
+      expect(clearSpy).toHaveBeenCalled();
+      clearSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

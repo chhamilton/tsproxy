@@ -226,8 +226,9 @@ export class ReadonlyWsServer {
 
     let lastErr: unknown = null;
     for (const candidate of candidates) {
+      let srv: TCPServerSocket | null = null;
       try {
-        const srv = new TCPServerSocket("127.0.0.1", { localPort: candidate });
+        srv = new TCPServerSocket("127.0.0.1", { localPort: candidate });
         const { readable, localPort } = await srv.opened;
         this.serverSocket = srv;
         this.port = localPort ?? candidate;
@@ -238,13 +239,17 @@ export class ReadonlyWsServer {
         return this.port;
       } catch (err) {
         lastErr = err;
+        if (srv) {
+          void srv.close().catch(() => {});
+        }
       }
     }
 
     if (allowFallback) {
       // Final fallback: let OS pick an ephemeral port (omit localPort)
+      let srv: TCPServerSocket | null = null;
       try {
-        const srv = new TCPServerSocket("127.0.0.1");
+        srv = new TCPServerSocket("127.0.0.1");
         const { readable, localPort } = await srv.opened;
         if (!localPort) {
           throw new Error("TCPServerSocket opened without localPort");
@@ -258,6 +263,9 @@ export class ReadonlyWsServer {
         return this.port;
       } catch (err) {
         lastErr = err;
+        if (srv) {
+          void srv.close().catch(() => {});
+        }
       }
     }
 

@@ -332,6 +332,14 @@ export class IwaStateStore {
     await idbSet(this.db, STORE_NAME, STATE_KEY, this.state);
   }
 
+  private saveInBackground(): void {
+    void this.save().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[tsproxy-state] IndexedDB state save failed:", err);
+      this.setLastWriteError(`IndexedDB write failed (${STATE_KEY}): ${msg}`);
+    });
+  }
+
   async setControlPort(port: number): Promise<void> {
     const st = this.getState();
     if (st.controlPort !== port) {
@@ -471,7 +479,7 @@ export class IwaStateStore {
     if (now > invite.expiresAt) {
       st.lastExpiredSeq = invite.seq;
       st.pendingInvite = null;
-      void this.save();
+      this.saveInBackground();
       return null;
     }
     return {
@@ -496,7 +504,7 @@ export class IwaStateStore {
       const st = this.getState();
       if (Object.prototype.hasOwnProperty.call(st.clients, clientId)) {
         st.clients[clientId]!.lastSeenAt = Date.now();
-        void this.save();
+        this.saveInBackground();
       }
     } else {
       this.connectedClientIds.delete(clientId);

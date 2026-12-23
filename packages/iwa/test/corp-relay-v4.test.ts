@@ -865,4 +865,13 @@ describe("SSH relay auto port selection & bind fallback", () => {
       ).toMatchObject({ status: "reject", httpStatus: 400 });
     }
   });
+
+  it("responds with HTTP/1.1 503 Service Unavailable when relay is not listening", async () => {
+    const srv = new CorpRelayV4Server({ dial: async () => makeFakeStream([], true).stream });
+    const pair = createMockSocketPair();
+    const handlePromise = srv.handleClient(pair.serverSocket);
+    const { value } = await pair.clientReader.read();
+    await handlePromise;
+    expect(dec.decode(value ?? new Uint8Array())).toContain("HTTP/1.1 503 Service Unavailable");
+  });
 });

@@ -50,12 +50,12 @@ func (l *jsPacketListener) hasLocalIPs() bool {
 	return len(l.localIPs) > 0
 }
 
-func (l *jsPacketListener) refreshLocalInterfaces(controlURL string) (changed bool, hasIP bool) {
+func (l *jsPacketListener) refreshLocalInterfaces(parentCtx context.Context, controlURL string) (changed bool, hasIP bool) {
 	extra := js.Global().Get("Array").New()
 	if host := extractProbeHost(controlURL); host != "" {
 		extra.Call("push", host)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 	res, err := awaitJSPromise(ctx, l.bridge.Call("probeLocalIps", extra))
 	if err != nil || res.Type() != js.TypeObject {

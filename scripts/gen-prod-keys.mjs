@@ -2,12 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import * as wbnSign from "wbn-sign";
+import { readPrivateKeyFromPem } from "../packages/iwa/scripts/sign-wbn.mjs";
 import {
   DEFAULT_UPDATE_MANIFEST_URL,
   isValidExtensionId,
   isValidHttpsUrl,
 } from "./lib/build-config.mjs";
+import { readRsaPrivateKey } from "./lib/crx3.mjs";
 import { promptMuted } from "./lib/prompt.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -141,19 +142,10 @@ if (!fs.existsSync(extKeyPath)) {
   console.log("Using existing production CRX3 RSA-2048 key at secrets/prod-ext-rsa.pem");
 }
 
-const extPrivPem = fs.readFileSync(extKeyPath, "utf-8");
-const extPrivObj = crypto.createPrivateKey({
-  key: extPrivPem,
-  format: "pem",
-  passphrase: extPassphrase,
-});
-const extPubPem = crypto.createPublicKey(extPrivObj).export({ type: "spki", format: "pem" }).toString();
+const { publicKeyPem: extPubPem } = await readRsaPrivateKey(extKeyPath, extPassphrase);
 fs.writeFileSync(extPubKeyPath, extPubPem, { mode: 0o644 });
 
-const iwaPem = fs.readFileSync(iwaKeyPath, "utf-8");
-const parsedIwaKey = wbnSign.parsePemKey(iwaPem, iwaPassphrase);
-const webBundleId = new wbnSign.WebBundleId(parsedIwaKey);
-const iwaBundleId = webBundleId.serialize();
+const { bundleIdStr: iwaBundleId } = await readPrivateKeyFromPem(iwaKeyPath, iwaPassphrase);
 const iwaOrigin = `isolated-app://${iwaBundleId}`;
 
 let existingConfig = {};
@@ -167,6 +159,9 @@ const extensionId =
     ? existingConfig.extensionId
     : "REPLACE_WITH_CWS_EXTENSION_ID");
 
+const extensionPublicKey =
+  typeof existingConfig.extensionPublicKey === "string" ? existingConfig.extensionPublicKey : "";
+
 const updateManifestUrl =
   updateManifestUrlArg ??
   (typeof existingConfig.updateManifestUrl === "string" && existingConfig.updateManifestUrl
@@ -177,7 +172,7 @@ const publicConfig = {
   iwaBundleId,
   iwaOrigin,
   extensionId,
-  extensionPublicKey: "",
+  extensionPublicKey,
   updateManifestUrl,
 };
 
