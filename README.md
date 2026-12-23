@@ -54,7 +54,7 @@ npm run build:prod:unsigned # Builds unsigned packages/iwa/dist/tsproxy-<VERSION
 npm run build:prod        # Builds signed packages/iwa/dist/tsproxy-<VERSION>.swbn + tsproxy-cws.zip
 npm run release:bump -- X.Y.Z --push  # Syncs VERSION, tests, commits, creates & pushes vX.Y.Z tag
 npm run release:sign -- vX.Y.Z        # Downloads CI draft assets, signs .swbn + .crx locally, publishes release
-npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TEST 1–9)
+npm run test:e2e          # Runs air-gapped Docker Compose browser E2E suite (TEST 1–11)
 ```
 
 ## Production Release Flow (Local Signing + GitHub Pages Mirror)

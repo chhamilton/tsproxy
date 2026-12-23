@@ -1,7 +1,7 @@
 {
   "name": "TsProxy Engine",
   "short_name": "TsProxy",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "id": "/",
   "start_url": "/",
   "scope": "/",
