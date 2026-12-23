@@ -805,7 +805,7 @@ function renderIwaShowcase() {
             </div>
             <div class="row">
               <span class="row-label">Engine Status</span>
-              <span class="row-val mono">Running · SOCKS :41820 · WS :61420</span>
+              <span class="row-val mono"><span class="dot dot-ok"></span>Running · SOCKS :41820 · WS :61420</span>
             </div>
             <div class="row">
               <span class="row-label">SSH Relay</span>
@@ -1066,7 +1066,7 @@ try {
     await page.goto(job.url, { waitUntil: "networkidle" });
     if (job.tabClick) {
       const frame = page.frameLocator("#popup-frame");
-      await frame.getByRole("button", { name: job.tabClick }).click();
+      await frame.getByRole("tab", { name: job.tabClick }).click();
     }
     await page.waitForTimeout(250);
     const rgbaBuf = await page.screenshot({ type: "png" });

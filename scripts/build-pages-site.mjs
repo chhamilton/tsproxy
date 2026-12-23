@@ -620,6 +620,7 @@ export function renderPrivacyHtml({ repo }) {
             <tr><td><code>proxy</code></td><td>Sets browser PAC scripts and direct-mode proxy rules to route selected traffic through the local TsProxy IWA SOCKS5 proxy on <code>127.0.0.1</code> (and enforces fail-closed blocking on unexpected disconnect).</td></tr>
             <tr><td><code>storage</code></td><td>Persists local extension preferences and shared-engine client credentials in <code>chrome.storage.local</code> (and transient fail-closed alert state in <code>chrome.storage.session</code>).</td></tr>
             <tr><td><code>notifications</code></td><td>Displays alerts when fail-closed protection activates after an engine disconnect or client revocation.</td></tr>
+            <tr><td><code>alarms</code></td><td>Runs a periodic health-check alarm while an engine is active so the Manifest V3 service worker can detect an unresponsive local IWA, reconnect shared secondary profiles, and resume fail-closed recovery after browser sleep or worker restarts.</td></tr>
             <tr><td><code>http://127.0.0.1/*</code></td><td>Connects secondary Chrome profiles to a host profile's TsProxy IWA over authenticated loopback WebSockets. No external hosts are accessed.</td></tr>
           </tbody>
         </table>

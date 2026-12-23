@@ -263,5 +263,8 @@ describe("release scripts", () => {
 
     const privacyHtml = renderPrivacyHtml({ repo: "chhamilton/tsproxy" });
     expect(privacyHtml).toContain("Privacy");
+    for (const perm of ["proxy", "storage", "notifications", "alarms", "http://127.0.0.1/*"]) {
+      expect(privacyHtml).toContain(`<code>${perm}</code>`);
+    }
   });
 });
