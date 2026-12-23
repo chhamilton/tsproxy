@@ -1,10 +1,9 @@
 import {
   BidirectionalStream,
-  SOCKS_REP_CONNECTION_REFUSED,
-  SOCKS_REP_HOST_UNREACHABLE,
   SOCKS_REP_NOT_ALLOWED,
   SocksDialError,
   SocksDialer,
+  classifySocksDialError,
 } from "./socks5.js";
 
 const DEFAULT_READ_CHUNK_BYTES = 32 * 1024;
@@ -15,22 +14,6 @@ export interface WasmConnBridge {
   connWrite(connId: number, data: Uint8Array): Promise<number>;
   connCloseWrite(connId: number): void;
   connClose(connId: number): void;
-}
-
-function classifyDialError(err: unknown): number {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  if (msg.includes("refused")) {
-    return SOCKS_REP_CONNECTION_REFUSED;
-  }
-  if (
-    msg.includes("not allowed") ||
-    msg.includes("access") ||
-    msg.includes("policy") ||
-    msg.includes("loopback")
-  ) {
-    return SOCKS_REP_NOT_ALLOWED;
-  }
-  return SOCKS_REP_HOST_UNREACHABLE;
 }
 
 /**
@@ -53,7 +36,7 @@ export class WasmTailscaleDialer implements SocksDialer {
       connId = await bridge.dial(host, port);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      throw new SocksDialError(classifyDialError(err), msg);
+      throw new SocksDialError(classifySocksDialError(err), msg);
     }
 
     let closed = false;

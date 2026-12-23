@@ -18,6 +18,7 @@ import {
   SocksDialError,
   buildSocks5ConnectReply,
   buildSocks5GreetingReply,
+  classifySocksDialError,
   parseSocks5ConnectRequest,
   parseSocks5Greeting,
 } from "../src/net/socks5.js";
@@ -588,5 +589,20 @@ describe("Socks5Server and DirectTcpDialer hardening", () => {
         (globalThis as { TCPServerSocket?: unknown }).TCPServerSocket = origServer;
       }
     }
+  });
+
+  it("classifySocksDialError maps Error messages and strings to RFC 1928 reply codes", () => {
+    expect(classifySocksDialError(new Error("Connection Refused by peer"))).toBe(
+      SOCKS_REP_CONNECTION_REFUSED
+    );
+    expect(classifySocksDialError(new Error("not allowed: backend stopped"))).toBe(
+      SOCKS_REP_NOT_ALLOWED
+    );
+    expect(classifySocksDialError(new Error("Access denied"))).toBe(SOCKS_REP_NOT_ALLOWED);
+    expect(classifySocksDialError(new Error("Blocked by policy"))).toBe(SOCKS_REP_NOT_ALLOWED);
+    expect(classifySocksDialError(new Error("loopback target"))).toBe(SOCKS_REP_NOT_ALLOWED);
+    expect(classifySocksDialError(new Error("dial tcp timeout"))).toBe(SOCKS_REP_HOST_UNREACHABLE);
+    expect(classifySocksDialError("raw refused string")).toBe(SOCKS_REP_CONNECTION_REFUSED);
+    expect(classifySocksDialError("generic failure")).toBe(SOCKS_REP_HOST_UNREACHABLE);
   });
 });

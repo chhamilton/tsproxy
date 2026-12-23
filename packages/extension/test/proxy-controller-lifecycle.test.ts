@@ -1694,7 +1694,9 @@ describe("ProxyController lifecycle hardening", () => {
     );
     env.emitProxyChange();
     await flush();
-    expect(controller.getSnapshot().levelOfControl).toBe("controlled_by_other_extensions");
+    expect(controller.getSnapshot().preflight.proxyLevelOfControl).toBe(
+      "controlled_by_other_extensions"
+    );
 
     env.chromeMock.proxy.settings.set.mockClear();
     levelOfControl = "controllable_by_this_extension";

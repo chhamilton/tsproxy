@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { promptMuted } from "./prompt.mjs";
 
 const CRX3_MAGIC = Buffer.from("Cr24", "ascii");
 const CRX3_SIGNATURE_CONTEXT = Buffer.from("CRX3 SignedData\x00", "utf-8"); // 16 bytes
@@ -79,36 +79,6 @@ function parseLengthDelimitedFields(buf) {
     }
   }
   return fields;
-}
-
-function promptMuted(promptText) {
-  return new Promise((resolve, reject) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    });
-    const origWrite = rl._writeToOutput.bind(rl);
-    let muted = false;
-    rl._writeToOutput = (str) => {
-      if (muted) {
-        if (str === "\n" || str === "\r\n" || str === "\r") {
-          origWrite(str);
-        }
-        return;
-      }
-      origWrite(str);
-    };
-    rl.question(promptText, (answer) => {
-      rl.close();
-      resolve(answer);
-    });
-    muted = true;
-    rl.on("SIGINT", () => {
-      rl.close();
-      reject(new Error("Passphrase prompt aborted"));
-    });
-  });
 }
 
 export async function readRsaPrivateKey(keyPath, explicitPassphrase) {

@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import * as wbnSign from "wbn-sign";
 import {
@@ -9,6 +8,7 @@ import {
   isValidExtensionId,
   isValidHttpsUrl,
 } from "./lib/build-config.mjs";
+import { promptMuted } from "./lib/prompt.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -19,36 +19,6 @@ const iwaKeyPath = path.join(secretsDir, "prod-iwa-ed25519.pem");
 const extKeyPath = path.join(secretsDir, "prod-ext-rsa.pem");
 const extPubKeyPath = path.join(secretsDir, "prod-ext-rsa.pub.pem");
 const prodConfigPath = path.join(configDir, "prod.json");
-
-function promptMuted(promptText) {
-  return new Promise((resolve, reject) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    });
-    const origWrite = rl._writeToOutput.bind(rl);
-    let muted = false;
-    rl._writeToOutput = (str) => {
-      if (muted) {
-        if (str === "\n" || str === "\r\n" || str === "\r") {
-          origWrite(str);
-        }
-        return;
-      }
-      origWrite(str);
-    };
-    rl.question(promptText, (answer) => {
-      rl.close();
-      resolve(answer);
-    });
-    muted = true;
-    rl.on("SIGINT", () => {
-      rl.close();
-      reject(new Error("Passphrase prompt aborted"));
-    });
-  });
-}
 
 async function resolveKeyPassphrase(envVar, label, encryptRequested) {
   const fromEnv = process.env[envVar];

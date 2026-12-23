@@ -779,16 +779,6 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
         result = buildStatus();
         break;
       }
-      case "engine.minimize": {
-        result = { handledByExtension: true };
-        break;
-      }
-      case "engine.requestLocalNetworkPermission": {
-        const state = await localNetPermMonitor.refresh();
-        handleLocalNetworkPermissionUpdate(state);
-        result = { state };
-        break;
-      }
       case "sshRelay.setConfig": {
         const cur = store.getState().sshRelay;
         const nextEnabled =

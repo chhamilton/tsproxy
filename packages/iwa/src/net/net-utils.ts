@@ -1,7 +1,5 @@
 import { isLoopbackHost } from "@tsproxy/shared";
 
-export { isLoopbackHost };
-
 export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   if (ms <= 0) {
     promise.catch(() => {});

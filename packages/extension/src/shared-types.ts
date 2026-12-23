@@ -42,7 +42,6 @@ export interface ManagedEngineView {
   lastConnectError?: string | null;
   status: EngineStatus | null;
   port?: number;
-  clientId?: string;
 }
 
 export type LocalIwaLaunchState = "idle" | "launching" | "not_installed";
@@ -82,10 +81,8 @@ export interface ExtensionStateSnapshot {
   activeEngineId: string | null;
   profileLabel: string;
   localIwaOrigin: string;
-  localIwaWindowOpen: boolean;
   localIwaKnownInstalled: boolean;
   localIwaLaunchState: LocalIwaLaunchState;
-  levelOfControl: string;
   preflight: EnvironmentPreflight;
   theme: ThemePreference;
   combinedConflicts: CombinedConflict[];

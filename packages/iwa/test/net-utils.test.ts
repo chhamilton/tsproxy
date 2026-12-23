@@ -1,10 +1,11 @@
+import { isLoopbackHost } from "@tsproxy/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BufferedStreamReader,
   pumpBufferedToWritable,
   pumpReadableToWritable,
 } from "../src/net/buffered-reader.js";
-import { isLoopbackHost, isSelfLoopTarget, withTimeout } from "../src/net/net-utils.js";
+import { isSelfLoopTarget, withTimeout } from "../src/net/net-utils.js";
 
 describe("net-utils", () => {
   beforeEach(() => {

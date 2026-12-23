@@ -9,6 +9,7 @@ import { NodeCopyControls } from "../src/popup/components/NodeCopyControls.js";
 import { SettingsTab } from "../src/popup/components/SettingsTab.js";
 import { SharingTab } from "../src/popup/components/SharingTab.js";
 import { StatusTab } from "../src/popup/components/StatusTab.js";
+import { sendCommand } from "../src/popup/rpc.js";
 import { openOrCopyChromeUrl, writeClipboardText } from "../src/popup/utils.js";
 import {
   EnvironmentPreflight,
@@ -80,10 +81,8 @@ function makeSnapshot(overrides: Partial<ExtensionStateSnapshot> = {}): Extensio
     activeEngineId: "local-1",
     profileLabel: "Primary Profile",
     localIwaOrigin: "isolated-app://testbundleid",
-    localIwaWindowOpen: true,
     localIwaKnownInstalled: true,
     localIwaLaunchState: "idle",
-    levelOfControl: "controllable_by_this_extension",
     preflight: makePreflight(),
     theme: "system",
     combinedConflicts: [],
@@ -1284,7 +1283,6 @@ describe("Popup utilities and Preact components", () => {
             authError: null,
             status: null,
             port: 49999,
-            clientId: "cid-1",
           },
         ],
       });
@@ -1462,5 +1460,298 @@ describe("Popup utilities and Preact components", () => {
     );
     expect(policyBtn).toBeDefined();
     expect(policyBtn?.getAttribute("type")).toBe("button");
+  });
+
+  it("sendCommand handles undefined response, error envelope, and ok data", async () => {
+    const sendMessage = vi.fn();
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: { sendMessage },
+    };
+
+    sendMessage.mockResolvedValueOnce(undefined);
+    await expect(sendCommand({ type: "popup.getState" })).rejects.toThrow(
+      "No response from background service worker"
+    );
+
+    sendMessage.mockResolvedValueOnce({ ok: false, error: "Boom" });
+    await expect(sendCommand({ type: "popup.getState" })).rejects.toThrow("Boom");
+
+    sendMessage.mockResolvedValueOnce({ ok: true, data: { value: 42 } });
+    await expect(sendCommand<{ value: number }>({ type: "popup.getState" })).resolves.toEqual({
+      value: 42,
+    });
+  });
+
+  it("InstallGuide renders platform banners and wires action buttons and launch outcomes", async () => {
+    const onClose = vi.fn();
+    const onNotice = vi.fn();
+    const onError = vi.fn();
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => {}) },
+    });
+
+    try {
+      let launchResult: unknown = { ok: true, data: { ok: false, error: "Not installed" } };
+      const mock = installChromeMock(makeSnapshot(), (cmd) => {
+        if (cmd.type === "engine.launchLocal") {
+          if (launchResult instanceof Error) {
+            throw launchResult;
+          }
+          return (launchResult as { data: unknown }).data;
+        }
+        return undefined;
+      });
+
+      const renderGuide = (iwaPlatformStatus: "supported" | "flags_required" | "unsupported") => {
+        render(
+          <InstallGuide
+            snapshot={makeSnapshot({
+              localIwaLaunchState: "not_installed",
+              preflight: makePreflight({
+                iwaPlatformStatus,
+                iwaPlatformNote: `note-${iwaPlatformStatus}`,
+              }),
+            })}
+            onClose={onClose}
+            onNotice={onNotice}
+            onError={onError}
+          />,
+          container
+        );
+      };
+
+      renderGuide("unsupported");
+      await flush();
+      expect(container.textContent).toContain("Platform Unsupported for IWAs");
+      expect(container.textContent).toContain("note-unsupported");
+
+      renderGuide("supported");
+      await flush();
+      expect(container.textContent).toContain("note-supported");
+
+      renderGuide("flags_required");
+      await flush();
+      expect(container.textContent).toContain("Desktop Chrome Flags Required");
+
+      const findBtn = (label: string) =>
+        Array.from(container.querySelectorAll("button")).find(
+          (b) => b.textContent?.trim() === label
+        ) as HTMLButtonElement | undefined;
+
+      findBtn("Open chrome://flags")?.click();
+      findBtn("Open chrome://iwa-dev")?.click();
+      findBtn("Open Policy")?.click();
+      findBtn("Copy URL")?.click();
+      findBtn("Copy Origin")?.click();
+      findBtn("Back")?.click();
+      await flush();
+
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(onNotice).toHaveBeenCalledWith("Copied chrome://iwa-dev");
+      expect(onNotice).toHaveBeenCalledWith("Copied IWA Origin");
+
+      findBtn("Already Installed? Launch IWA")?.click();
+      await flush();
+      expect(onError).toHaveBeenCalledWith("Not installed");
+
+      launchResult = new Error("Launch threw");
+      findBtn("Already Installed? Launch IWA")?.click();
+      await flush();
+      expect(onError).toHaveBeenCalledWith("Launch threw");
+
+      launchResult = { ok: true, data: { ok: true } };
+      onError.mockClear();
+      findBtn("Already Installed? Launch IWA")?.click();
+      await flush();
+      expect(onError).not.toHaveBeenCalled();
+      expect(mock.commands.some((c) => c.type === "engine.launchLocal")).toBe(true);
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(navigator, "clipboard", origClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it("StatusTab / EngineStateCard / PeerListCard wire Pause/Start, Login, Pre-Auth Key, Exit Node, Ping, and copy chips", async () => {
+    const onNotice = vi.fn();
+    const onError = vi.fn();
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => {}) },
+    });
+
+    try {
+      let loginError = false;
+      let pingBehavior: "ok" | "err_field" | "throw" = "ok";
+      const mock = installChromeMock(makeSnapshot(), (cmd) => {
+        if (cmd.type === "engine.adminRpc") {
+          if (cmd.req.method === "engine.login" && loginError) {
+            throw new Error("Login failed");
+          }
+          if (cmd.req.method === "engine.ping") {
+            if (pingBehavior === "throw") {
+              throw new Error("Ping threw");
+            }
+            if (pingBehavior === "err_field") {
+              return { error: "deadline exceeded" };
+            }
+            return { latencyMs: 14, via: "direct (198.51.100.10:41641)" };
+          }
+        }
+        return {};
+      });
+
+      const peer = {
+        id: "peer-1",
+        hostName: "alpha",
+        dnsName: "alpha.tail.ts.net",
+        tailscaleIps: ["100.64.0.2"],
+        os: "linux",
+        online: true,
+        exitNodeOption: true,
+        exitNodeActive: false,
+        primaryRoutes: ["192.168.10.0/24"],
+      };
+
+      const renderStatus = (status: EngineStatus) => {
+        render(
+          <StatusTab
+            engine={{
+              id: "local-1",
+              label: "Local IWA",
+              role: "admin",
+              connected: true,
+              authError: null,
+              status,
+            }}
+            localIwaKnownInstalled={true}
+            localIwaLaunchState="idle"
+            onOpenInstallGuide={vi.fn()}
+            onNotice={onNotice}
+            onError={onError}
+          />,
+          container
+        );
+      };
+
+      // Running -> Pause Engine, Exit Node select, copy subnet & route, Ping ok / err / throw
+      renderStatus(
+        makeStatus({
+          backendState: "Running",
+          acceptedSubnets: ["10.20.0.0/16"],
+          peers: [peer],
+        })
+      );
+      await flush();
+
+      const findBtn = (label: string) =>
+        Array.from(container.querySelectorAll("button")).find(
+          (b) => b.textContent?.trim() === label
+        ) as HTMLButtonElement | undefined;
+
+      findBtn("Pause Engine")?.click();
+      await flush();
+      expect(mock.commands).toContainEqual({
+        type: "engine.adminRpc",
+        req: { method: "engine.down" },
+      });
+
+      const exitSelect = container.querySelector('select[aria-label="Exit node"]') as HTMLSelectElement;
+      exitSelect.value = "peer-1";
+      exitSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      await flush();
+      expect(mock.commands).toContainEqual({
+        type: "engine.adminRpc",
+        req: { method: "engine.setPrefs", params: { exitNodeId: "peer-1" } },
+      });
+
+      (container.querySelector('button[aria-label="Copy subnet 10.20.0.0/16"]') as HTMLButtonElement).click();
+      (container.querySelector('button[aria-label="Copy route 192.168.10.0/24"]') as HTMLButtonElement).click();
+      await flush();
+      expect(onNotice).toHaveBeenCalledWith("Copied 10.20.0.0/16");
+      expect(onNotice).toHaveBeenCalledWith("Copied 192.168.10.0/24");
+
+      pingBehavior = "ok";
+      findBtn("Ping")?.click();
+      await flush();
+      expect(container.textContent).toContain("Ping: 14ms (direct (198.51.100.10:41641))");
+
+      pingBehavior = "err_field";
+      findBtn("Ping")?.click();
+      await flush();
+      expect(container.textContent).toContain("Ping failed: deadline exceeded");
+
+      pingBehavior = "throw";
+      findBtn("Ping")?.click();
+      await flush();
+      expect(container.textContent).toContain("Ping failed: Ping threw");
+      expect(onError).toHaveBeenCalledWith("Ping threw");
+
+      // Stopped -> Start Engine
+      renderStatus(makeStatus({ backendState: "Stopped", socksPort: null }));
+      await flush();
+      findBtn("Start Engine")?.click();
+      await flush();
+      expect(mock.commands).toContainEqual({
+        type: "engine.adminRpc",
+        req: { method: "engine.up" },
+      });
+
+      // NeedsLogin -> Browser login ok/err and Pre-Auth Key form submit ok/err
+      renderStatus(makeStatus({ backendState: "NeedsLogin", selfNode: null, socksPort: null }));
+      await flush();
+      findBtn("Sign In with Browser")?.click();
+      await flush();
+      expect(mock.commands).toContainEqual({
+        type: "engine.adminRpc",
+        req: { method: "engine.login" },
+      });
+
+      loginError = true;
+      onError.mockClear();
+      findBtn("Sign In with Browser")?.click();
+      await flush();
+      expect(onError).toHaveBeenCalledWith("Login failed");
+
+      findBtn("Use Pre-Auth Key")?.click();
+      await flush();
+      const keyInput = container.querySelector('input[aria-label="Pre-auth key"]') as HTMLInputElement;
+      keyInput.value = "tskey-auth-secret";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await flush();
+      const form = keyInput.closest("form")!;
+
+      loginError = false;
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await flush();
+      expect(mock.commands).toContainEqual({
+        type: "engine.adminRpc",
+        req: { method: "engine.login", params: { authKey: "tskey-auth-secret" } },
+      });
+      expect(onNotice).toHaveBeenCalledWith("Submitted pre-auth key.");
+
+      findBtn("Use Pre-Auth Key")?.click();
+      await flush();
+      const keyInput2 = container.querySelector('input[aria-label="Pre-auth key"]') as HTMLInputElement;
+      keyInput2.value = "tskey-auth-bad";
+      keyInput2.dispatchEvent(new Event("input", { bubbles: true }));
+      await flush();
+      loginError = true;
+      onError.mockClear();
+      keyInput2.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await flush();
+      expect(onError).toHaveBeenCalledWith("Login failed");
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(navigator, "clipboard", origClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
   });
 });

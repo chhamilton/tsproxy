@@ -3,9 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as wbn from "wbn";
-import * as wbnSign from "wbn-sign";
 import { loadBuildConfig, readAppVersion } from "../../../scripts/lib/build-config.mjs";
-import { IWA_CSP, readPrivateKeyFromPem, validateUnsignedBundle } from "./sign-wbn.mjs";
+import {
+  IWA_CSP,
+  readPrivateKeyFromPem,
+  signAndVerifyBundle,
+  validateUnsignedBundle,
+} from "./sign-wbn.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const iwaDir = path.resolve(__dirname, "..");
@@ -144,24 +148,9 @@ if (keyBundleId !== bundleIdStr) {
   );
 }
 
-const signedWebBundle = await wbnSign.SignedWebBundle.fromWebBundle(unsignedBundle, [
-  new wbnSign.NodeCryptoSigningStrategy(privateKey),
-]);
-const signedBytes = signedWebBundle.getSignedWebBundleBytes();
-
 const outName = envMode === "prod" ? `tsproxy-${appVersion}.swbn` : "tsproxy-dev.swbn";
 const outFile = path.join(distOutDir, outName);
-fs.writeFileSync(outFile, signedBytes);
-
-// Re-verify signed bundle integrity block and signatures
-const verified = wbnSign.SignedWebBundle.fromBytes(fs.readFileSync(outFile));
-const sigResults = verified.validateSignatures();
-if (verified.getWebBundleId() !== bundleIdStr) {
-  throw new Error(`Signed bundle ID mismatch: ${verified.getWebBundleId()} !== ${bundleIdStr}`);
-}
-if (sigResults.length === 0 || !sigResults.every((r) => r.status === "success" && r.isValid)) {
-  throw new Error(`Signed bundle signature verification failed: ${JSON.stringify(sigResults)}`);
-}
+const { signedBytes } = await signAndVerifyBundle(unsignedBundle, privateKey, bundleIdStr, outFile);
 
 const swbnMB = (signedBytes.byteLength / (1024 * 1024)).toFixed(2);
 console.log(`Built & verified Signed Web Bundle: ${outFile} (${swbnMB} MB)`);

@@ -25,7 +25,6 @@ self.onmessage = (ev: MessageEvent<ClockInitMessage>) => {
     }
     if (nowWall - prevWall > 15_000) {
       Atomics.add(i32, 3, 1);
-      Atomics.store(i64, 1, BigInt(nowWall));
     }
     prevWall = nowWall;
     Atomics.store(i64, 0, BigInt(nowWall));

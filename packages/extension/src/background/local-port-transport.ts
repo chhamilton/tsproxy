@@ -150,14 +150,6 @@ export class LocalPortTransport {
     return this.lastWindowMinimized;
   }
 
-  setTrackedWindowId(id: number | null): void {
-    this.windowId = id;
-    if (id !== null) {
-      this.lastKnownWindowId = id;
-      this.persistLastKnownWindowId(id);
-    }
-  }
-
   private persistLastKnownWindowId(id: number | null): void {
     const session = chrome.storage?.session;
     if (!session) return;

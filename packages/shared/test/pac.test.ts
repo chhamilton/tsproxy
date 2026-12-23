@@ -1,6 +1,7 @@
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
-import { analyzeCombinedRoutes, cidrsOverlap, generatePacScript } from "../src/pac.js";
+import { cidrsOverlap } from "../src/cidr.js";
+import { analyzeCombinedRoutes, generatePacScript } from "../src/pac.js";
 import {
   DEFAULT_CONTROL_URL,
   EngineStatus,

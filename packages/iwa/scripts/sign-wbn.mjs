@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import * as wbn from "wbn";
 import * as wbnSign from "wbn-sign";
+import { promptMuted } from "../../../scripts/lib/prompt.mjs";
 
 export const IWA_CSP = [
   "base-uri 'none'",
@@ -91,36 +91,6 @@ export function validateUnsignedBundle(unsignedBytes, expectedOriginWithSlash, o
   };
 }
 
-function promptMuted(promptText) {
-  return new Promise((resolve, reject) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    });
-    const origWrite = rl._writeToOutput.bind(rl);
-    let muted = false;
-    rl._writeToOutput = (str) => {
-      if (muted) {
-        if (str === "\n" || str === "\r\n" || str === "\r") {
-          origWrite(str);
-        }
-        return;
-      }
-      origWrite(str);
-    };
-    rl.question(promptText, (answer) => {
-      rl.close();
-      resolve(answer);
-    });
-    muted = true;
-    rl.on("SIGINT", () => {
-      rl.close();
-      reject(new Error("Passphrase prompt aborted"));
-    });
-  });
-}
-
 export async function readPrivateKeyFromPem(keyPath, explicitPassphrase) {
   if (!fs.existsSync(keyPath)) {
     throw new Error(`Missing IWA signing key at ${keyPath}.`);
@@ -145,24 +115,7 @@ export async function readPrivateKeyFromPem(keyPath, explicitPassphrase) {
   return { privateKey, bundleIdStr, baseOriginWithSlash };
 }
 
-export async function signUnsignedWbn({
-  inputPath,
-  outputPath,
-  keyPath,
-  passphrase,
-  parsedKey,
-  expectedVersion,
-  expectedUpdateManifestUrl,
-}) {
-  const { privateKey, bundleIdStr, baseOriginWithSlash } =
-    parsedKey ?? (await readPrivateKeyFromPem(keyPath, passphrase));
-
-  const unsignedBytes = fs.readFileSync(inputPath);
-  const validated = validateUnsignedBundle(unsignedBytes, baseOriginWithSlash, {
-    expectedVersion,
-    expectedUpdateManifestUrl,
-  });
-
+export async function signAndVerifyBundle(unsignedBytes, privateKey, bundleIdStr, outputPath) {
   const signedWebBundle = await wbnSign.SignedWebBundle.fromWebBundle(unsignedBytes, [
     new wbnSign.NodeCryptoSigningStrategy(privateKey),
   ]);
@@ -182,6 +135,33 @@ export async function signUnsignedWbn({
   }
 
   const sha256 = crypto.createHash("sha256").update(signedBytes).digest("hex");
+  return { signedBytes, sha256 };
+}
+
+export async function signUnsignedWbn({
+  inputPath,
+  outputPath,
+  keyPath,
+  passphrase,
+  parsedKey,
+  expectedVersion,
+  expectedUpdateManifestUrl,
+}) {
+  const { privateKey, bundleIdStr, baseOriginWithSlash } =
+    parsedKey ?? (await readPrivateKeyFromPem(keyPath, passphrase));
+
+  const unsignedBytes = fs.readFileSync(inputPath);
+  const validated = validateUnsignedBundle(unsignedBytes, baseOriginWithSlash, {
+    expectedVersion,
+    expectedUpdateManifestUrl,
+  });
+
+  const { signedBytes, sha256 } = await signAndVerifyBundle(
+    unsignedBytes,
+    privateKey,
+    bundleIdStr,
+    outputPath
+  );
   return {
     outputPath,
     bundleIdStr,

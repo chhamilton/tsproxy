@@ -12,15 +12,14 @@ import {
   CORP_RELAY_TAG_ACK,
   CORP_RELAY_TAG_CONNECT_SUCCESS,
   CORP_RELAY_TAG_DATA,
-  CorpRelayV4Server,
   buildCorpRelayJsonResponse,
   decodeCorpV4ClientPacket,
   encodeCorpV4Ack,
   encodeCorpV4ConnectSuccess,
   encodeCorpV4Data,
   parseCorpRelayHttpRequest,
-  truncateCloseReason,
-} from "../src/net/corp-relay-v4.js";
+} from "../src/net/corp-relay-protocol.js";
+import { CorpRelayV4Server } from "../src/net/corp-relay-v4.js";
 import { ModeAwareDialer } from "../src/net/mode-dialer.js";
 import { BidirectionalStream, SOCKS_REP_NOT_ALLOWED, SocksDialError } from "../src/net/socks5.js";
 import {
@@ -29,7 +28,8 @@ import {
   WS_OPCODE_CONT,
   WS_OPCODE_PING,
   WS_OPCODE_PONG,
-} from "../src/net/ws-server.js";
+  truncateCloseReason,
+} from "../src/net/ws-framing.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

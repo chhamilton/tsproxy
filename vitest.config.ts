@@ -15,7 +15,7 @@ export default defineConfig({
     jsxImportSource: 'preact',
   },
   test: {
-    include: ['packages/*/test/**/*.test.{ts,tsx}'],
+    include: ['packages/*/test/**/*.test.{ts,tsx}', 'scripts/test/**/*.test.mjs'],
     environment: 'node',
     coverage: {
       provider: 'v8',

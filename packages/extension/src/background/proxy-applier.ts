@@ -69,10 +69,27 @@ export class ProxyApplier {
     this.lastAppliedProxyKey = null;
   }
 
+  private async applyProxyIfChanged(
+    proxyKey: string,
+    force: boolean,
+    applyFn: () => Promise<void>,
+    onAttempt?: () => void
+  ): Promise<void> {
+    if (!force && proxyKey === this.lastAppliedProxyKey) {
+      return;
+    }
+    onAttempt?.();
+    await applyFn();
+    this.lastAppliedProxyKey = proxyKey;
+  }
+
   async apply(input: ProxyApplyInput): Promise<ProxyApplyResult> {
     const { mode, failClosedAlert, preflight, activeEngine, allEngines, runningEngines } = input;
     const force = Boolean(input.force);
     let attemptedProxySet = false;
+    const markAttempt = () => {
+      attemptedProxySet = true;
+    };
 
     try {
       if (failClosedAlert?.active) {
@@ -82,15 +99,16 @@ export class ProxyApplier {
           allEngines,
         });
         if (preflight.proxyApiAvailable && preflight.hasProxyPermission) {
-          const proxyKey = `pac:${pac}`;
-          if (force || proxyKey !== this.lastAppliedProxyKey) {
-            attemptedProxySet = true;
-            await proxySet({
-              value: { mode: "pac_script", pacScript: { data: pac } },
-              scope: "regular",
-            });
-            this.lastAppliedProxyKey = proxyKey;
-          }
+          await this.applyProxyIfChanged(
+            `pac:${pac}`,
+            force,
+            () =>
+              proxySet({
+                value: { mode: "pac_script", pacScript: { data: pac } },
+                scope: "regular",
+              }),
+            markAttempt
+          );
         }
         await this.updateActionIndicator(
           "alert",
@@ -102,11 +120,7 @@ export class ProxyApplier {
       } else if (mode === "default") {
         this.combinedConflicts = [];
         if (preflight.proxyApiAvailable && preflight.hasProxyPermission) {
-          const proxyKey = "default";
-          if (force || proxyKey !== this.lastAppliedProxyKey) {
-            await proxyClear({ scope: "regular" });
-            this.lastAppliedProxyKey = proxyKey;
-          }
+          await this.applyProxyIfChanged("default", force, () => proxyClear({ scope: "regular" }));
         }
         await this.updateActionIndicator(
           "default",
@@ -117,12 +131,12 @@ export class ProxyApplier {
         );
       } else if (mode === "direct") {
         this.combinedConflicts = [];
-        const proxyKey = "direct";
-        if (force || proxyKey !== this.lastAppliedProxyKey) {
-          attemptedProxySet = true;
-          await proxySet({ value: { mode: "direct" }, scope: "regular" });
-          this.lastAppliedProxyKey = proxyKey;
-        }
+        await this.applyProxyIfChanged(
+          "direct",
+          force,
+          () => proxySet({ value: { mode: "direct" }, scope: "regular" }),
+          markAttempt
+        );
         await this.updateActionIndicator(
           "direct",
           "",
@@ -134,15 +148,16 @@ export class ProxyApplier {
         this.combinedConflicts = [];
         if (activeEngine && isValidPort(activeEngine.socksPort)) {
           const pac = generatePacScript({ mode: "tailnet", activeEngine });
-          const proxyKey = `pac:${pac}`;
-          if (force || proxyKey !== this.lastAppliedProxyKey) {
-            attemptedProxySet = true;
-            await proxySet({
-              value: { mode: "pac_script", pacScript: { data: pac } },
-              scope: "regular",
-            });
-            this.lastAppliedProxyKey = proxyKey;
-          }
+          await this.applyProxyIfChanged(
+            `pac:${pac}`,
+            force,
+            () =>
+              proxySet({
+                value: { mode: "pac_script", pacScript: { data: pac } },
+                scope: "regular",
+              }),
+            markAttempt
+          );
         }
         const isOffline = Boolean(activeEngine?.networkOffline);
         await this.updateActionIndicator(
@@ -157,15 +172,16 @@ export class ProxyApplier {
         this.combinedConflicts = analysis.conflicts;
         if (runningEngines.length > 0) {
           const pac = generatePacScript({ mode: "combined", allEngines: runningEngines });
-          const proxyKey = `pac:${pac}`;
-          if (force || proxyKey !== this.lastAppliedProxyKey) {
-            attemptedProxySet = true;
-            await proxySet({
-              value: { mode: "pac_script", pacScript: { data: pac } },
-              scope: "regular",
-            });
-            this.lastAppliedProxyKey = proxyKey;
-          }
+          await this.applyProxyIfChanged(
+            `pac:${pac}`,
+            force,
+            () =>
+              proxySet({
+                value: { mode: "pac_script", pacScript: { data: pac } },
+                scope: "regular",
+              }),
+            markAttempt
+          );
         }
         const isOffline =
           runningEngines.length > 0 && runningEngines.every((e) => Boolean(e.networkOffline));
@@ -184,15 +200,16 @@ export class ProxyApplier {
         this.combinedConflicts = [];
         if (activeEngine && isValidPort(activeEngine.socksPort) && activeEngine.activeExitNode) {
           const pac = generatePacScript({ mode: "exit_node", activeEngine });
-          const proxyKey = `pac:${pac}`;
-          if (force || proxyKey !== this.lastAppliedProxyKey) {
-            attemptedProxySet = true;
-            await proxySet({
-              value: { mode: "pac_script", pacScript: { data: pac } },
-              scope: "regular",
-            });
-            this.lastAppliedProxyKey = proxyKey;
-          }
+          await this.applyProxyIfChanged(
+            `pac:${pac}`,
+            force,
+            () =>
+              proxySet({
+                value: { mode: "pac_script", pacScript: { data: pac } },
+                scope: "regular",
+              }),
+            markAttempt
+          );
         }
         const isOffline = Boolean(activeEngine?.networkOffline);
         const baseTitle = `TsProxy: Exit Node (${activeEngine?.activeExitNode?.label ?? "None"})`;
@@ -236,7 +253,7 @@ export class ProxyApplier {
     }
   }
 
-  async updateActionIndicator(
+  private async updateActionIndicator(
     iconKey: ActionIndicatorIcon,
     text: string,
     color: string,

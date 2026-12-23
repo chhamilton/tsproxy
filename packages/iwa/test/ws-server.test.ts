@@ -18,7 +18,6 @@ import {
 } from "@tsproxy/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  ReadonlyWsServer,
   WS_OPCODE_BINARY,
   WS_OPCODE_CLOSE,
   WS_OPCODE_PING,
@@ -26,9 +25,9 @@ import {
   computeWebSocketAccept,
   encodeWsCloseFrame,
   encodeWsFrame,
-  parseHttpUpgradeRequest,
   tryDecodeWsClientFrame,
-} from "../src/net/ws-server.js";
+} from "../src/net/ws-framing.js";
+import { ReadonlyWsServer, parseHttpUpgradeRequest } from "../src/net/ws-server.js";
 
 function maskClientFrame(opcode: number, payload: Uint8Array): Uint8Array {
   const maskKey = new Uint8Array([0x37, 0xfa, 0x21, 0x3d]);
@@ -255,7 +254,7 @@ describe("ReadonlyWsServer end-to-end handshake & encryption", () => {
     return {
       instanceId,
       label: "Personal Tailnet",
-      engineMode: "spike",
+      engineMode: "tailscale",
       backendState: "Running",
       controlUrl: "https://controlplane.tailscale.com",
       magicDnsSuffix: "tail111.ts.net",

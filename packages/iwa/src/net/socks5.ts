@@ -148,6 +148,22 @@ export class SocksDialError extends Error {
   }
 }
 
+export function classifySocksDialError(err: unknown): number {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes("refused")) {
+    return SOCKS_REP_CONNECTION_REFUSED;
+  }
+  if (
+    msg.includes("not allowed") ||
+    msg.includes("access") ||
+    msg.includes("policy") ||
+    msg.includes("loopback")
+  ) {
+    return SOCKS_REP_NOT_ALLOWED;
+  }
+  return SOCKS_REP_HOST_UNREACHABLE;
+}
+
 export interface SocksDialer {
   dial(host: string, port: number): Promise<BidirectionalStream>;
 }
@@ -209,12 +225,7 @@ export class DirectTcpDialer implements SocksDialer {
         throw err;
       }
       const msg = (err as Error).message || String(err);
-      const code = /refused/i.test(msg)
-        ? SOCKS_REP_CONNECTION_REFUSED
-        : /not allowed|access|policy/i.test(msg)
-          ? SOCKS_REP_NOT_ALLOWED
-          : SOCKS_REP_HOST_UNREACHABLE;
-      throw new SocksDialError(code, msg);
+      throw new SocksDialError(classifySocksDialError(err), msg);
     }
   }
 }

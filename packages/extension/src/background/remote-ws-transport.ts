@@ -65,10 +65,6 @@ export class RemoteWsTransport {
     this.handshakeTimeoutMs = options?.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
   }
 
-  getRecord(): ImportedEngineRecord {
-    return this.record;
-  }
-
   isConnected(): boolean {
     return this.connected;
   }

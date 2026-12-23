@@ -1,6 +1,5 @@
 import {
   EngineStatus,
-  FailSafeMode,
   LocalNetworkPermissionState,
   ProxyMode,
   decodeRendezvousUri,
@@ -15,9 +14,20 @@ import {
   LocalAutoRestartState,
   ManagedEngineView,
   PopupCommand,
-  ThemePreference,
 } from "../shared-types.js";
 import { AutoRestartPolicy } from "./auto-restart.js";
+import {
+  DEFAULT_CONFIG,
+  PersistedExtensionConfig,
+  RESERVED_ENGINE_KEYS,
+  VALID_FAIL_SAFE_MODES,
+  VALID_PROXY_MODES,
+  VALID_RECOVER_ACTIONS,
+  VALID_THEMES,
+  hasOwn,
+  persistSessionKey,
+  sanitizePersistedConfig,
+} from "./config-store.js";
 import {
   FAIL_CLOSED_NOTIF_ID,
   FailClosedManager,
@@ -38,40 +48,6 @@ const AUTO_RESTART_ATTEMPTS_STORAGE_KEY = "autoRestartAttempts";
 const STARTUP_DEFERRED_STORAGE_KEY = "startupDeferredReason";
 const LOCAL_BOOT_GRACE_MS = 5000;
 const PREFLIGHT_COALESCE_MS = 250;
-
-const RESERVED_ENGINE_KEYS = new Set(["__local__", "__proto__", "constructor", "prototype"]);
-const VALID_PROXY_MODES = new Set<ProxyMode>(["default", "direct", "tailnet", "combined", "exit_node"]);
-const VALID_FAIL_SAFE_MODES = new Set<FailSafeMode>(["fail_closed", "fail_open"]);
-const VALID_THEMES = new Set<ThemePreference>(["system", "light", "dark"]);
-const VALID_RECOVER_ACTIONS = new Set(["relaunch", "start", "default", "direct"]);
-
-function hasOwn(obj: object, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(obj, key);
-}
-
-interface PersistedExtensionConfig {
-  proxyMode: ProxyMode;
-  failSafeMode: FailSafeMode;
-  theme: ThemePreference;
-  activeEngineId: string | null;
-  localEngineId: string | null;
-  localEngineLabel: string;
-  localEngineDesiredRunning: boolean;
-  profileLabel: string;
-  remoteEngines: Record<string, ImportedEngineRecord>;
-}
-
-const DEFAULT_CONFIG: PersistedExtensionConfig = {
-  proxyMode: "default",
-  failSafeMode: "fail_closed",
-  theme: "system",
-  activeEngineId: null,
-  localEngineId: null,
-  localEngineLabel: "Local Engine",
-  localEngineDesiredRunning: false,
-  profileLabel: "Secondary Profile",
-  remoteEngines: {},
-};
 
 export class ProxyController {
   private config: PersistedExtensionConfig = { ...DEFAULT_CONFIG, remoteEngines: {} };
@@ -185,25 +161,9 @@ export class ProxyController {
     this.readyPromise = this.init();
   }
 
-  private persistSessionKey(key: string, value: unknown): void {
-    const session = chrome.storage?.session;
-    if (!session) return;
-    try {
-      const p =
-        value === null || value === undefined
-          ? session.remove?.([key])
-          : session.set?.({ [key]: value });
-      if (p && typeof p.catch === "function") {
-        void p.catch(() => {});
-      }
-    } catch {
-      // Ignore storage errors in restricted/mock environments
-    }
-  }
-
   private persistAutoRestartAttempts(): void {
     const attempts = this.autoRestartPolicy.exportAttempts();
-    this.persistSessionKey(AUTO_RESTART_ATTEMPTS_STORAGE_KEY, attempts.length > 0 ? attempts : null);
+    persistSessionKey(AUTO_RESTART_ATTEMPTS_STORAGE_KEY, attempts.length > 0 ? attempts : null);
   }
 
   private clearLocalBootingTimer(): void {
@@ -240,22 +200,7 @@ export class ProxyController {
     ]);
 
     if (localData.tsproxyConfig) {
-      const storedCfg = localData.tsproxyConfig as Partial<PersistedExtensionConfig>;
-      const sanitizedRemote: Record<string, ImportedEngineRecord> = {};
-      if (storedCfg.remoteEngines && typeof storedCfg.remoteEngines === "object") {
-        for (const key of Object.keys(storedCfg.remoteEngines)) {
-          if (RESERVED_ENGINE_KEYS.has(key)) continue;
-          const val = storedCfg.remoteEngines[key];
-          if (val && typeof val === "object" && !Array.isArray(val) && val.id === key) {
-            sanitizedRemote[key] = val;
-          }
-        }
-      }
-      this.config = {
-        ...DEFAULT_CONFIG,
-        ...storedCfg,
-        remoteEngines: sanitizedRemote,
-      };
+      this.config = sanitizePersistedConfig(localData.tsproxyConfig);
     }
 
     if (sessionData.failClosedAlert) {
@@ -274,7 +219,7 @@ export class ProxyController {
     ) {
       this.pendingStartupDeferredReason = storedDeferred;
     } else if (storedDeferred !== undefined) {
-      this.persistSessionKey(STARTUP_DEFERRED_STORAGE_KEY, null);
+      persistSessionKey(STARTUP_DEFERRED_STORAGE_KEY, null);
     }
 
     for (const rec of Object.values(this.config.remoteEngines)) {
@@ -426,19 +371,7 @@ export class ProxyController {
         return this.getSnapshot();
       }
       case "engine.launchLocal": {
-        this.startupRecoveryPending = false;
-        this.clearStartupRecoveryTimer();
-        this.cancelAutoRestart();
-        this.clearDeferredStartupWindow();
-        this.autoRestartPolicy.reset();
-        this.persistAutoRestartAttempts();
-        this.pendingMinimizeOnAutoRestart = false;
-        const res = this.localTransport.isConnected()
-          ? await this.localTransport.launchOrFocusIwa()
-          : await this.localTransport.relaunchCrashedIwa();
-        if (!res.ok) {
-          this.lastError = res.error ?? "Failed to launch IWA";
-        }
+        const res = await this.relaunchLocalIwa("Failed to launch IWA");
         this.broadcastState();
         return res;
       }
@@ -550,11 +483,6 @@ export class ProxyController {
         if (cmd.req.method === "engine.down") {
           this.setLocalEngineBooting(false);
         }
-        if (cmd.req.method === "engine.minimize") {
-          const ok = await this.localTransport.minimizeIwa();
-          this.broadcastState();
-          return { ok };
-        }
         if (cmd.req.method === "engine.login" && !cmd.req.params?.authKey) {
           const localStatus = this.localTransport.getStatus();
           const curUrl = localStatus?.browseToUrl;
@@ -600,19 +528,7 @@ export class ProxyController {
           return this.getSnapshot();
         }
         if (cmd.action === "relaunch") {
-          this.startupRecoveryPending = false;
-          this.clearStartupRecoveryTimer();
-          this.cancelAutoRestart();
-          this.clearDeferredStartupWindow();
-          this.autoRestartPolicy.reset();
-          this.persistAutoRestartAttempts();
-          this.pendingMinimizeOnAutoRestart = false;
-          const res = this.localTransport.isConnected()
-            ? await this.localTransport.launchOrFocusIwa()
-            : await this.localTransport.relaunchCrashedIwa();
-          if (!res.ok) {
-            this.lastError = res.error ?? "Failed to relaunch IWA";
-          }
+          const res = await this.relaunchLocalIwa("Failed to relaunch IWA");
           this.broadcastState();
           return res;
         }
@@ -626,6 +542,25 @@ export class ProxyController {
       default:
         throw new Error(`Unknown popup command: ${String((cmd as { type?: unknown }).type)}`);
     }
+  }
+
+  private async relaunchLocalIwa(
+    fallbackError: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    this.startupRecoveryPending = false;
+    this.clearStartupRecoveryTimer();
+    this.cancelAutoRestart();
+    this.clearDeferredStartupWindow();
+    this.autoRestartPolicy.reset();
+    this.persistAutoRestartAttempts();
+    this.pendingMinimizeOnAutoRestart = false;
+    const res = this.localTransport.isConnected()
+      ? await this.localTransport.launchOrFocusIwa()
+      : await this.localTransport.relaunchCrashedIwa();
+    if (!res.ok) {
+      this.lastError = res.error ?? fallbackError;
+    }
+    return res;
   }
 
   private isLocalEnginePaused(): boolean {
@@ -653,18 +588,8 @@ export class ProxyController {
       }
       this.broadcastState();
     } else if (action === "relaunch") {
-      this.startupRecoveryPending = false;
-      this.clearStartupRecoveryTimer();
-      this.cancelAutoRestart();
-      this.clearDeferredStartupWindow();
-      this.autoRestartPolicy.reset();
-      this.persistAutoRestartAttempts();
-      this.pendingMinimizeOnAutoRestart = false;
-      const res = this.localTransport.isConnected()
-        ? await this.localTransport.launchOrFocusIwa()
-        : await this.localTransport.relaunchCrashedIwa();
+      const res = await this.relaunchLocalIwa("Failed to relaunch IWA");
       if (!res.ok) {
-        this.lastError = res.error ?? "Failed to relaunch IWA";
         this.broadcastState();
       }
     } else {
@@ -789,7 +714,7 @@ export class ProxyController {
   private clearDeferredStartupWindow(): void {
     if (this.pendingStartupDeferredReason !== null) {
       this.pendingStartupDeferredReason = null;
-      this.persistSessionKey(STARTUP_DEFERRED_STORAGE_KEY, null);
+      persistSessionKey(STARTUP_DEFERRED_STORAGE_KEY, null);
     }
   }
 
@@ -865,19 +790,17 @@ export class ProxyController {
     }
     if (typeof chrome.windows?.onCreated?.addListener === "function") {
       this.pendingStartupDeferredReason = reason;
-      this.persistSessionKey(STARTUP_DEFERRED_STORAGE_KEY, reason);
+      persistSessionKey(STARTUP_DEFERRED_STORAGE_KEY, reason);
       this.syncFailClosedNotification();
     }
   }
 
-  private cancelAutoRestart(clearState = true): void {
+  private cancelAutoRestart(): void {
     if (this.autoRestartTimer !== null) {
       clearTimeout(this.autoRestartTimer);
       this.autoRestartTimer = null;
     }
-    if (clearState) {
-      this.localAutoRestartState = null;
-    }
+    this.localAutoRestartState = null;
   }
 
   private clearStabilityTimer(): void {
@@ -1487,7 +1410,6 @@ export class ProxyController {
         lastConnectError: tr?.getLastConnectError() ?? null,
         status: st,
         port: rec.port,
-        clientId: rec.clientId,
       });
     }
     return views;
@@ -1500,10 +1422,8 @@ export class ProxyController {
       activeEngineId: this.config.activeEngineId ?? this.config.localEngineId ?? "__local__",
       profileLabel: this.config.profileLabel,
       localIwaOrigin: __TSPROXY_CONFIG__.iwaOrigin,
-      localIwaWindowOpen: this.localTransport.getWindowId() !== null,
       localIwaKnownInstalled: this.hasLocalEngineEntry(),
       localIwaLaunchState: this.localTransport.getLaunchState(),
-      levelOfControl: this.preflight.proxyLevelOfControl,
       preflight: this.preflight,
       theme: this.config.theme,
       combinedConflicts: this.proxyApplier.getCombinedConflicts(),

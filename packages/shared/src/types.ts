@@ -256,7 +256,7 @@ export interface EngineStatus {
   label: string;
   appVersion?: string;
   tailscaleVersion?: string;
-  engineMode: "spike" | "tailscale";
+  engineMode: "tailscale";
   backendState: "Stopped" | "NeedsLogin" | "Starting" | "Running" | "Error";
   networkOffline?: boolean;
   controlUrl: string;
@@ -312,7 +312,6 @@ export type AdminRpcRequest =
   | { reqId: string; method: "engine.revokeAllClients" }
   | { reqId: string; method: "engine.createInvite" }
   | { reqId: string; method: "engine.getStatus" }
-  | { reqId: string; method: "engine.minimize" }
   | { reqId: string; method: "engine.requestLocalNetworkPermission" }
   | { reqId: string; method: "sshRelay.setConfig"; params: Partial<SshRelayConfig> }
   | { reqId: string; method: "proxy.syncMode"; params: { mode: ProxyMode; failClosed: boolean } }
@@ -402,7 +401,7 @@ export function validateRemoteEngineStatus(
   if (typeof raw.instanceId !== "string" || raw.instanceId.length === 0) return null;
   if (expectedInstanceId !== undefined && raw.instanceId !== expectedInstanceId) return null;
   if (typeof raw.label !== "string") return null;
-  if (raw.engineMode !== "tailscale" && raw.engineMode !== "spike") return null;
+  if (raw.engineMode !== "tailscale") return null;
   if (
     typeof raw.backendState !== "string" ||
     !VALID_BACKEND_STATES.has(raw.backendState as EngineStatus["backendState"])

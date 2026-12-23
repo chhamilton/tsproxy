@@ -1,4 +1,9 @@
-import { ParsedCidr, normalizeHost, parseCidr, parseFlexibleIpv4, parseIpv6 } from "./pac.js";
+import {
+  ipInCidrs,
+  normalizeHost,
+  parseFlexibleIpv4,
+  parseIpv6,
+} from "./cidr.js";
 import { EngineStatus, ProxyMode, getNodeShortName } from "./types.js";
 
 export type TargetRouteAction = "tailscale" | "direct" | "block";
@@ -34,36 +39,6 @@ const LAN_CIDRS = [
   "fe80::/10",
   "fc00::/7",
 ] as const;
-
-function v4InParsedCidr(ipNum: number, cidr: ParsedCidr): boolean {
-  return cidr.family === 4 && ((ipNum & cidr.mask) >>> 0) === cidr.net;
-}
-
-function v6InParsedCidr(words: number[], cidr: ParsedCidr): boolean {
-  if (cidr.family !== 6) return false;
-  let remaining = cidr.prefix;
-  for (let i = 0; i < 8 && remaining > 0; i++) {
-    if (remaining >= 16) {
-      if (words[i] !== cidr.words[i]) return false;
-      remaining -= 16;
-    } else {
-      const mask = (0xffff << (16 - remaining)) & 0xffff;
-      if ((words[i]! & mask) !== cidr.words[i]) return false;
-      remaining = 0;
-    }
-  }
-  return true;
-}
-
-function ipInCidrs(v4: number | null, v6: number[] | null, cidrs: readonly string[]): boolean {
-  for (const raw of cidrs) {
-    const parsed = parseCidr(raw);
-    if (!parsed) continue;
-    if (v4 !== null && v4InParsedCidr(v4, parsed)) return true;
-    if (v6 !== null && v6InParsedCidr(v6, parsed)) return true;
-  }
-  return false;
-}
 
 function isLoopbackParsed(h: string, v4: number | null, v6: number[] | null): boolean {
   if (h === "localhost" || h.endsWith(".localhost")) return true;

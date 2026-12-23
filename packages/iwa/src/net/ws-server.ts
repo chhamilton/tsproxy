@@ -40,20 +40,6 @@ import {
   validateWsUpgradeHeaders,
 } from "./ws-framing.js";
 
-export {
-  WS_OPCODE_BINARY,
-  WS_OPCODE_CLOSE,
-  WS_OPCODE_CONT,
-  WS_OPCODE_PING,
-  WS_OPCODE_PONG,
-  WS_OPCODE_TEXT,
-  computeWebSocketAccept,
-  encodeWsCloseFrame,
-  encodeWsFrame,
-  tryDecodeWsClientFrame,
-};
-export type { WsFrameDecodeResult };
-
 const MAX_PRE_AUTH_WS_BYTES = 16 * 1024;
 
 const textEncoder = new TextEncoder();
@@ -199,10 +185,6 @@ export class ReadonlyWsServer {
 
   getPort(): number | null {
     return this.port;
-  }
-
-  getConnectedClientCount(): number {
-    return this.sessions.size;
   }
 
   getDiagnostics(): WsServerDiagnostics {
