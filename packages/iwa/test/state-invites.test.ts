@@ -563,4 +563,60 @@ describe("IwaStateStore single-use invites", () => {
     await store.revokeAllClients();
     expect(store.getPendingInviteStatus(now + 10)).toBeNull();
   });
+
+  it("normalizes legacy sshRelay state and preserves local customPort overrides independently of defaultPort", async () => {
+    // Seed legacy persisted state lacking defaultPort / customPort
+    const first = new IwaStateStore();
+    const initial = await first.init();
+    const kv = memDb.dbs.get("tsproxy-iwa-v1")!.get("kv")!;
+    kv.set("engine_state", {
+      ...initial,
+      sshRelay: { enabled: true, port: 64123 },
+    });
+
+    const reloaded = new IwaStateStore();
+    const st = await reloaded.init();
+    expect(st.sshRelay).toEqual({
+      enabled: true,
+      port: 64123,
+      defaultPort: 64123,
+      customPort: null,
+    });
+
+    // Updating derived defaultPort updates effective port when no local override is set
+    const afterDerived = await reloaded.updateSshRelayConfig({ defaultPort: 62417 });
+    expect(afterDerived).toEqual({
+      enabled: true,
+      port: 62417,
+      defaultPort: 62417,
+      customPort: null,
+    });
+
+    // Setting a local custom override keeps defaultPort intact
+    const afterCustom = await reloaded.updateSshRelayConfig({ customPort: 63999 });
+    expect(afterCustom).toEqual({
+      enabled: true,
+      port: 63999,
+      defaultPort: 62417,
+      customPort: 63999,
+    });
+
+    // Updating defaultPort later does NOT overwrite active local customPort
+    const afterDerived2 = await reloaded.updateSshRelayConfig({ defaultPort: 62888 });
+    expect(afterDerived2).toEqual({
+      enabled: true,
+      port: 63999,
+      defaultPort: 62888,
+      customPort: 63999,
+    });
+
+    // Clearing customPort reverts effective port to defaultPort
+    const afterClear = await reloaded.updateSshRelayConfig({ customPort: null });
+    expect(afterClear).toEqual({
+      enabled: true,
+      port: 62888,
+      defaultPort: 62888,
+      customPort: null,
+    });
+  });
 });

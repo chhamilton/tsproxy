@@ -1,10 +1,13 @@
 import {
+  ADMIN_PROTOCOL_VERSION,
   ActiveInviteStatus,
   AdminPortInbound,
   AdminPortOutbound,
   AdminRpcRequest,
   EngineStatus,
+  IWA_ADMIN_CAPABILITIES,
   LocalNetworkPermissionState,
+  MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
   formatCountdown,
 } from "@tsproxy/shared";
 import {
@@ -50,6 +53,9 @@ interface StubElements {
   permTitle: HTMLElement;
   permBody: HTMLElement;
   permActionBtn: HTMLButtonElement;
+  sshCallout: HTMLElement;
+  sshCalloutTitle: HTMLElement;
+  sshCalloutBody: HTMLElement;
   mainDot: HTMLElement;
   mainLabel: HTMLElement;
   sshDot: HTMLElement;
@@ -101,6 +107,16 @@ function buildPassiveDom(): StubElements {
   permActionBtn.textContent = "Grant Local Network Access";
   permActions.append(permActionBtn);
   permCallout.append(permTitle, permBody, permActions);
+
+  const sshCallout = document.createElement("section");
+  sshCallout.className = "ssh-callout";
+  sshCallout.dataset.callout = "ssh-relay-warning";
+  sshCallout.hidden = true;
+  const sshCalloutTitle = document.createElement("div");
+  sshCalloutTitle.className = "ssh-callout-title";
+  const sshCalloutBody = document.createElement("div");
+  sshCalloutBody.className = "ssh-callout-body";
+  sshCallout.append(sshCalloutTitle, sshCalloutBody);
 
   const sectionPresence = document.createElement("section");
   sectionPresence.className = "section";
@@ -194,7 +210,7 @@ function buildPassiveDom(): StubElements {
   copyFeedback.className = "feedback";
 
   sectionShare.append(shareLabel, shareRow, shareMeta, copyFeedback);
-  card.append(header, note, permCallout, sectionPresence, sectionShare);
+  card.append(header, note, permCallout, sshCallout, sectionPresence, sectionShare);
   root.appendChild(card);
 
   return {
@@ -203,6 +219,9 @@ function buildPassiveDom(): StubElements {
     permTitle,
     permBody,
     permActionBtn,
+    sshCallout,
+    sshCalloutTitle,
+    sshCalloutBody,
     mainDot,
     mainLabel,
     sshDot,
@@ -271,6 +290,7 @@ if (typeof ResizeObserver !== "undefined") {
 let latestStatus: EngineStatus | null = null;
 let adminPort: chrome.runtime.Port | null = null;
 let mainExtConnected = false;
+let extensionIncompatibleMsg: string | null = null;
 let reconnectTimer: number | null = null;
 let backoffMs = 300;
 let inviteTickTimer: number | null = null;
@@ -330,8 +350,15 @@ function renderInviteUi(): void {
 }
 
 function renderUi(): void {
-  ui.mainDot.className = mainExtConnected ? "dot dot-ok" : "dot dot-warn";
-  ui.mainLabel.textContent = mainExtConnected ? "Connected" : "Waiting for extension";
+  if (extensionIncompatibleMsg) {
+    ui.mainDot.className = "dot dot-err";
+    ui.mainLabel.textContent = "Extension update required";
+    ui.mainLabel.title = extensionIncompatibleMsg;
+  } else {
+    ui.mainDot.className = mainExtConnected ? "dot dot-ok" : "dot dot-warn";
+    ui.mainLabel.textContent = mainExtConnected ? "Connected" : "Waiting for extension";
+    ui.mainLabel.title = "";
+  }
 
   if (!latestStatus) return;
 
@@ -363,19 +390,21 @@ function renderUi(): void {
 
   const sshDiag = latestStatus.sshRelayDiag;
   const sshEnabled = sshDiag?.enabled ?? latestStatus.sshRelayConfig?.enabled ?? false;
+  const sshConflictPort = sshDiag?.targetPort ?? latestStatus.sshRelayConfig?.port ?? null;
   if (sshDiag?.listening && sshDiag.port !== null) {
     ui.sshDot.className = "dot dot-ok";
     const sessionSuffix = sshDiag.activeSessions > 0 ? ` (${sshDiag.activeSessions} active)` : "";
     ui.sshLabel.textContent = `Listening :${sshDiag.port}${sessionSuffix}`;
     ui.sshLabel.title = sshDiag.lastRoute ?? "";
+  } else if (sshDiag?.lastError) {
+    ui.sshDot.className = "dot dot-err";
+    ui.sshLabel.textContent =
+      sshConflictPort !== null ? `Port :${sshConflictPort} unavailable` : "Bind error";
+    ui.sshLabel.title = sshDiag.lastError;
   } else if (!sshEnabled) {
     ui.sshDot.className = "dot dot-off";
     ui.sshLabel.textContent = "Disabled";
     ui.sshLabel.title = "";
-  } else if (sshDiag?.lastError) {
-    ui.sshDot.className = "dot dot-err";
-    ui.sshLabel.textContent = "Bind error";
-    ui.sshLabel.title = sshDiag.lastError;
   } else {
     ui.sshDot.className = "dot dot-warn";
     ui.sshLabel.textContent = "Starting…";
@@ -396,7 +425,26 @@ function renderUi(): void {
 
   renderInviteUi();
   renderPermissionCallout();
+  renderSshRelayCallout();
   maybeAutoPromptLocalNetwork();
+}
+
+function renderSshRelayCallout(): void {
+  const sshDiag = latestStatus?.sshRelayDiag;
+  if (!sshDiag?.lastError || sshDiag.listening) {
+    ui.sshCallout.hidden = true;
+    return;
+  }
+  const conflictPort = sshDiag.targetPort ?? latestStatus?.sshRelayConfig?.port ?? null;
+  ui.sshCallout.hidden = false;
+  ui.sshCalloutTitle.textContent =
+    conflictPort !== null
+      ? `SSH Relay Port ${conflictPort} Unavailable`
+      : "SSH Relay Port Unavailable";
+  ui.sshCalloutBody.textContent =
+    conflictPort !== null
+      ? `${sshDiag.lastError}. TsProxy will not automatically choose another port. Free 127.0.0.1:${conflictPort} or set a local port override in the TsProxy extension (Settings → SSH / SFTP Relay).`
+      : sshDiag.lastError;
 }
 
 function renderPermissionCallout(): void {
@@ -796,11 +844,31 @@ function connectAdminPort(): void {
     renderUi();
 
     if (latestStatus) {
-      sendToAdminPort({ type: "ANNOUNCE", status: latestStatus });
+      sendToAdminPort({
+        type: "ANNOUNCE",
+        status: latestStatus,
+        protocolVersion: ADMIN_PROTOCOL_VERSION,
+        minExtensionProtocolVersion: MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
+        capabilities: [...IWA_ADMIN_CAPABILITIES],
+      });
     }
 
     port.onMessage.addListener((raw: unknown) => {
       const msg = raw as AdminPortOutbound;
+      if (msg?.type === "HELLO") {
+        const extProto = typeof msg.protocolVersion === "number" ? msg.protocolVersion : 1;
+        const minIwaProto =
+          typeof msg.minIwaProtocolVersion === "number" ? msg.minIwaProtocolVersion : 1;
+        if (ADMIN_PROTOCOL_VERSION < minIwaProto) {
+          extensionIncompatibleMsg = `TsProxy extension v${msg.appVersion} requires a newer TsProxy IWA (protocol v${minIwaProto}+, running v${ADMIN_PROTOCOL_VERSION}).`;
+        } else if (extProto < MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION) {
+          extensionIncompatibleMsg = `TsProxy IWA requires a newer TsProxy extension (protocol v${MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION}+, connected v${extProto}).`;
+        } else {
+          extensionIncompatibleMsg = null;
+        }
+        renderUi();
+        return;
+      }
       if (msg?.type === "RPC_REQUEST") {
         if (msg.req.method === "engine.requestLocalNetworkPermission") {
           void triggerLocalNetworkPermissionPrompt(true);
@@ -821,6 +889,7 @@ function connectAdminPort(): void {
         adminPort = null;
       }
       mainExtConnected = false;
+      extensionIncompatibleMsg = null;
       renderUi();
       scheduleAdminReconnect();
     });

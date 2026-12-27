@@ -8,6 +8,7 @@ import {
   SshRelayConfig,
   SshRelayDiagnostics,
   buildNasshRelayOptions,
+  hasAdminCapability,
 } from "@tsproxy/shared";
 import { sendCommand } from "../rpc.js";
 import { copyWithFeedback } from "../utils.js";
@@ -27,9 +28,19 @@ export function SshRelayCard({
   onNotice,
   onError,
 }: SshRelayCardProps) {
+  const supportsPortOverride = hasAdminCapability(st, "sshRelay.portOverride");
+  const defaultRelayPort = st.sshRelayConfig?.defaultPort ?? st.sshRelayConfig?.port ?? null;
+  const customRelayPort = supportsPortOverride ? (st.sshRelayConfig?.customPort ?? null) : null;
+
   const [sshRelayEnabled, setSshRelayEnabled] = useState(st.sshRelayConfig?.enabled ?? false);
   const [sshRelayPort, setSshRelayPort] = useState(
-    st.sshRelayConfig?.port ? String(st.sshRelayConfig.port) : ""
+    supportsPortOverride
+      ? customRelayPort !== null
+        ? String(customRelayPort)
+        : ""
+      : st.sshRelayConfig?.port
+        ? String(st.sshRelayConfig.port)
+        : ""
   );
   const [showPortEditor, setShowPortEditor] = useState(false);
   const [sshRelayBusy, setSshRelayBusy] = useState(false);
@@ -38,9 +49,22 @@ export function SshRelayCard({
     if (!st.sshRelayConfig) return;
     setSshRelayEnabled(st.sshRelayConfig.enabled);
     if (!showPortEditor) {
-      setSshRelayPort(String(st.sshRelayConfig.port));
+      setSshRelayPort(
+        supportsPortOverride
+          ? st.sshRelayConfig.customPort != null
+            ? String(st.sshRelayConfig.customPort)
+            : ""
+          : String(st.sshRelayConfig.port)
+      );
     }
-  }, [st.instanceId, st.sshRelayConfig?.enabled, st.sshRelayConfig?.port, showPortEditor]);
+  }, [
+    st.instanceId,
+    st.sshRelayConfig?.enabled,
+    st.sshRelayConfig?.port,
+    st.sshRelayConfig?.customPort,
+    supportsPortOverride,
+    showPortEditor,
+  ]);
 
   const copyStr = (val: string, desc: string) => copyWithFeedback(val, desc, onNotice, onError);
 
@@ -73,7 +97,35 @@ export function SshRelayCard({
   };
 
   const handleSaveSshRelayPort = async (portStr: string) => {
-    const parsedPort = Number(portStr.trim());
+    const trimmed = portStr.trim();
+    if (trimmed === "" && supportsPortOverride) {
+      setSshRelayBusy(true);
+      try {
+        const res = await sendCommand<{ config: SshRelayConfig; diag?: SshRelayDiagnostics }>({
+          type: "engine.adminRpc",
+          req: {
+            method: "sshRelay.setConfig",
+            params: { port: null },
+          },
+        });
+        setShowPortEditor(false);
+        const resolvedPort = res?.diag?.port ?? res?.config?.port ?? defaultRelayPort;
+        onNotice(
+          res?.diag?.listening && resolvedPort !== null
+            ? `SSH relay now listening on default port 127.0.0.1:${resolvedPort}.`
+            : resolvedPort !== null
+              ? `SSH relay using default port (127.0.0.1:${resolvedPort}).`
+              : "SSH relay reverted to default port."
+        );
+      } catch (err) {
+        onError((err as Error).message);
+      } finally {
+        setSshRelayBusy(false);
+      }
+      return;
+    }
+
+    const parsedPort = Number(trimmed);
     if (
       !Number.isInteger(parsedPort) ||
       parsedPort < SSH_RELAY_PORT_MIN ||
@@ -108,25 +160,36 @@ export function SshRelayCard({
 
   const sshDiag = st.sshRelayDiag;
   const relayEnabled = sshDiag?.enabled ?? st.sshRelayConfig?.enabled ?? false;
-  const activeRelayPort = sshDiag?.port ?? st.sshRelayConfig?.port ?? null;
+  const activeRelayPort =
+    sshDiag?.listening && sshDiag.port !== null
+      ? sshDiag.port
+      : (st.sshRelayConfig?.port ?? sshDiag?.port ?? null);
   const relayOptionsStr = activeRelayPort !== null ? buildNasshRelayOptions(activeRelayPort) : "";
   const relayStatusLabel = sshDiag?.listening
     ? `Listening :${sshDiag.port}`
-    : !relayEnabled
-      ? "Disabled"
-      : sshDiag?.lastError
-        ? "Bind Error"
+    : sshDiag?.lastError
+      ? "Bind Error"
+      : !relayEnabled
+        ? "Disabled"
         : "Starting…";
   const relayDotClass = sshDiag?.listening
     ? "dot dot-ok"
-    : !relayEnabled
-      ? "dot dot-off"
-      : sshDiag?.lastError
-        ? "dot dot-err"
+    : sshDiag?.lastError
+      ? "dot dot-err"
+      : !relayEnabled
+        ? "dot dot-off"
         : "dot dot-warn";
   const togglePortEditor = () => {
     if (!showPortEditor) {
-      setSshRelayPort(activeRelayPort !== null ? String(activeRelayPort) : "");
+      setSshRelayPort(
+        supportsPortOverride
+          ? customRelayPort !== null
+            ? String(customRelayPort)
+            : ""
+          : activeRelayPort !== null
+            ? String(activeRelayPort)
+            : ""
+      );
       setShowPortEditor(true);
     } else {
       setShowPortEditor(false);
@@ -234,14 +297,18 @@ export function SshRelayCard({
           }}
         >
           <span class="muted" style={{ fontSize: "11px" }}>
-            Auto-assigned and persisted per profile. Override only to match existing
-            Terminal/SSH configs.
+            {supportsPortOverride
+              ? `Default port (${defaultRelayPort ?? "auto"}) is derived from your tailnet identity. Leave empty to use the default, or enter a local override for this device.`
+              : "Auto-assigned and persisted per profile. Update the TsProxy IWA for tailnet-derived default ports."}
           </span>
           <div class="row">
             <input
               class="input mono"
               type="number"
               aria-label="SSH Relay Port"
+              placeholder={
+                supportsPortOverride && defaultRelayPort !== null ? String(defaultRelayPort) : ""
+              }
               min={SSH_RELAY_PORT_MIN}
               max={SSH_RELAY_PORT_MAX}
               value={sshRelayPort}
@@ -255,7 +322,15 @@ export function SshRelayCard({
               class="btn btn-sm"
               disabled={sshRelayBusy}
               onClick={() => {
-                setSshRelayPort(activeRelayPort !== null ? String(activeRelayPort) : "");
+                setSshRelayPort(
+                  supportsPortOverride
+                    ? customRelayPort !== null
+                      ? String(customRelayPort)
+                      : ""
+                    : activeRelayPort !== null
+                      ? String(activeRelayPort)
+                      : ""
+                );
                 setShowPortEditor(false);
               }}
             >

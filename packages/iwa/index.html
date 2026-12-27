@@ -18,6 +18,7 @@
         --warn: #f59e0b;
         --warn-text: #fcd34d;
         --err: #ef4444;
+        --err-text: #fca5a5;
         --off: #64748b;
       }
       @media (prefers-color-scheme: light) {
@@ -33,6 +34,7 @@
           --warn: #d97706;
           --warn-text: #92400e;
           --err: #dc2626;
+          --err-text: #991b1b;
           --off: #94a3b8;
         }
       }
@@ -184,6 +186,27 @@
         display: flex;
         gap: 8px;
         margin-top: 2px;
+      }
+      .ssh-callout {
+        background: rgba(239, 68, 68, 0.12);
+        border: 1px solid rgba(239, 68, 68, 0.45);
+        border-radius: 8px;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .ssh-callout[hidden] { display: none; }
+      .ssh-callout-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--err-text);
+      }
+      .ssh-callout-body {
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--text);
+        word-break: break-word;
       }
       .feedback { font-size: 12px; color: var(--ok); min-height: 16px; }
     </style>

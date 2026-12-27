@@ -195,12 +195,17 @@ export class ReadonlyWsServer {
     this.port = port;
   }
 
-  async start(preferredPort: number, options?: { allowFallback?: boolean }): Promise<number> {
+  async start(
+    preferredPort: number,
+    options?: { allowFallback?: boolean; excludePorts?: readonly number[] }
+  ): Promise<number> {
     if (this.running && this.port !== null) {
       return this.port;
     }
 
-    const hasValidPreferred = preferredPort >= 32768 && preferredPort <= 65535;
+    const excluded = new Set<number>(options?.excludePorts ?? []);
+    const hasValidPreferred =
+      preferredPort >= 32768 && preferredPort <= 65535 && !excluded.has(preferredPort);
     const allowFallback = options?.allowFallback !== false || !hasValidPreferred;
 
     const candidates: number[] = [];
@@ -208,10 +213,10 @@ export class ReadonlyWsServer {
       candidates.push(preferredPort);
     }
     if (allowFallback) {
-      for (let i = 0; i < 12; i++) {
+      for (let i = 0; i < 24 && candidates.length < 13; i++) {
         const rand =
           CONTROL_PORT_MIN + Math.floor(Math.random() * (CONTROL_PORT_MAX - CONTROL_PORT_MIN + 1));
-        if (!candidates.includes(rand)) {
+        if (!excluded.has(rand) && !candidates.includes(rand)) {
           candidates.push(rand);
         }
       }

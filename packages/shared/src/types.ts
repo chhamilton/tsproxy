@@ -28,6 +28,55 @@ export const SSH_RELAY_DEFAULT_ALLOWED_ORIGINS = [
   "chrome-extension://iodihamcpbpeioajjeobimgagajmlibd",
 ] as const;
 
+export function isValidSshRelayPort(port: unknown): port is number {
+  return (
+    typeof port === "number" &&
+    Number.isInteger(port) &&
+    port >= SSH_RELAY_PORT_MIN &&
+    port <= SSH_RELAY_PORT_MAX
+  );
+}
+
+function hashString32(input: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  // Murmur3 fmix32 avalanche for uniform modulo distribution
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+/**
+ * Derive a deterministic SSH relay port in SSH_RELAY_AUTO_PORT_MIN..MAX from
+ * the signed-in Tailnet identity. Returns null when no Tailnet identity is
+ * available yet (e.g., standard Tailscale before login).
+ */
+export function deriveTailnetSshRelayPort(identity: {
+  controlUrl?: string | null;
+  magicDnsSuffix?: string | null;
+  tailnetName?: string | null;
+}): number | null {
+  const suffix = (identity.magicDnsSuffix ?? "").trim().replace(/\.+$/, "").toLowerCase();
+  const name = (identity.tailnetName ?? "").trim().toLowerCase();
+  const customControl = normalizeControlUrlPref(identity.controlUrl)
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  const tailnetId = suffix || name || customControl;
+  if (!tailnetId) {
+    return null;
+  }
+  const ctrl = resolveControlUrl(identity.controlUrl).replace(/\/+$/, "").toLowerCase();
+  const key = `tsproxy-ssh-relay-v1\0${ctrl}\0${tailnetId}`;
+  const span = SSH_RELAY_AUTO_PORT_MAX - SSH_RELAY_AUTO_PORT_MIN + 1;
+  return SSH_RELAY_AUTO_PORT_MIN + (hashString32(key) % span);
+}
+
 export function pickRandomSshRelayPort(excludePort?: number): number {
   const span = SSH_RELAY_AUTO_PORT_MAX - SSH_RELAY_AUTO_PORT_MIN + 1;
   for (let i = 0; i < 16; i++) {
@@ -43,13 +92,19 @@ export function pickRandomSshRelayPort(excludePort?: number): number {
 
 export interface SshRelayConfig {
   enabled: boolean;
+  /** Effective configured port (customPort ?? defaultPort). */
   port: number;
+  /** Tailnet-derived default port (or synced/fallback port before tailnet identity is known). */
+  defaultPort?: number;
+  /** Local device override port; null/undefined uses defaultPort. */
+  customPort?: number | null;
 }
 
 export interface SshRelayDiagnostics {
   enabled: boolean;
   listening: boolean;
   port: number | null;
+  targetPort?: number | null;
   activeSessions: number;
   totalSessions: number;
   lastRoute: string | null;
@@ -59,9 +114,12 @@ export interface SshRelayDiagnostics {
 }
 
 export function defaultSshRelayConfig(excludePort?: number): SshRelayConfig {
+  const port = pickRandomSshRelayPort(excludePort);
   return {
     enabled: false,
-    port: pickRandomSshRelayPort(excludePort),
+    port,
+    defaultPort: port,
+    customPort: null,
   };
 }
 
@@ -251,10 +309,47 @@ export interface UdpBridgeDiagnostics {
   lastError: string | null;
 }
 
+export const ADMIN_PROTOCOL_VERSION = 2;
+export const MIN_SUPPORTED_IWA_PROTOCOL_VERSION = 1;
+export const MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION = 1;
+
+export type AdminCapability = "sshRelay.portOverride" | "sshRelay.syncedDefaultPort";
+
+export const IWA_ADMIN_CAPABILITIES: readonly AdminCapability[] = [
+  "sshRelay.portOverride",
+  "sshRelay.syncedDefaultPort",
+];
+
+export const EXTENSION_ADMIN_CAPABILITIES: readonly AdminCapability[] = [
+  "sshRelay.portOverride",
+  "sshRelay.syncedDefaultPort",
+];
+
+export function hasAdminCapability(
+  status: Pick<EngineStatus, "capabilities" | "sshRelayConfig"> | null | undefined,
+  capability: AdminCapability
+): boolean {
+  if (!status) return false;
+  if (Array.isArray(status.capabilities)) {
+    return status.capabilities.includes(capability);
+  }
+  if (
+    capability === "sshRelay.portOverride" &&
+    status.sshRelayConfig &&
+    (status.sshRelayConfig.defaultPort !== undefined ||
+      status.sshRelayConfig.customPort !== undefined)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface EngineStatus {
   instanceId: string;
   label: string;
   appVersion?: string;
+  protocolVersion?: number;
+  capabilities?: AdminCapability[];
   tailscaleVersion?: string;
   engineMode: "tailscale";
   backendState: "Stopped" | "NeedsLogin" | "Starting" | "Running" | "Error";
@@ -313,12 +408,28 @@ export type AdminRpcRequest =
   | { reqId: string; method: "engine.createInvite" }
   | { reqId: string; method: "engine.getStatus" }
   | { reqId: string; method: "engine.requestLocalNetworkPermission" }
-  | { reqId: string; method: "sshRelay.setConfig"; params: Partial<SshRelayConfig> }
+  | {
+      reqId: string;
+      method: "sshRelay.setConfig";
+      params: {
+        enabled?: boolean;
+        /** Local custom port override (32768-65535), or null to clear the override and revert to defaultPort. */
+        port?: number | null;
+        /** Synced default port from chrome.storage.sync (applied only before tailnet identity is derived). */
+        syncedDefaultPort?: number;
+      };
+    }
   | { reqId: string; method: "proxy.syncMode"; params: { mode: ProxyMode; failClosed: boolean } }
   | { reqId: string; method: "control.ping" };
 
 export type AdminPortInbound =
-  | { type: "ANNOUNCE"; status: EngineStatus }
+  | {
+      type: "ANNOUNCE";
+      status: EngineStatus;
+      protocolVersion?: number;
+      minExtensionProtocolVersion?: number;
+      capabilities?: AdminCapability[];
+    }
   | { type: "STATUS_UPDATE"; status: EngineStatus }
   | { type: "RPC_RESPONSE"; reqId: string; ok: true; result?: unknown }
   | { type: "RPC_RESPONSE"; reqId: string; ok: false; error: string }
@@ -326,6 +437,13 @@ export type AdminPortInbound =
   | { type: "SHUTTING_DOWN" };
 
 export type AdminPortOutbound =
+  | {
+      type: "HELLO";
+      appVersion: string;
+      protocolVersion: number;
+      minIwaProtocolVersion: number;
+      capabilities?: AdminCapability[];
+    }
   | { type: "RPC_REQUEST"; req: AdminRpcRequest }
   | { type: "HEARTBEAT_ACK"; ts: number };
 
@@ -471,6 +589,8 @@ export function sanitizeStatusForReadonly(status: EngineStatus): EngineStatus {
     sshRelayConfig: _ignoredSshCfg,
     sshRelayDiag: _ignoredSshDiag,
     effectiveProxyMode: _ignoredProxyMode,
+    protocolVersion: _ignoredProtocolVersion,
+    capabilities: _ignoredCapabilities,
     ...safe
   } = status;
   if (safe.socksDiag) {

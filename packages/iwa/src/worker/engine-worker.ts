@@ -1,14 +1,21 @@
 import "../wasm/wasm_exec.js";
 import {
+  ADMIN_PROTOCOL_VERSION,
   AdminPortInbound,
   AdminRpcRequest,
   ClockStats,
   EngineStatus,
+  IWA_ADMIN_CAPABILITIES,
   LocalNetworkPermissionState,
+  MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
   PeerInfo,
   ProxyMode,
+  SSH_RELAY_PORT_MAX,
+  SSH_RELAY_PORT_MIN,
   TailscalePrefs,
   UdpBridgeDiagnostics,
+  deriveTailnetSshRelayPort,
+  isValidSshRelayPort,
   resolveControlUrl,
 } from "@tsproxy/shared";
 import { CorpRelayV4Server } from "../net/corp-relay-v4.js";
@@ -84,6 +91,7 @@ let wasmRuntimeLoadPromise: Promise<void> | null = null;
 let networkListenersAttached = false;
 let engineGen = 0;
 let engineStartChain: Promise<void> = Promise.resolve();
+let sshRelayConfigChain: Promise<void> = Promise.resolve();
 let wasmReadyPromise: Promise<void> | null = null;
 let inviteExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -149,9 +157,58 @@ function clearInviteExpiryTimer(): void {
   }
 }
 
-function getSshRelayExcludePorts(fallbackControlPort: number): number[] {
-  const controlPort = wsServer?.getPort() ?? fallbackControlPort;
-  return controlPort ? [controlPort] : [];
+function enqueueSshRelayOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = sshRelayConfigChain.catch(() => {}).then(fn);
+  sshRelayConfigChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function getCurrentTailnetSshRelayDefaultPort(): number | null {
+  if (!storeInitialized) return null;
+  const st = store.getState();
+  const snap = latestWasmSnapshot;
+  return deriveTailnetSshRelayPort({
+    controlUrl: snap?.controlUrl || st.prefs.controlUrl,
+    magicDnsSuffix: snap?.magicDnsSuffix ?? "",
+    tailnetName: snap?.tailnetName ?? "",
+  });
+}
+
+function reconcileTailnetDefaultSshRelayPort(): void {
+  if (isShuttingDown || !storeInitialized) {
+    return;
+  }
+  const derivedPort = getCurrentTailnetSshRelayDefaultPort();
+  if (derivedPort === null) {
+    return;
+  }
+  void enqueueSshRelayOp(async () => {
+    if (isShuttingDown || !storeInitialized) {
+      return;
+    }
+    const cur = store.getState().sshRelay;
+    const curDefault = isValidSshRelayPort(cur.defaultPort) ? cur.defaultPort : cur.port;
+    if (curDefault === derivedPort) {
+      return;
+    }
+    const updated = await store.updateSshRelayConfig({ defaultPort: derivedPort });
+    if (
+      updated.enabled &&
+      updated.customPort == null &&
+      sshRelayServer &&
+      sshRelayServer.getPort() !== updated.port
+    ) {
+      try {
+        await sshRelayServer.start(updated.port, { allowFallback: false });
+      } catch {
+        // Never switch ports automatically; diagnostic warning is recorded on sshRelayServer.
+      }
+    }
+    broadcastAll();
+  });
 }
 
 function handleNetworkEvent(reason: string, forceReset: boolean): void {
@@ -281,6 +338,8 @@ function buildStatus(): EngineStatus {
     instanceId: st.instanceId,
     label: st.label,
     appVersion: __TSPROXY_CONFIG__.appVersion,
+    protocolVersion: ADMIN_PROTOCOL_VERSION,
+    capabilities: [...IWA_ADMIN_CAPABILITIES],
     tailscaleVersion: snap?.tailscaleVersion || undefined,
     engineMode: "tailscale",
     backendState,
@@ -493,6 +552,7 @@ async function runStartWasmEngineInstance(gen: number, prefs: TailscalePrefs): P
           try {
             latestWasmSnapshot = JSON.parse(rawJson) as WasmSnapshotPayload;
             wasmError = null;
+            reconcileTailnetDefaultSshRelayPort();
             broadcastAll();
           } catch (err) {
             wasmError = `Invalid WASM snapshot: ${(err as Error).message}`;
@@ -568,15 +628,16 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   );
 
   try {
+    const wsExclude = [st.sshRelay.port];
     const boundPort =
-      st.controlPort >= 32768 && st.controlPort <= 65535
+      st.controlPort >= 32768 && st.controlPort <= 65535 && st.controlPort !== st.sshRelay.port
         ? await retryPreferredPort(
             6,
             250,
-            () => wsServer!.start(st.controlPort, { allowFallback: false }),
-            () => wsServer!.start(st.controlPort)
+            () => wsServer!.start(st.controlPort, { allowFallback: false, excludePorts: wsExclude }),
+            () => wsServer!.start(st.controlPort, { excludePorts: wsExclude })
           )
-        : await wsServer.start(st.controlPort);
+        : await wsServer.start(st.controlPort, { excludePorts: wsExclude });
     await store.setControlPort(boundPort);
     wsBindError = null;
   } catch (err) {
@@ -621,26 +682,13 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
   sshRelayServer.setEnabledState(st.sshRelay.enabled);
   if (st.sshRelay.enabled) {
     try {
-      const excludePorts = getSshRelayExcludePorts(st.controlPort);
-      const boundPort = await retryPreferredPort(
-        6,
-        250,
-        () =>
-          sshRelayServer!.start(st.sshRelay.port, {
-            allowFallback: false,
-            excludePorts,
-          }),
-        () =>
-          sshRelayServer!.start(st.sshRelay.port, {
-            allowFallback: true,
-            excludePorts,
-          })
+      await retryPreferredPort(6, 250, () =>
+        sshRelayServer!.start(st.sshRelay.port, {
+          allowFallback: false,
+        })
       );
-      if (boundPort !== st.sshRelay.port) {
-        await store.updateSshRelayConfig({ port: boundPort });
-      }
     } catch {
-      // Diagnostic error already recorded on sshRelayServer
+      // Never switch ports automatically; diagnostic warning is recorded on sshRelayServer.
     }
   }
 
@@ -651,7 +699,13 @@ async function handleInit(msg: Extract<WorkerInbound, { type: "init" }>): Promis
 
   // Announce immediately so the extension launch handshake completes well within its timeout
   // while Go/WASM loads and initializes asynchronously.
-  postInbound({ type: "ANNOUNCE", status: buildStatus() });
+  postInbound({
+    type: "ANNOUNCE",
+    status: buildStatus(),
+    protocolVersion: ADMIN_PROTOCOL_VERSION,
+    minExtensionProtocolVersion: MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
+    capabilities: [...IWA_ADMIN_CAPABILITIES],
+  });
 
   wasmReadyPromise = startWasmEngineInstance(st.prefs);
 
@@ -788,55 +842,105 @@ async function handleRpc(req: AdminRpcRequest, source?: WorkerRpcSource): Promis
         break;
       }
       case "sshRelay.setConfig": {
-        const cur = store.getState().sshRelay;
-        const nextEnabled =
-          req.params.enabled !== undefined ? Boolean(req.params.enabled) : cur.enabled;
-        const explicitPort = req.params.port;
-        if (nextEnabled) {
-          const requestedPort = explicitPort ?? cur.port;
-          const allowFallback = explicitPort === undefined;
-          const excludePorts = getSshRelayExcludePorts(store.getState().controlPort);
-          let boundPort = requestedPort;
-          if (sshRelayServer) {
+        result = await enqueueSshRelayOp(async () => {
+          const cur = store.getState().sshRelay;
+          const curDefault = isValidSshRelayPort(cur.defaultPort) ? cur.defaultPort : cur.port;
+          const curCustom = isValidSshRelayPort(cur.customPort) ? cur.customPort : null;
+
+          const derivedDefault = getCurrentTailnetSshRelayDefaultPort();
+          let nextDefaultPort = derivedDefault ?? curDefault;
+          if (
+            req.params.syncedDefaultPort !== undefined &&
+            derivedDefault === null &&
+            isValidSshRelayPort(req.params.syncedDefaultPort)
+          ) {
+            nextDefaultPort = req.params.syncedDefaultPort;
+          }
+
+          let nextCustomPort = curCustom;
+          if (req.params.port === null) {
+            nextCustomPort = null;
+          } else if (req.params.port !== undefined) {
+            if (!isValidSshRelayPort(req.params.port)) {
+              throw new Error(
+                `SSH relay port must be an integer between ${SSH_RELAY_PORT_MIN} and ${SSH_RELAY_PORT_MAX}`
+              );
+            }
+            nextCustomPort = req.params.port;
+          }
+
+          const nextEnabled =
+            req.params.enabled !== undefined ? Boolean(req.params.enabled) : cur.enabled;
+          const targetPort = nextCustomPort ?? nextDefaultPort;
+          const isPureSyncUpdate =
+            req.params.enabled === undefined &&
+            req.params.port === undefined &&
+            req.params.syncedDefaultPort !== undefined;
+
+          if (isPureSyncUpdate) {
+            if (nextDefaultPort === curDefault) {
+              return { config: { ...cur }, diag: sshRelayServer?.getDiagnostics() };
+            }
+            const updated = await store.updateSshRelayConfig({ defaultPort: nextDefaultPort });
+            if (
+              updated.enabled &&
+              updated.customPort == null &&
+              sshRelayServer &&
+              sshRelayServer.getPort() !== updated.port
+            ) {
+              try {
+                await sshRelayServer.start(updated.port, { allowFallback: false });
+              } catch {
+                // Never switch ports automatically; diagnostic warning is recorded on sshRelayServer.
+              }
+            }
+            broadcastAll();
+            return { config: updated, diag: sshRelayServer?.getDiagnostics() };
+          }
+
+          if (nextEnabled) {
+            if (sshRelayServer) {
+              try {
+                await sshRelayServer.start(targetPort, { allowFallback: false });
+              } catch (err) {
+                if (!cur.enabled) {
+                  sshRelayServer.setEnabledState(false, { preserveError: true });
+                }
+                broadcastAll();
+                throw err;
+              }
+            }
+            let updated;
             try {
-              boundPort = await sshRelayServer.start(requestedPort, {
-                allowFallback,
-                excludePorts,
+              updated = await store.updateSshRelayConfig({
+                enabled: true,
+                defaultPort: nextDefaultPort,
+                customPort: nextCustomPort,
               });
             } catch (err) {
-              sshRelayServer.setEnabledState(cur.enabled);
+              if (!cur.enabled && sshRelayServer) {
+                sshRelayServer.setEnabledState(false);
+                await sshRelayServer.stop().catch(() => {});
+              }
               broadcastAll();
               throw err;
             }
-          }
-          let updated;
-          try {
-            updated = await store.updateSshRelayConfig({
-              enabled: true,
-              port: boundPort,
+            broadcastAll();
+            return { config: updated, diag: sshRelayServer?.getDiagnostics() };
+          } else {
+            const updated = await store.updateSshRelayConfig({
+              enabled: false,
+              defaultPort: nextDefaultPort,
+              customPort: nextCustomPort,
             });
-          } catch (err) {
-            if (!cur.enabled && sshRelayServer) {
+            if (sshRelayServer) {
               sshRelayServer.setEnabledState(false);
-              await sshRelayServer.stop().catch(() => {});
+              await sshRelayServer.stop();
             }
             broadcastAll();
-            throw err;
+            return { config: updated, diag: sshRelayServer?.getDiagnostics() };
           }
-          broadcastAll();
-          result = { config: updated, diag: sshRelayServer?.getDiagnostics() };
-        } else {
-          const updated = await store.updateSshRelayConfig({
-            enabled: false,
-            ...(explicitPort !== undefined ? { port: explicitPort } : {}),
-          });
-          if (sshRelayServer) {
-            sshRelayServer.setEnabledState(false);
-            await sshRelayServer.stop();
-          }
-          broadcastAll();
-          result = { config: updated, diag: sshRelayServer?.getDiagnostics() };
-        }
+        });
         break;
       }
       case "proxy.syncMode": {

@@ -14,6 +14,7 @@ import {
   encodeRendezvousUri,
   fromBase64Url,
   isValidControlUrl,
+  isValidSshRelayPort,
   normalizeControlUrlPref,
   randomBytes,
   randomIdHex,
@@ -195,16 +196,33 @@ export class IwaStateStore {
         loaded.controlPort <= CONTROL_PORT_MAX;
       const normalizedControlUrl = normalizeControlUrlPref(loaded.prefs.controlUrl);
       const rawRelay = loaded.sshRelay;
-      const validRelayPort =
-        typeof rawRelay?.port === "number" &&
-        Number.isInteger(rawRelay.port) &&
-        rawRelay.port >= SSH_RELAY_PORT_MIN &&
-        rawRelay.port <= SSH_RELAY_PORT_MAX;
+      const validRelayPort = isValidSshRelayPort(rawRelay?.port);
+      const validDefaultPort = isValidSshRelayPort(rawRelay?.defaultPort);
+      const validCustomPort =
+        rawRelay?.customPort === null ||
+        rawRelay?.customPort === undefined ||
+        isValidSshRelayPort(rawRelay?.customPort);
       const controlPort = validPort ? loaded.controlPort! : randomControlPort();
+      const defaultPort = validDefaultPort
+        ? rawRelay!.defaultPort!
+        : validRelayPort
+          ? rawRelay!.port
+          : defaultSshRelayConfig(controlPort).port;
+      const customPort = isValidSshRelayPort(rawRelay?.customPort) ? rawRelay!.customPort : null;
       const sshRelay: SshRelayConfig = {
         enabled: Boolean(rawRelay?.enabled),
-        port: validRelayPort ? rawRelay!.port : defaultSshRelayConfig(controlPort).port,
+        port: customPort ?? defaultPort,
+        defaultPort,
+        customPort,
       };
+      const relayNormalized =
+        !loaded.sshRelay ||
+        !validRelayPort ||
+        !validDefaultPort ||
+        !validCustomPort ||
+        rawRelay?.port !== sshRelay.port ||
+        rawRelay?.defaultPort !== sshRelay.defaultPort ||
+        rawRelay?.customPort !== sshRelay.customPort;
       const lastProxyMode: ProxyMode =
         loaded.lastProxyMode === "default" ||
         loaded.lastProxyMode === "direct" ||
@@ -267,8 +285,7 @@ export class IwaStateStore {
       if (
         !validPort ||
         normalizedControlUrl !== loaded.prefs.controlUrl ||
-        !loaded.sshRelay ||
-        !validRelayPort ||
+        relayNormalized ||
         !loaded.lastProxyMode ||
         !validNextInviteSeq ||
         (hadRawNonNullInvite && !isValidV2Invite)
@@ -373,20 +390,41 @@ export class IwaStateStore {
 
   async updateSshRelayConfig(partial: Partial<SshRelayConfig>): Promise<SshRelayConfig> {
     const st = this.getState();
+    const curDefault = isValidSshRelayPort(st.sshRelay.defaultPort)
+      ? st.sshRelay.defaultPort
+      : st.sshRelay.port;
+    const curCustom = isValidSshRelayPort(st.sshRelay.customPort) ? st.sshRelay.customPort : null;
+
     const nextEnabled =
       partial.enabled !== undefined ? Boolean(partial.enabled) : st.sshRelay.enabled;
-    const nextPort = partial.port !== undefined ? partial.port : st.sshRelay.port;
-    if (
-      typeof nextPort !== "number" ||
-      !Number.isInteger(nextPort) ||
-      nextPort < SSH_RELAY_PORT_MIN ||
-      nextPort > SSH_RELAY_PORT_MAX
-    ) {
+    const nextDefaultPort =
+      partial.defaultPort !== undefined ? partial.defaultPort : curDefault;
+    let nextCustomPort: number | null;
+    if (partial.customPort !== undefined) {
+      nextCustomPort = partial.customPort;
+    } else if (partial.port !== undefined) {
+      nextCustomPort = partial.port;
+    } else {
+      nextCustomPort = curCustom;
+    }
+
+    if (!isValidSshRelayPort(nextDefaultPort)) {
       throw new Error(
         `SSH relay port must be an integer between ${SSH_RELAY_PORT_MIN} and ${SSH_RELAY_PORT_MAX}`
       );
     }
-    st.sshRelay = { enabled: nextEnabled, port: nextPort };
+    if (nextCustomPort !== null && !isValidSshRelayPort(nextCustomPort)) {
+      throw new Error(
+        `SSH relay port must be an integer between ${SSH_RELAY_PORT_MIN} and ${SSH_RELAY_PORT_MAX}`
+      );
+    }
+    const nextPort = nextCustomPort ?? nextDefaultPort;
+    st.sshRelay = {
+      enabled: nextEnabled,
+      port: nextPort,
+      defaultPort: nextDefaultPort,
+      customPort: nextCustomPort,
+    };
     await this.save();
     return { ...st.sshRelay };
   }

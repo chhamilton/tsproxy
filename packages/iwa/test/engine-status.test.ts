@@ -77,5 +77,15 @@ describe("worker status-helpers", () => {
     await expect(p2).resolves.toBe(65200);
     expect(alwaysFail).toHaveBeenCalledTimes(3);
     expect(fallback).toHaveBeenCalledTimes(1);
+
+    // Without fallbackBind, retries strictBind and rethrows without switching ports
+    const strictOnlyFail = vi.fn(async () => {
+      throw new Error("EADDRINUSE strict");
+    });
+    const p3 = retryPreferredPort(3, 50, strictOnlyFail);
+    const p3Expect = expect(p3).rejects.toThrow("EADDRINUSE strict");
+    await vi.advanceTimersByTimeAsync(100);
+    await p3Expect;
+    expect(strictOnlyFail).toHaveBeenCalledTimes(3);
   });
 });

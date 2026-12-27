@@ -121,6 +121,7 @@ export class CorpRelayV4Server {
   private running = false;
   private enabled = false;
   private port: number | null = null;
+  private targetPort: number | null = null;
   private activeSockets = new Set<TCPSocket>();
   private activeClosers = new Map<TCPSocket, () => Promise<void>>();
   private activeSessions = 0;
@@ -150,16 +151,19 @@ export class CorpRelayV4Server {
     this.enabled = true;
   }
 
-  setEnabledState(enabled: boolean): void {
+  setEnabledState(enabled: boolean, options?: { preserveError?: boolean }): void {
     let changed = false;
     if (this.enabled !== enabled) {
       this.enabled = enabled;
       changed = true;
     }
-    if (!enabled && (this.lastError !== null || this.lastErrorAt !== null)) {
-      this.lastError = null;
-      this.lastErrorAt = null;
-      changed = true;
+    if (!enabled && !options?.preserveError) {
+      if (this.lastError !== null || this.lastErrorAt !== null || this.targetPort !== null) {
+        this.lastError = null;
+        this.lastErrorAt = null;
+        this.targetPort = null;
+        changed = true;
+      }
     }
     if (changed) {
       this.onDiagnosticChange?.();
@@ -176,6 +180,7 @@ export class CorpRelayV4Server {
       enabled: this.enabled,
       listening: this.running && this.port !== null,
       port: this.port,
+      targetPort: this.port ?? this.targetPort,
       activeSessions: this.activeSessions,
       totalSessions: this.totalSessions,
       lastRoute: this.lastRoute,
@@ -263,8 +268,9 @@ export class CorpRelayV4Server {
       const errDetail = (lastErr as Error)?.message ?? String(lastErr ?? "unknown error");
       const msg = options.allowFallback
         ? `Failed to bind SSH relay on 127.0.0.1: ${errDetail}`
-        : `Failed to bind SSH relay on 127.0.0.1:${requestedPort}: ${errDetail}`;
+        : `Port 127.0.0.1:${requestedPort} is already in use or unavailable (${errDetail})`;
       this.enabled = true;
+      this.targetPort = requestedPort;
       this.recordError(msg);
       throw new Error(msg);
     }
@@ -278,6 +284,7 @@ export class CorpRelayV4Server {
 
     this.serverSocket = newSrv;
     this.port = boundPort;
+    this.targetPort = boundPort;
     this.running = true;
     this.enabled = true;
     this.activeClosers.clear();

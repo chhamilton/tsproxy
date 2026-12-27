@@ -86,6 +86,7 @@ if (remoteTag) {
 }
 
 if (dryRun) {
+  console.log("[preflight] Verify docs/release-preflight.md (IWA/extension version-shear & backwards compatibility).");
   console.log(`[dry-run] Would bump VERSION ${currentVersion} -> ${version}`);
   console.log("[dry-run] Would run: npm run sync:version, npm run typecheck, npm test");
   console.log(`[dry-run] Would commit "Release ${tag}" and create annotated tag ${tag}`);
@@ -97,6 +98,7 @@ if (dryRun) {
   process.exit(0);
 }
 
+console.log("[preflight] Reminder: verify docs/release-preflight.md (IWA/extension version-shear & backwards compatibility) before publishing.");
 fs.writeFileSync(path.join(rootDir, "VERSION"), `${version}\n`, "utf-8");
 run("npm", ["run", "sync:version"]);
 run("npm", ["run", "typecheck"]);

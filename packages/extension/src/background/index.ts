@@ -13,6 +13,10 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
   }
 });
 
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  void controller.handleStorageChanged(changes, areaName);
+});
+
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === "popup") {
     controller.attachPopupPort(port);

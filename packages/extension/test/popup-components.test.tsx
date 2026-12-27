@@ -755,8 +755,16 @@ describe("Popup utilities and Preact components", () => {
 
     const portInput = container.querySelector<HTMLInputElement>('input[aria-label="SSH Relay Port"]')!;
     const portForm = portInput.closest("form")!;
+    // Legacy v0.4.4 IWA (no capabilities / defaultPort): pre-fills active port and refuses empty submit
+    expect(portInput.value).toBe("65020");
+    expect(portInput.placeholder).toBe("");
     const countBeforeInvalid = mock.commands.length;
 
+    portInput.value = "";
+    portInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushEffects();
+    portForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushEffects();
     portInput.value = "80";
     portInput.dispatchEvent(new Event("input", { bubbles: true }));
     await flushEffects();
@@ -782,6 +790,106 @@ describe("Popup utilities and Preact components", () => {
     });
     expect(container.querySelector('input[aria-label="SSH Relay Port"]')).toBeNull();
     expect(onNotice).toHaveBeenCalledWith("SSH relay port saved (127.0.0.1:65022).");
+
+    // Modern IWA with default port (no local override): box is empty and shows default greyed out via placeholder
+    const modernDefaultLocal: ManagedEngineView = {
+      ...localAdmin,
+      status: makeStatus({
+        capabilities: ["sshRelay.portOverride", "sshRelay.syncedDefaultPort"],
+        sshRelayConfig: { enabled: false, port: 65020, defaultPort: 65020, customPort: null },
+        sshRelayDiag: {
+          enabled: false,
+          listening: false,
+          port: null,
+          targetPort: 65020,
+          activeSessions: 0,
+          totalSessions: 0,
+          lastRoute: null,
+          lastReject: null,
+          lastError: null,
+          lastErrorAt: null,
+        },
+      }),
+    };
+    render(
+      <SettingsTab
+        snapshot={makeSnapshot({ engines: [modernDefaultLocal] })}
+        localAdminEngine={modernDefaultLocal}
+        onOpenInstallGuide={vi.fn()}
+        onNotice={onNotice}
+        onError={onError}
+      />,
+      container
+    );
+    await flush();
+    const changePortBtnDefault = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Change port"
+    )!;
+    changePortBtnDefault.click();
+    await flushEffects();
+    const portInputDefault = container.querySelector<HTMLInputElement>('input[aria-label="SSH Relay Port"]')!;
+    expect(portInputDefault.value).toBe("");
+    expect(portInputDefault.placeholder).toBe("65020");
+    const hidePortBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Hide port"
+    )!;
+    hidePortBtn.click();
+    await flushEffects();
+
+    // Re-render with a local custom override + bind error, then clear box to empty -> reverts to default port
+    const customLocal: ManagedEngineView = {
+      ...localAdmin,
+      status: makeStatus({
+        capabilities: ["sshRelay.portOverride", "sshRelay.syncedDefaultPort"],
+        sshRelayConfig: { enabled: false, port: 65022, defaultPort: 65020, customPort: 65022 },
+        sshRelayDiag: {
+          enabled: false,
+          listening: false,
+          port: null,
+          targetPort: 65022,
+          activeSessions: 0,
+          totalSessions: 0,
+          lastRoute: null,
+          lastReject: null,
+          lastError: "Port 127.0.0.1:65022 is already in use",
+          lastErrorAt: Date.now(),
+        },
+      }),
+    };
+    render(
+      <SettingsTab
+        snapshot={makeSnapshot({ engines: [customLocal] })}
+        localAdminEngine={customLocal}
+        onOpenInstallGuide={vi.fn()}
+        onNotice={onNotice}
+        onError={onError}
+      />,
+      container
+    );
+    await flush();
+    expect(container.textContent).toContain("Bind Error");
+    expect(container.textContent).toContain("Port 127.0.0.1:65022 is already in use");
+
+    const changePortBtn2 = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Change port"
+    )!;
+    changePortBtn2.click();
+    await flushEffects();
+    const portInput2 = container.querySelector<HTMLInputElement>('input[aria-label="SSH Relay Port"]')!;
+    expect(portInput2.value).toBe("65022");
+    expect(portInput2.placeholder).toBe("65020");
+
+    // Clear the input box to empty and submit -> sends { port: null } to revert to default
+    portInput2.value = "";
+    portInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushEffects();
+    portInput2.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushEffects();
+    expect(mock.commands).toContainEqual({
+      type: "engine.adminRpc",
+      req: { method: "sshRelay.setConfig", params: { port: null } },
+    });
+    expect(onNotice).toHaveBeenCalledWith("SSH relay using default port (127.0.0.1:65020).");
 
     // Disconnected fallback card
     const offlineSnap = makeSnapshot({

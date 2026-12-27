@@ -4,13 +4,18 @@ import {
   EngineStatus,
   computeHandshakeMac,
   defaultTailscalePrefs,
+  deriveTailnetSshRelayPort,
   fromBase64Url,
   randomBytes,
   toBase64Url,
 } from "@tsproxy/shared";
 import { FAIL_CLOSED_NOTIF_ID } from "../src/background/fail-closed-manager.js";
 import { FAIL_CLOSED_NOTIFIER_STORAGE_KEY } from "../src/background/fail-closed-notifier.js";
-import { KEEPALIVE_ALARM_NAME, ProxyController } from "../src/background/proxy-controller.js";
+import {
+  KEEPALIVE_ALARM_NAME,
+  ProxyController,
+  SSH_RELAY_SYNC_STORAGE_KEY,
+} from "../src/background/proxy-controller.js";
 
 const TEST_IWA_ORIGIN = "isolated-app://testbundleid";
 
@@ -43,6 +48,7 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
     initialConfig ? [["tsproxyConfig", initialConfig]] : []
   );
   const storageSession = new Map<string, unknown>();
+  const storageSync = new Map<string, unknown>();
   const onConnectListeners: Array<(port: chrome.runtime.Port) => void> = [];
   const onRemovedListeners: Array<(windowId: number) => void> = [];
   const onNotificationBtnListeners: Array<(notifId: string, btnIdx: number) => void> = [];
@@ -91,6 +97,18 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
         }),
         remove: vi.fn(async (keys: string[]) => {
           for (const k of keys) storageSession.delete(k);
+        }),
+      },
+      sync: {
+        get: vi.fn(async (keys: string[]) => {
+          const out: Record<string, unknown> = {};
+          for (const k of keys) {
+            if (storageSync.has(k)) out[k] = structuredClone(storageSync.get(k));
+          }
+          return out;
+        }),
+        set: vi.fn(async (obj: Record<string, unknown>) => {
+          for (const [k, v] of Object.entries(obj)) storageSync.set(k, structuredClone(v));
         }),
       },
     },
@@ -199,6 +217,7 @@ function createControllerEnv(initialConfig?: Record<string, unknown>) {
     chromeMock,
     storageLocal,
     storageSession,
+    storageSync,
     alarmsCreate,
     alarmsClear,
     windowsCreate,
@@ -2166,5 +2185,116 @@ describe("ProxyController lifecycle hardening", () => {
     });
     await flush();
     expect(controller.getSnapshot().proxyMode).toBe("combined");
+  });
+
+  it("syncs tailnet-derived default SSH relay port to chrome.storage.sync and pushes synced default to pre-login IWA", async () => {
+    const env = createControllerEnv();
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+
+    // Machine A: local IWA connects with a tailnet identity -> derived default port is synced to chrome.storage.sync
+    const expectedPort = deriveTailnetSshRelayPort({
+      controlUrl: "https://controlplane.tailscale.com",
+      magicDnsSuffix: "my-tailnet.ts.net",
+      tailnetName: "alice@example.com",
+    })!;
+    expect(expectedPort).not.toBeNull();
+
+    const iwaA = env.connectLocalIwa(50);
+    iwaA.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({
+        instanceId: "local-a",
+        magicDnsSuffix: "my-tailnet.ts.net",
+        tailnetName: "alice@example.com",
+        sshRelayConfig: { enabled: false, port: expectedPort, defaultPort: expectedPort, customPort: null },
+      }),
+    });
+    await flush();
+    expect(env.storageSync.get(SSH_RELAY_SYNC_STORAGE_KEY)).toMatchObject({
+      defaultPort: expectedPort,
+    });
+
+    // Machine B (legacy v0.4.4 IWA without capabilities): must NOT send unsupported syncedDefaultPort RPC
+    const envLegacy = createControllerEnv();
+    envLegacy.storageSync.set(SSH_RELAY_SYNC_STORAGE_KEY, { defaultPort: expectedPort, updatedAt: Date.now() });
+    (globalThis as { chrome?: unknown }).chrome = envLegacy.chromeMock;
+    const controllerLegacy = new ProxyController();
+    await controllerLegacy.handleCommand({ type: "popup.getState" });
+
+    const iwaLegacy = envLegacy.connectLocalIwa(59);
+    // Extension sends HELLO immediately on connect
+    expect(iwaLegacy.posted.some((m) => (m as { type?: string }).type === "HELLO")).toBe(true);
+    iwaLegacy.emit({
+      type: "ANNOUNCE",
+      status: makeStatus({
+        instanceId: "local-legacy",
+        backendState: "NeedsLogin",
+        magicDnsSuffix: "",
+        tailnetName: "",
+        sshRelayConfig: { enabled: false, port: 64999 },
+      }),
+    });
+    await flush();
+    expect(
+      iwaLegacy.posted.some(
+        (msg) =>
+          typeof msg === "object" &&
+          msg !== null &&
+          (msg as { type?: string }).type === "RPC_REQUEST" &&
+          (msg as { req?: { method?: string } }).req?.method === "sshRelay.setConfig"
+      )
+    ).toBe(false);
+
+    // Machine B (modern IWA advertising capabilities): receives syncedDefaultPort on pre-login ANNOUNCE
+    const envB = createControllerEnv();
+    envB.storageSync.set(SSH_RELAY_SYNC_STORAGE_KEY, { defaultPort: expectedPort, updatedAt: Date.now() });
+    (globalThis as { chrome?: unknown }).chrome = envB.chromeMock;
+    const controllerB = new ProxyController();
+    await controllerB.handleCommand({ type: "popup.getState" });
+
+    const iwaB = envB.connectLocalIwa(60);
+    iwaB.emit({
+      type: "ANNOUNCE",
+      protocolVersion: 2,
+      minExtensionProtocolVersion: 1,
+      capabilities: ["sshRelay.portOverride", "sshRelay.syncedDefaultPort"],
+      status: makeStatus({
+        instanceId: "local-b",
+        backendState: "NeedsLogin",
+        magicDnsSuffix: "",
+        tailnetName: "",
+        sshRelayConfig: { enabled: false, port: 64999, defaultPort: 64999, customPort: null },
+      }),
+    });
+    await flush();
+
+    const pushedSyncRpc = iwaB.posted.find(
+      (msg) =>
+        typeof msg === "object" &&
+        msg !== null &&
+        (msg as { type?: string }).type === "RPC_REQUEST" &&
+        (msg as { req?: { method?: string } }).req?.method === "sshRelay.setConfig"
+    ) as { req: { method: string; params: Record<string, unknown> } } | undefined;
+    expect(pushedSyncRpc?.req.params).toEqual({ syncedDefaultPort: expectedPort });
+
+    // Live sync change from another device pushes the updated default port while still pre-login
+    await controllerB.handleStorageChanged(
+      { [SSH_RELAY_SYNC_STORAGE_KEY]: { newValue: { defaultPort: 63210, updatedAt: Date.now() } } },
+      "sync"
+    );
+    await flush();
+    const pushedUpdatedRpc = iwaB.posted
+      .filter(
+        (msg) =>
+          typeof msg === "object" &&
+          msg !== null &&
+          (msg as { type?: string }).type === "RPC_REQUEST" &&
+          (msg as { req?: { method?: string } }).req?.method === "sshRelay.setConfig"
+      )
+      .at(-1) as { req: { method: string; params: Record<string, unknown> } } | undefined;
+    expect(pushedUpdatedRpc?.req.params).toEqual({ syncedDefaultPort: 63210 });
   });
 });

@@ -3,8 +3,11 @@ import {
   LocalNetworkPermissionState,
   ProxyMode,
   decodeRendezvousUri,
+  deriveTailnetSshRelayPort,
+  hasAdminCapability,
   isAllowedBrowseUrl,
   isValidPort,
+  isValidSshRelayPort,
 } from "@tsproxy/shared";
 import {
   EnvironmentPreflight,
@@ -43,11 +46,20 @@ import { ProxyApplier } from "./proxy-applier.js";
 import { RemoteWsTransport } from "./remote-ws-transport.js";
 
 export const KEEPALIVE_ALARM_NAME = "tsproxy-health-check";
+export const SSH_RELAY_SYNC_STORAGE_KEY = "tsproxySshRelaySync";
 
 const AUTO_RESTART_ATTEMPTS_STORAGE_KEY = "autoRestartAttempts";
 const STARTUP_DEFERRED_STORAGE_KEY = "startupDeferredReason";
 const LOCAL_BOOT_GRACE_MS = 5000;
 const PREFLIGHT_COALESCE_MS = 250;
+
+function parseSyncedSshRelayDefaultPort(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = (raw as { defaultPort?: unknown }).defaultPort;
+  return isValidSshRelayPort(candidate) ? candidate : null;
+}
 
 export class ProxyController {
   private config: PersistedExtensionConfig = { ...DEFAULT_CONFIG, remoteEngines: {} };
@@ -61,6 +73,8 @@ export class ProxyController {
   private pendingOpenLoginUrl = false;
   private lastOpenedBrowseUrl: string | null = null;
   private lastSyncedModeKey: string | null = null;
+  private syncedSshRelayDefaultPort: number | null = null;
+  private lastPushedSyncedSshRelayPort: number | null = null;
   private proxyApplyInFlight: Promise<void> | null = null;
   private proxyApplyQueued = false;
   private proxyApplyQueuedForce = false;
@@ -188,7 +202,21 @@ export class ProxyController {
   }
 
   private async init(): Promise<void> {
-    const [localData, sessionData] = await Promise.all([
+    const syncGetPromise = (() => {
+      try {
+        const syncArea = chrome.storage?.sync;
+        if (!syncArea || typeof syncArea.get !== "function") {
+          return Promise.resolve({} as Record<string, unknown>);
+        }
+        return Promise.resolve(syncArea.get([SSH_RELAY_SYNC_STORAGE_KEY])).catch(
+          () => ({}) as Record<string, unknown>
+        );
+      } catch {
+        return Promise.resolve({} as Record<string, unknown>);
+      }
+    })();
+
+    const [localData, sessionData, syncData] = await Promise.all([
       chrome.storage.local.get(["tsproxyConfig"]),
       chrome.storage.session.get([
         "failClosedAlert",
@@ -196,8 +224,13 @@ export class ProxyController {
         AUTO_RESTART_ATTEMPTS_STORAGE_KEY,
         STARTUP_DEFERRED_STORAGE_KEY,
       ]),
+      syncGetPromise,
       this.localTransport.loadPersistedWindowId(),
     ]);
+
+    this.syncedSshRelayDefaultPort = parseSyncedSshRelayDefaultPort(
+      (syncData as Record<string, unknown> | undefined)?.[SSH_RELAY_SYNC_STORAGE_KEY]
+    );
 
     if (localData.tsproxyConfig) {
       this.config = sanitizePersistedConfig(localData.tsproxyConfig);
@@ -658,6 +691,87 @@ export class ProxyController {
     await this.syncHealthAlarm();
   }
 
+  async handleStorageChanged(
+    changes: Record<string, { newValue?: unknown }>,
+    areaName: string
+  ): Promise<void> {
+    if (areaName !== "sync" || !hasOwn(changes, SSH_RELAY_SYNC_STORAGE_KEY)) {
+      return;
+    }
+    await this.readyPromise;
+    const nextPort = parseSyncedSshRelayDefaultPort(changes[SSH_RELAY_SYNC_STORAGE_KEY]?.newValue);
+    if (nextPort === null || nextPort === this.syncedSshRelayDefaultPort) {
+      return;
+    }
+    this.syncedSshRelayDefaultPort = nextPort;
+    const localStatus = this.localTransport.getStatus();
+    if (localStatus && this.localTransport.isConnected()) {
+      this.reconcileSshRelaySyncedDefault(localStatus);
+    }
+  }
+
+  private persistSyncedSshRelayDefaultPort(port: number): void {
+    try {
+      const syncArea = chrome.storage?.sync;
+      if (!syncArea || typeof syncArea.set !== "function") {
+        return;
+      }
+      void Promise.resolve(
+        syncArea.set({
+          [SSH_RELAY_SYNC_STORAGE_KEY]: {
+            defaultPort: port,
+            updatedAt: Date.now(),
+          },
+        })
+      ).catch(() => {});
+    } catch {
+      // Ignore sync storage errors in restricted environments
+    }
+  }
+
+  private reconcileSshRelaySyncedDefault(status: EngineStatus): void {
+    const derivedPort = deriveTailnetSshRelayPort({
+      controlUrl: status.controlUrl,
+      magicDnsSuffix: status.magicDnsSuffix,
+      tailnetName: status.tailnetName,
+    });
+    if (derivedPort !== null) {
+      this.lastPushedSyncedSshRelayPort = null;
+      if (this.syncedSshRelayDefaultPort !== derivedPort) {
+        this.syncedSshRelayDefaultPort = derivedPort;
+        this.persistSyncedSshRelayDefaultPort(derivedPort);
+      }
+      return;
+    }
+
+    if (
+      this.syncedSshRelayDefaultPort === null ||
+      !this.localTransport.isConnected() ||
+      !hasAdminCapability(status, "sshRelay.syncedDefaultPort")
+    ) {
+      return;
+    }
+    const curDefault = status.sshRelayConfig?.defaultPort ?? status.sshRelayConfig?.port ?? null;
+    if (
+      curDefault === this.syncedSshRelayDefaultPort ||
+      this.lastPushedSyncedSshRelayPort === this.syncedSshRelayDefaultPort
+    ) {
+      return;
+    }
+    const portToPush = this.syncedSshRelayDefaultPort;
+    this.lastPushedSyncedSshRelayPort = portToPush;
+    void this.localTransport
+      .sendRpc({
+        method: "sshRelay.setConfig",
+        params: { syncedDefaultPort: portToPush },
+      })
+      .catch(() => {
+        if (this.lastPushedSyncedSshRelayPort === portToPush) {
+          this.lastPushedSyncedSshRelayPort = null;
+        }
+      });
+  }
+
   private async syncHealthAlarm(): Promise<void> {
     if (
       typeof chrome.alarms?.create !== "function" ||
@@ -816,6 +930,7 @@ export class ProxyController {
 
   private async handleLocalDisconnected(reason: string, intentional: boolean): Promise<void> {
     await this.readyPromise;
+    this.lastPushedSyncedSshRelayPort = null;
     this.setLocalEngineBooting(false);
     this.clearStabilityTimer();
     const localId = this.config.localEngineId ?? "__local__";
@@ -962,6 +1077,8 @@ export class ProxyController {
     void this.syncHealthAlarm();
 
     await this.reconcileActiveProxy();
+    this.lastPushedSyncedSshRelayPort = null;
+    this.reconcileSshRelaySyncedDefault(status);
     this.syncModeToLocalIwa(true);
     this.broadcastState();
   }
@@ -1019,6 +1136,7 @@ export class ProxyController {
     }
 
     await this.reconcileActiveProxy();
+    this.reconcileSshRelaySyncedDefault(status);
     this.broadcastState();
   }
 

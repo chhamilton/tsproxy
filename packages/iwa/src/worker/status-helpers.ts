@@ -31,16 +31,21 @@ export async function retryPreferredPort<T>(
   attempts: number,
   delayMs: number,
   strictBind: () => Promise<T>,
-  fallbackBind: () => Promise<T>
+  fallbackBind?: () => Promise<T>
 ): Promise<T> {
+  let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
       return await strictBind();
-    } catch {
+    } catch (err) {
+      lastErr = err;
       if (i < attempts - 1) {
         await new Promise((r) => setTimeout(r, delayMs));
       }
     }
   }
-  return fallbackBind();
+  if (fallbackBind) {
+    return fallbackBind();
+  }
+  throw lastErr;
 }

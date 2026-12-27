@@ -1,8 +1,12 @@
 import {
+  ADMIN_PROTOCOL_VERSION,
+  AdminCapability,
   AdminPortInbound,
   AdminPortOutbound,
   AdminRpcRequest,
+  EXTENSION_ADMIN_CAPABILITIES,
   EngineStatus,
+  MIN_SUPPORTED_IWA_PROTOCOL_VERSION,
   randomIdHex,
 } from "@tsproxy/shared";
 import { AdminRpcBody, LocalIwaLaunchState } from "../shared-types.js";
@@ -44,6 +48,8 @@ const DEFAULT_WAKE_GAP_MS = 15_000;
 export class LocalPortTransport {
   private port: chrome.runtime.Port | null = null;
   private status: EngineStatus | null = null;
+  private announcedProtocolVersion: number | null = null;
+  private announcedCapabilities: AdminCapability[] | null = null;
   private windowId: number | null = null;
   private tabId: number | null = null;
   private lastKnownWindowId: number | null = null;
@@ -332,6 +338,8 @@ export class LocalPortTransport {
 
     this.lastInboundAt = Date.now();
     this.intentionalShutdown = false;
+    this.announcedProtocolVersion = null;
+    this.announcedCapabilities = null;
     this.windowId = nextWindowId;
     if (nextWindowId !== null) {
       this.lastKnownWindowId = nextWindowId;
@@ -353,6 +361,20 @@ export class LocalPortTransport {
     this.setLaunchState("idle");
 
     this.startWatchdog();
+
+    const hello: AdminPortOutbound = {
+      type: "HELLO",
+      appVersion:
+        typeof __TSPROXY_CONFIG__ !== "undefined" ? __TSPROXY_CONFIG__.appVersion : "unknown",
+      protocolVersion: ADMIN_PROTOCOL_VERSION,
+      minIwaProtocolVersion: MIN_SUPPORTED_IWA_PROTOCOL_VERSION,
+      capabilities: [...EXTENSION_ADMIN_CAPABILITIES],
+    };
+    try {
+      port.postMessage(hello);
+    } catch {
+      // Ignore if port closed immediately
+    }
 
     port.onMessage.addListener((raw: unknown) => {
       this.handleMessage(port, raw as AdminPortInbound);
@@ -395,13 +417,42 @@ export class LocalPortTransport {
     this.lastInboundAt = Date.now();
     switch (msg.type) {
       case "ANNOUNCE": {
-        this.status = msg.status;
-        this.callbacks.onAnnounce(msg.status);
+        this.announcedProtocolVersion =
+          typeof msg.protocolVersion === "number"
+            ? msg.protocolVersion
+            : typeof msg.status.protocolVersion === "number"
+              ? msg.status.protocolVersion
+              : 1;
+        this.announcedCapabilities = Array.isArray(msg.capabilities)
+          ? [...msg.capabilities]
+          : Array.isArray(msg.status.capabilities)
+            ? [...msg.status.capabilities]
+            : null;
+        const normalized: EngineStatus = {
+          ...msg.status,
+          ...(this.announcedProtocolVersion !== null
+            ? { protocolVersion: this.announcedProtocolVersion }
+            : {}),
+          ...(this.announcedCapabilities !== null
+            ? { capabilities: [...this.announcedCapabilities] }
+            : {}),
+        };
+        this.status = normalized;
+        this.callbacks.onAnnounce(normalized);
         break;
       }
       case "STATUS_UPDATE": {
-        this.status = msg.status;
-        this.callbacks.onStatusUpdate(msg.status);
+        const normalized: EngineStatus = {
+          ...msg.status,
+          ...(msg.status.protocolVersion === undefined && this.announcedProtocolVersion !== null
+            ? { protocolVersion: this.announcedProtocolVersion }
+            : {}),
+          ...(msg.status.capabilities === undefined && this.announcedCapabilities !== null
+            ? { capabilities: [...this.announcedCapabilities] }
+            : {}),
+        };
+        this.status = normalized;
+        this.callbacks.onStatusUpdate(normalized);
         break;
       }
       case "RPC_RESPONSE": {

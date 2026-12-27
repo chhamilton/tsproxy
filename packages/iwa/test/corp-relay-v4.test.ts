@@ -687,6 +687,23 @@ describe("SSH relay auto port selection & bind fallback", () => {
 
       await server.stop();
       expect(mock.openPorts.size).toBe(0);
+
+      // Failed strict initial bind records targetPort without choosing another port, and preserveError keeps it visible
+      await expect(server.start(65050, { allowFallback: false })).rejects.toThrow(/already in use/i);
+      expect(mock.openPorts.size).toBe(0);
+      expect(server.getDiagnostics()).toMatchObject({
+        listening: false,
+        port: null,
+        targetPort: 65050,
+      });
+      server.setEnabledState(false, { preserveError: true });
+      expect(server.getDiagnostics().lastError).toContain("65050");
+      expect(server.getDiagnostics().targetPort).toBe(65050);
+
+      // Explicit disable without preserveError clears the warning
+      server.setEnabledState(false);
+      expect(server.getDiagnostics().lastError).toBeNull();
+      expect(server.getDiagnostics().targetPort).toBeNull();
     } finally {
       mock.restore();
       warnSpy.mockRestore();
