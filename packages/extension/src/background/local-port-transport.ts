@@ -7,6 +7,8 @@ import {
   EXTENSION_ADMIN_CAPABILITIES,
   EngineStatus,
   MIN_SUPPORTED_IWA_PROTOCOL_VERSION,
+  ProtocolIncompatibility,
+  evaluateAdminProtocolCompatibility,
   randomIdHex,
 } from "@tsproxy/shared";
 import { AdminRpcBody, LocalIwaLaunchState } from "../shared-types.js";
@@ -16,6 +18,7 @@ export interface LocalTransportCallbacks {
   onAnnounce: (status: EngineStatus) => void;
   onStatusUpdate: (status: EngineStatus) => void;
   onDisconnected: (reason: string, intentional: boolean) => void;
+  onIncompatible?: (incompatibility: ProtocolIncompatibility) => void;
   onLaunchStateChange: (state: LocalIwaLaunchState) => void;
   onLaunchNotInstalled: () => void;
   onWakeDetected?: () => void;
@@ -48,6 +51,7 @@ const DEFAULT_WAKE_GAP_MS = 15_000;
 export class LocalPortTransport {
   private port: chrome.runtime.Port | null = null;
   private status: EngineStatus | null = null;
+  private incompatibility: ProtocolIncompatibility | null = null;
   private announcedProtocolVersion: number | null = null;
   private announcedCapabilities: AdminCapability[] | null = null;
   private windowId: number | null = null;
@@ -132,7 +136,11 @@ export class LocalPortTransport {
   }
 
   isConnected(): boolean {
-    return this.port !== null;
+    return this.port !== null && this.incompatibility === null;
+  }
+
+  getIncompatibility(): ProtocolIncompatibility | null {
+    return this.incompatibility;
   }
 
   getStatus(): EngineStatus | null {
@@ -391,8 +399,14 @@ export class LocalPortTransport {
       this.tabId = null;
       this.rejectAllPending("Local engine port disconnected");
 
+      if (this.incompatibility !== null) {
+        this.status = null;
+        return;
+      }
+
       if (this.intentionalShutdown) {
         this.status = null;
+        this.incompatibility = null;
         this.windowId = null;
         this.lastKnownWindowId = null;
         this.persistLastKnownWindowId(null);
@@ -417,12 +431,37 @@ export class LocalPortTransport {
     this.lastInboundAt = Date.now();
     switch (msg.type) {
       case "ANNOUNCE": {
-        this.announcedProtocolVersion =
+        const iwaProto =
           typeof msg.protocolVersion === "number"
             ? msg.protocolVersion
             : typeof msg.status.protocolVersion === "number"
               ? msg.status.protocolVersion
               : 1;
+        const minExtProto =
+          typeof msg.minExtensionProtocolVersion === "number"
+            ? msg.minExtensionProtocolVersion
+            : 1;
+        const extVersion =
+          typeof __TSPROXY_CONFIG__ !== "undefined" ? __TSPROXY_CONFIG__.appVersion : undefined;
+        const incompat = evaluateAdminProtocolCompatibility({
+          iwaVersion: msg.status.appVersion,
+          extensionVersion: extVersion,
+          iwaProtocolVersion: iwaProto,
+          minExtensionProtocolVersion: minExtProto,
+          extensionProtocolVersion: ADMIN_PROTOCOL_VERSION,
+          minIwaProtocolVersion: MIN_SUPPORTED_IWA_PROTOCOL_VERSION,
+          evaluator: "extension",
+        });
+        if (incompat) {
+          this.incompatibility = incompat;
+          this.status = null;
+          this.stopWatchdog();
+          this.rejectAllPending(incompat.reason);
+          this.callbacks.onIncompatible?.(incompat);
+          break;
+        }
+        this.incompatibility = null;
+        this.announcedProtocolVersion = iwaProto;
         this.announcedCapabilities = Array.isArray(msg.capabilities)
           ? [...msg.capabilities]
           : Array.isArray(msg.status.capabilities)
@@ -441,7 +480,37 @@ export class LocalPortTransport {
         this.callbacks.onAnnounce(normalized);
         break;
       }
+      case "INCOMPATIBLE": {
+        const extVersion =
+          typeof __TSPROXY_CONFIG__ !== "undefined" ? __TSPROXY_CONFIG__.appVersion : undefined;
+        const incompat: ProtocolIncompatibility = {
+          source: "iwa",
+          action: msg.action === "update_iwa" ? "update_iwa" : "update_extension",
+          reason:
+            typeof msg.reason === "string" && msg.reason.trim().length > 0
+              ? msg.reason
+              : "TsProxy IWA and Chrome extension versions are incompatible.",
+          iwaVersion: msg.iwaVersion,
+          extensionVersion: extVersion,
+          iwaProtocolVersion:
+            typeof msg.iwaProtocolVersion === "number" ? msg.iwaProtocolVersion : 1,
+          extensionProtocolVersion: ADMIN_PROTOCOL_VERSION,
+          minRequiredProtocolVersion:
+            typeof msg.minExtensionProtocolVersion === "number"
+              ? msg.minExtensionProtocolVersion
+              : ADMIN_PROTOCOL_VERSION + 1,
+        };
+        this.incompatibility = incompat;
+        this.status = null;
+        this.stopWatchdog();
+        this.rejectAllPending(incompat.reason);
+        this.callbacks.onIncompatible?.(incompat);
+        break;
+      }
       case "STATUS_UPDATE": {
+        if (this.incompatibility !== null) {
+          break;
+        }
         const normalized: EngineStatus = {
           ...msg.status,
           ...(msg.status.protocolVersion === undefined && this.announcedProtocolVersion !== null
@@ -484,6 +553,9 @@ export class LocalPortTransport {
   }
 
   async sendRpc(body: AdminRpcBody, timeoutMs = 10_000): Promise<unknown> {
+    if (this.incompatibility !== null) {
+      throw new Error(this.incompatibility.reason);
+    }
     if (!this.port) {
       throw new Error("Local IWA engine is not connected");
     }

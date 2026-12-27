@@ -5,6 +5,7 @@ import {
   SSH_RELAY_AUTO_PORT_MIN,
   defaultTailscalePrefs,
   deriveTailnetSshRelayPort,
+  evaluateAdminProtocolCompatibility,
   hasAdminCapability,
   isValidSshRelayPort,
   sanitizeStatusForReadonly,
@@ -143,5 +144,51 @@ describe("SSH relay tailnet port derivation", () => {
     });
     expect(sanitized.protocolVersion).toBeUndefined();
     expect(sanitized.capabilities).toBeUndefined();
+  });
+
+  it("evaluates bidirectional admin protocol compatibility floors accurately", () => {
+    expect(
+      evaluateAdminProtocolCompatibility({
+        iwaVersion: "0.4.5",
+        extensionVersion: "0.4.5",
+        iwaProtocolVersion: 2,
+        minExtensionProtocolVersion: 1,
+        extensionProtocolVersion: 2,
+        minIwaProtocolVersion: 1,
+        evaluator: "extension",
+      })
+    ).toBeNull();
+
+    const needsExtUpdate = evaluateAdminProtocolCompatibility({
+      iwaVersion: "2.0.0",
+      extensionVersion: "0.4.5",
+      iwaProtocolVersion: 3,
+      minExtensionProtocolVersion: 3,
+      extensionProtocolVersion: 2,
+      minIwaProtocolVersion: 1,
+      evaluator: "iwa",
+    });
+    expect(needsExtUpdate).toMatchObject({
+      source: "iwa",
+      action: "update_extension",
+      minRequiredProtocolVersion: 3,
+    });
+    expect(needsExtUpdate?.reason).toContain("Update the TsProxy Chrome extension");
+
+    const needsIwaUpdate = evaluateAdminProtocolCompatibility({
+      iwaVersion: "0.4.4",
+      extensionVersion: "2.0.0",
+      iwaProtocolVersion: 1,
+      minExtensionProtocolVersion: 1,
+      extensionProtocolVersion: 3,
+      minIwaProtocolVersion: 2,
+      evaluator: "extension",
+    });
+    expect(needsIwaUpdate).toMatchObject({
+      source: "extension",
+      action: "update_iwa",
+      minRequiredProtocolVersion: 2,
+    });
+    expect(needsIwaUpdate?.reason).toContain("Update the TsProxy IWA");
   });
 });

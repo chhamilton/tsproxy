@@ -317,6 +317,62 @@ export function App() {
         </div>
       )}
 
+      {snapshot.localProtocolIncompatibility && (
+        <div class="banner banner-danger" role="alert" data-banner="protocol-incompatible">
+          <div class="banner-title">
+            {snapshot.localProtocolIncompatibility.action === "update_iwa"
+              ? "TsProxy IWA Update Required"
+              : "TsProxy Extension Update Required"}
+          </div>
+          <div>{snapshot.localProtocolIncompatibility.reason}</div>
+          <div class="muted mono" style={{ fontSize: "10.5px" }}>
+            Ext v{snapshot.localProtocolIncompatibility.extensionVersion ?? "?"} (proto v
+            {snapshot.localProtocolIncompatibility.extensionProtocolVersion}) · IWA v
+            {snapshot.localProtocolIncompatibility.iwaVersion ?? "?"} (proto v
+            {snapshot.localProtocolIncompatibility.iwaProtocolVersion})
+          </div>
+          <div class="banner-actions">
+            {snapshot.localProtocolIncompatibility.action === "update_extension" ? (
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                onClick={() => void openChromeUrl("chrome://extensions", "chrome://extensions")}
+              >
+                Open Extensions
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                onClick={() =>
+                  void openChromeUrl("chrome://web-app-internals", "chrome://web-app-internals")
+                }
+              >
+                Open IWA Internals
+              </button>
+            )}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() => void sendCommand({ type: "engine.focusLocal" }).catch(() => {})}
+            >
+              Open IWA Window
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!snapshot.localProtocolIncompatibility && snapshot.versionSkew && (
+        <div class="banner banner-warn" data-banner="version-skew">
+          <div class="banner-title">Version Mismatch (Compatible)</div>
+          <div>
+            Extension v{snapshot.versionSkew.extensionVersion} and IWA v
+            {snapshot.versionSkew.iwaVersion} are running different versions. Restart the IWA window
+            or update both components when convenient.
+          </div>
+        </div>
+      )}
+
       {!preflight.canControlProxy && preflight.proxyStatus === "error" && (
         <div class="banner banner-danger" role="alert">
           <div class="banner-title">

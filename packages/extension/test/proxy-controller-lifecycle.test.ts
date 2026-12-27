@@ -2297,4 +2297,98 @@ describe("ProxyController lifecycle hardening", () => {
       .at(-1) as { req: { method: string; params: Record<string, unknown> } } | undefined;
     expect(pushedUpdatedRpc?.req.params).toEqual({ syncedDefaultPort: 63210 });
   });
+
+  it("surfaces IWA INCOMPATIBLE complaints and protocol-floor mismatches with UPD badge and zero auto-restart loops, plus soft version skew", async () => {
+    const env = createControllerEnv({
+      proxyMode: "default",
+      localEngineId: "local-inst-1",
+      localEngineDesiredRunning: true,
+    });
+    (globalThis as { chrome?: unknown }).chrome = env.chromeMock;
+
+    const controller = new ProxyController();
+    await controller.handleCommand({ type: "popup.getState" });
+
+    // 1. IWA sends explicit INCOMPATIBLE complaint -> surfaced in snapshot + UPD badge, no auto-restart even on disconnect
+    const iwa1 = env.connectLocalIwa(70);
+    iwa1.emit({
+      type: "INCOMPATIBLE",
+      reason: "TsProxy IWA v2.0.0 requires extension protocol v5+",
+      action: "update_extension",
+      iwaVersion: "2.0.0",
+      iwaProtocolVersion: 5,
+      minExtensionProtocolVersion: 5,
+    });
+    await flush();
+
+    const snap1 = controller.getSnapshot();
+    expect(snap1.localProtocolIncompatibility).toMatchObject({
+      source: "iwa",
+      action: "update_extension",
+      reason: "TsProxy IWA v2.0.0 requires extension protocol v5+",
+      iwaVersion: "2.0.0",
+    });
+    expect(snap1.localAutoRestart).toBeNull();
+    expect(env.chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({ text: "UPD" });
+    expect(env.chromeMock.action.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#dc2626" });
+
+    // Disconnecting an incompatible port must NOT trigger auto-restart or clear the complaint
+    env.windowsCreate.mockClear();
+    iwa1.emitDisconnect();
+    await flush();
+    expect(controller.getSnapshot().localProtocolIncompatibility?.reason).toContain("protocol v5+");
+    expect(controller.getSnapshot().localAutoRestart).toBeNull();
+    expect(env.windowsCreate).not.toHaveBeenCalled();
+
+    // RPCs immediately reject with the incompatibility complaint
+    await expect(
+      controller.handleCommand({ type: "engine.adminRpc", req: { method: "engine.getStatus" } })
+    ).rejects.toThrow("protocol v5+");
+
+    // 2. ANNOUNCE requiring higher extension protocol floor is rejected client-side without auto-restart
+    const iwa2 = env.connectLocalIwa(71);
+    iwa2.emit({
+      type: "ANNOUNCE",
+      protocolVersion: 9,
+      minExtensionProtocolVersion: 9,
+      status: makeStatus({ appVersion: "9.0.0" }),
+    });
+    await flush();
+    expect(controller.getSnapshot().localProtocolIncompatibility).toMatchObject({
+      source: "extension",
+      action: "update_extension",
+      minRequiredProtocolVersion: 9,
+    });
+    expect(env.chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({ text: "UPD" });
+
+    // 3. Compatible ANNOUNCE with different appVersion clears incompatibility and sets soft versionSkew + amber UPD badge
+    const iwa3 = env.connectLocalIwa(72);
+    iwa3.emit({
+      type: "ANNOUNCE",
+      protocolVersion: 2,
+      minExtensionProtocolVersion: 1,
+      capabilities: ["sshRelay.portOverride", "sshRelay.syncedDefaultPort"],
+      status: makeStatus({ appVersion: "0.4.0" }),
+    });
+    await flush();
+    expect(controller.getSnapshot().localProtocolIncompatibility).toBeNull();
+    expect(controller.getSnapshot().versionSkew).toEqual({
+      extensionVersion: "0.4.1",
+      iwaVersion: "0.4.0",
+    });
+    expect(env.chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({ text: "UPD" });
+    expect(env.chromeMock.action.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#d97706" });
+
+    // 4. Matching appVersion clears versionSkew and badge
+    iwa3.emit({
+      type: "ANNOUNCE",
+      protocolVersion: 2,
+      minExtensionProtocolVersion: 1,
+      capabilities: ["sshRelay.portOverride", "sshRelay.syncedDefaultPort"],
+      status: makeStatus({ appVersion: "0.4.1" }),
+    });
+    await flush();
+    expect(controller.getSnapshot().versionSkew).toBeNull();
+    expect(env.chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+  });
 });

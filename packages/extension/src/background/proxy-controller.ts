@@ -1,6 +1,7 @@
 import {
   EngineStatus,
   LocalNetworkPermissionState,
+  ProtocolIncompatibility,
   ProxyMode,
   decodeRendezvousUri,
   deriveTailnetSshRelayPort,
@@ -17,6 +18,7 @@ import {
   LocalAutoRestartState,
   ManagedEngineView,
   PopupCommand,
+  VersionSkewInfo,
 } from "../shared-types.js";
 import { AutoRestartPolicy } from "./auto-restart.js";
 import {
@@ -91,6 +93,7 @@ export class ProxyController {
   private startupRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private localEngineBooting = false;
   private localEngineBootingTimer: ReturnType<typeof setTimeout> | null = null;
+  private localIncompatibility: ProtocolIncompatibility | null = null;
 
   private readonly localTransport: LocalPortTransport;
   private readonly remoteTransports = new Map<string, RemoteWsTransport>();
@@ -106,6 +109,9 @@ export class ProxyController {
       },
       onDisconnected: (reason, intentional) => {
         void this.handleLocalDisconnected(reason, intentional);
+      },
+      onIncompatible: (incompatibility) => {
+        void this.handleLocalIncompatible(incompatibility);
       },
       onWakeDetected: () => {
         void this.handleLocalWakeDetected();
@@ -817,6 +823,7 @@ export class ProxyController {
     return (
       this.config.localEngineDesiredRunning &&
       this.hasLocalEngineEntry() &&
+      this.localIncompatibility === null &&
       !this.localTransport.isConnected()
     );
   }
@@ -928,6 +935,28 @@ export class ProxyController {
       });
   }
 
+  private async handleLocalIncompatible(incompatibility: ProtocolIncompatibility): Promise<void> {
+    await this.readyPromise;
+    this.clearLocalRecoveryState();
+    this.setLocalEngineBooting(false);
+    this.clearStabilityTimer();
+    this.pendingTailnetAutoSwitch = false;
+    this.pendingMinimizeOnAutoRestart = false;
+    this.lastPushedSyncedSshRelayPort = null;
+    this.localIncompatibility = incompatibility;
+
+    const localId = this.config.localEngineId ?? "__local__";
+    const mode = this.config.proxyMode;
+    if (mode === "default" || mode === "direct") {
+      await this.applyEffectiveProxy(true);
+      this.broadcastState();
+      return;
+    }
+    await this.handleEngineLoss(localId, incompatibility.reason);
+    await this.applyEffectiveProxy(true);
+    this.broadcastState();
+  }
+
   private async handleLocalDisconnected(reason: string, intentional: boolean): Promise<void> {
     await this.readyPromise;
     this.lastPushedSyncedSshRelayPort = null;
@@ -935,6 +964,7 @@ export class ProxyController {
     this.clearStabilityTimer();
     const localId = this.config.localEngineId ?? "__local__";
     if (intentional) {
+      this.localIncompatibility = null;
       this.clearLocalRecoveryState();
       this.pendingMinimizeOnAutoRestart = false;
       this.pendingTailnetAutoSwitch = false;
@@ -1027,6 +1057,7 @@ export class ProxyController {
 
   private async handleLocalAnnounce(status: EngineStatus): Promise<void> {
     await this.readyPromise;
+    this.localIncompatibility = null;
     this.clearLocalRecoveryState();
     if (status.backendState === "Stopped") {
       this.setLocalEngineBooting(true, true);
@@ -1076,10 +1107,11 @@ export class ProxyController {
     await this.saveConfig();
     void this.syncHealthAlarm();
 
+    this.lastSyncedModeKey = null;
     await this.reconcileActiveProxy();
     this.lastPushedSyncedSshRelayPort = null;
     this.reconcileSshRelaySyncedDefault(status);
-    this.syncModeToLocalIwa(true);
+    this.syncModeToLocalIwa();
     this.broadcastState();
   }
 
@@ -1150,6 +1182,7 @@ export class ProxyController {
     await this.readyPromise;
     const mode = this.config.proxyMode;
     if (mode === "default" || mode === "direct") {
+      await this.applyEffectiveProxy();
       this.broadcastState();
       return;
     }
@@ -1270,7 +1303,11 @@ export class ProxyController {
       await this.clearFailClosedAlert();
     }
     const mode = this.config.proxyMode;
-    if (mode === "default" || mode === "direct" || this.failClosed.isActive()) {
+    if (mode === "default" || mode === "direct") {
+      await this.applyEffectiveProxy();
+      return;
+    }
+    if (this.failClosed.isActive()) {
       return;
     }
 
@@ -1356,6 +1393,19 @@ export class ProxyController {
     return this.proxyApplyInFlight;
   }
 
+  private getVersionSkew(): VersionSkewInfo | null {
+    if (this.localIncompatibility !== null || !this.localTransport.isConnected()) {
+      return null;
+    }
+    const iwaVersion = this.localTransport.getStatus()?.appVersion?.trim();
+    const extVersion =
+      typeof __TSPROXY_CONFIG__ !== "undefined" ? __TSPROXY_CONFIG__.appVersion?.trim() : "";
+    if (!iwaVersion || !extVersion || iwaVersion === extVersion) {
+      return null;
+    }
+    return { extensionVersion: extVersion, iwaVersion };
+  }
+
   private async applyEffectiveProxyOnce(force: boolean): Promise<void> {
     const res = await this.proxyApplier.apply({
       mode: this.config.proxyMode,
@@ -1364,6 +1414,8 @@ export class ProxyController {
       activeEngine: this.getActiveEngineStatus(),
       allEngines: this.getAllStatuses(),
       runningEngines: this.getAllRunningEngines(),
+      localIncompatibility: this.localIncompatibility,
+      versionSkew: this.getVersionSkew(),
       force,
     });
     if (res.error !== null) {
@@ -1500,6 +1552,8 @@ export class ProxyController {
       combinedConflicts: this.proxyApplier.getCombinedConflicts(),
       failClosedAlert: this.failClosed.getAlert(),
       localAutoRestart: this.localAutoRestartState,
+      localProtocolIncompatibility: this.localIncompatibility,
+      versionSkew: this.getVersionSkew(),
       engines: this.buildEngineViews(),
       lastError: this.lastError,
     };

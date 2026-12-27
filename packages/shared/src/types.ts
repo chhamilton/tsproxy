@@ -325,6 +325,57 @@ export const EXTENSION_ADMIN_CAPABILITIES: readonly AdminCapability[] = [
   "sshRelay.syncedDefaultPort",
 ];
 
+export type ProtocolIncompatibleAction = "update_extension" | "update_iwa";
+
+export interface ProtocolIncompatibility {
+  source: "iwa" | "extension";
+  action: ProtocolIncompatibleAction;
+  reason: string;
+  iwaVersion?: string;
+  extensionVersion?: string;
+  iwaProtocolVersion: number;
+  extensionProtocolVersion: number;
+  minRequiredProtocolVersion: number;
+}
+
+export function evaluateAdminProtocolCompatibility(params: {
+  iwaVersion?: string;
+  extensionVersion?: string;
+  iwaProtocolVersion: number;
+  minExtensionProtocolVersion: number;
+  extensionProtocolVersion: number;
+  minIwaProtocolVersion: number;
+  evaluator: "iwa" | "extension";
+}): ProtocolIncompatibility | null {
+  const iwaVerLabel = params.iwaVersion ? `v${params.iwaVersion}` : "installed version";
+  const extVerLabel = params.extensionVersion ? `v${params.extensionVersion}` : "installed version";
+  if (params.iwaProtocolVersion < params.minIwaProtocolVersion) {
+    return {
+      source: params.evaluator,
+      action: "update_iwa",
+      reason: `TsProxy extension (${extVerLabel}) requires a newer TsProxy IWA (protocol v${params.minIwaProtocolVersion}+, running v${params.iwaProtocolVersion}). Update the TsProxy IWA and restart it.`,
+      iwaVersion: params.iwaVersion,
+      extensionVersion: params.extensionVersion,
+      iwaProtocolVersion: params.iwaProtocolVersion,
+      extensionProtocolVersion: params.extensionProtocolVersion,
+      minRequiredProtocolVersion: params.minIwaProtocolVersion,
+    };
+  }
+  if (params.extensionProtocolVersion < params.minExtensionProtocolVersion) {
+    return {
+      source: params.evaluator,
+      action: "update_extension",
+      reason: `TsProxy IWA (${iwaVerLabel}) requires a newer TsProxy extension (protocol v${params.minExtensionProtocolVersion}+, connected v${params.extensionProtocolVersion}). Update the TsProxy Chrome extension.`,
+      iwaVersion: params.iwaVersion,
+      extensionVersion: params.extensionVersion,
+      iwaProtocolVersion: params.iwaProtocolVersion,
+      extensionProtocolVersion: params.extensionProtocolVersion,
+      minRequiredProtocolVersion: params.minExtensionProtocolVersion,
+    };
+  }
+  return null;
+}
+
 export function hasAdminCapability(
   status: Pick<EngineStatus, "capabilities" | "sshRelayConfig"> | null | undefined,
   capability: AdminCapability
@@ -429,6 +480,14 @@ export type AdminPortInbound =
       protocolVersion?: number;
       minExtensionProtocolVersion?: number;
       capabilities?: AdminCapability[];
+    }
+  | {
+      type: "INCOMPATIBLE";
+      reason: string;
+      action: ProtocolIncompatibleAction;
+      iwaVersion?: string;
+      iwaProtocolVersion: number;
+      minExtensionProtocolVersion: number;
     }
   | { type: "STATUS_UPDATE"; status: EngineStatus }
   | { type: "RPC_RESPONSE"; reqId: string; ok: true; result?: unknown }

@@ -1314,6 +1314,28 @@ async function runTests() {
     assert.equal(engAfterCollision?.status?.sshRelayDiag?.port, overridePort);
     await sshCard.getByRole("button", { name: "Cancel" }).click();
 
+    // Clearing the custom port input to empty reverts to the tailnet-hashed default port (placeholder)
+    await sshCard.getByRole("button", { name: "Change port" }).click();
+    await portInput.waitFor({ state: "visible" });
+    assert.equal(await portInput.getAttribute("placeholder"), String(autoPort));
+    await portInput.fill("");
+    await sshCard.getByRole("button", { name: "Save" }).click();
+    await waitFor(
+      `sshRelay reverted to default port ${autoPort}`,
+      async () => {
+        const s = await getExtState(p1Popup);
+        const eng = s.engines.find((e) => e.role === "admin");
+        return eng?.status?.sshRelayDiag?.listening &&
+          eng.status.sshRelayDiag.port === autoPort &&
+          eng.status.sshRelayConfig?.port === autoPort &&
+          eng.status.sshRelayConfig?.customPort === null
+          ? true
+          : null;
+      },
+      10_000
+    );
+    await assertPortRefused(overridePort);
+
     // Restore Tailnet mode and disable relay
     await clickMode(p1Popup, "Tailnet");
     await waitFor("effectiveProxyMode=tailnet restored", async () => {
@@ -1330,10 +1352,57 @@ async function runTests() {
       },
       10_000
     );
-    await assertPortRefused(overridePort);
+    await assertPortRefused(autoPort);
     await waitFor("IWA SSH Relay row returns to Disabled", async () => {
       const text = await iwaPageT6.locator('[data-row="ssh-relay"]').textContent();
       return text?.includes("Disabled") ? text : null;
+    });
+
+    // Strict port-conflict warning in IWA (must NOT automatically switch ports)
+    const blockerSrv = net.createServer();
+    await new Promise((resolve, reject) => {
+      blockerSrv.once("error", reject);
+      blockerSrv.listen(autoPort, "127.0.0.1", () => resolve());
+    });
+    try {
+      await sshRelayCheckbox.check();
+      await waitFor(
+        "IWA ssh-relay-warning callout visible on port conflict",
+        async () => {
+          const callout = iwaPageT6.locator('[data-callout="ssh-relay-warning"]');
+          if (!(await callout.isVisible())) return null;
+          const text = await callout.textContent();
+          return text?.includes(String(autoPort)) ? text : null;
+        },
+        8_000
+      );
+      const conflictState = await getExtState(p1Popup);
+      const conflictEng = conflictState.engines.find((e) => e.role === "admin");
+      assert.equal(conflictEng?.status?.sshRelayConfig?.port, autoPort, "Must not auto-switch port on conflict");
+      assert.equal(conflictEng?.status?.sshRelayDiag?.listening, false);
+    } finally {
+      await new Promise((resolve) => blockerSrv.close(() => resolve()));
+    }
+    // Once port is free, enabling SSH relay binds autoPort cleanly and clears the IWA warning
+    await sshRelayCheckbox.check();
+    await waitFor(
+      `sshRelay binds ${autoPort} after port freed`,
+      async () => {
+        const s = await getExtState(p1Popup);
+        const eng = s.engines.find((e) => e.role === "admin");
+        return eng?.status?.sshRelayDiag?.listening && eng.status.sshRelayDiag.port === autoPort
+          ? true
+          : null;
+      },
+      10_000
+    );
+    await waitFor("IWA ssh-relay-warning callout hidden after clean bind", async () => {
+      return !(await iwaPageT6.locator('[data-callout="ssh-relay-warning"]').isVisible());
+    });
+    await sshRelayCheckbox.uncheck();
+    await waitFor("sshRelay disabled cleanly after conflict recovery", async () => {
+      const s = await getExtState(p1Popup);
+      return s.engines.find((e) => e.role === "admin")?.status?.sshRelayDiag?.listening === false;
     });
 
     // Verify clearing Exit Node back to None resets activeExitNode and disables Exit Node mode button
@@ -2389,7 +2458,263 @@ async function runTests() {
       }
     }
 
-    log("ALL 11 E2E TESTS PASSED");
+    // ------------------------------------------------------------------
+    // Test 12: Protocol Compatibility, Incompatibility Surfacing & Version Skew
+    // ------------------------------------------------------------------
+    log("TEST 12: Protocol compatibility, incompatibility surfacing, and soft version skew");
+    await clickMode(p1Popup, "Default");
+    await waitFor("Default mode active before TEST 12", async () => {
+      const s = await getExtState(p1Popup);
+      return s.proxyMode === "default" && !s.failClosedAlert?.active;
+    });
+
+    const iwaPageT12 = profile1.ctx.pages().find((p) => p.url().startsWith(IWA_ORIGIN));
+    assert.ok(iwaPageT12, "Expected open IWA page for TEST 12");
+
+    // 12A: Full real round-trip: Extension sends incompatible HELLO to real IWA -> IWA shows callout & sends INCOMPATIBLE back -> recovery on compatible HELLO
+    log("TEST 12A: Real IWA HELLO rejection callout -> INCOMPATIBLE round-trip -> compatible recovery");
+    const swT12 = getTsProxySw(profile1.ctx);
+    await swT12.evaluate(() => {
+      globalThis.__e2eCapturedAdminPort = null;
+      if (!globalThis.__e2eAdminPortCaptureInstalled) {
+        chrome.runtime.onConnectExternal.addListener((port) => {
+          if (port.name === "tsproxy-admin") {
+            globalThis.__e2eCapturedAdminPort = port;
+          }
+        });
+        globalThis.__e2eAdminPortCaptureInstalled = true;
+      }
+    });
+    await iwaPageT12.reload({ waitUntil: "domcontentloaded" });
+    await waitFor("real IWA reconnected cleanly after reload (12A)", async () => {
+      const s = await getExtState(p1Popup);
+      const admin = s.engines.find((e) => e.role === "admin");
+      const hasCaptured = await swT12.evaluate(() => Boolean(globalThis.__e2eCapturedAdminPort));
+      return admin?.connected &&
+        admin.status?.appVersion === EXPECTED_VERSION &&
+        !s.localProtocolIncompatibility &&
+        !s.versionSkew &&
+        hasCaptured
+        ? true
+        : null;
+    }, 25_000);
+    assert.equal(await getBadgeText(p1Popup), "");
+
+    // Inject an incompatible HELLO (requiring IWA protocol v99+) over the real connected admin port
+    await swT12.evaluate(() => {
+      globalThis.__e2eCapturedAdminPort.postMessage({
+        type: "HELLO",
+        appVersion: "9.0.0",
+        protocolVersion: 99,
+        minIwaProtocolVersion: 99,
+      });
+    });
+
+    await waitFor("real IWA displays protocol-incompatible callout (12A)", async () => {
+      const callout = iwaPageT12.locator('[data-callout="protocol-incompatible"]');
+      if (!(await callout.isVisible())) return null;
+      const text = await callout.textContent();
+      return text?.includes("TsProxy IWA Update Required") && text?.includes("protocol v99+")
+        ? text
+        : null;
+    }, 10_000);
+    await waitFor("real extension popup surfaces IWA's INCOMPATIBLE complaint (12A)", async () => {
+      const banner = p1Popup.locator('[data-banner="protocol-incompatible"]');
+      if (!(await banner.isVisible())) return null;
+      const text = await banner.textContent();
+      return text?.includes("TsProxy IWA Update Required") && text?.includes("protocol v99+")
+        ? text
+        : null;
+    }, 10_000);
+    assert.equal(await getBadgeText(p1Popup), "UPD");
+
+    // Send a compatible HELLO -> real IWA clears callout, re-announces, and extension clears banner & badge
+    await swT12.evaluate((ver) => {
+      globalThis.__e2eCapturedAdminPort.postMessage({
+        type: "HELLO",
+        appVersion: ver,
+        protocolVersion: 2,
+        minIwaProtocolVersion: 1,
+      });
+    }, EXPECTED_VERSION);
+    await waitFor("real IWA hides protocol-incompatible callout after compatible HELLO (12A)", async () => {
+      return !(await iwaPageT12.locator('[data-callout="protocol-incompatible"]').isVisible());
+    }, 10_000);
+    await waitFor("extension clears incompatibility banner and badge (12A)", async () => {
+      const s = await getExtState(p1Popup);
+      const badge = await getBadgeText(p1Popup);
+      return !s.localProtocolIncompatibility && badge === "" ? true : null;
+    }, 10_000);
+    log("PASS TEST 12A");
+
+    // Close the real IWA window and open a static same-origin IWA document (no main.ts reconnect loop)
+    // so synthetic peer wire tests (12B-12D) speak directly from the authentic isolated-app:// origin.
+    const synthIwaPage = await profile1.ctx.newPage();
+    await synthIwaPage.goto(`${IWA_ORIGIN}/.well-known/manifest.webmanifest`, {
+      waitUntil: "domcontentloaded",
+    });
+    await iwaPageT12.close();
+    await waitFor("real IWA disconnected cleanly before synthetic wire tests", async () => {
+      const s = await getExtState(p1Popup);
+      return !s.engines.find((e) => e.role === "admin")?.connected;
+    }, 10_000);
+
+    try {
+      // 12B: Extension HELLO handshake + IWA INCOMPATIBLE complaint + disconnect without auto-restart loop
+      log("TEST 12B: Extension HELLO + IWA INCOMPATIBLE complaint propagation + zero auto-restart");
+      const helloReceived = await synthIwaPage.evaluate(async (extId) => {
+        return new Promise((resolve, reject) => {
+          const port = chrome.runtime.connect(extId, { name: "tsproxy-admin" });
+          globalThis.__e2eSyntheticAdminPort = port;
+          const timer = setTimeout(() => reject(new Error("Timed out waiting for HELLO")), 5000);
+          port.onMessage.addListener((msg) => {
+            if (msg && msg.type === "HELLO") {
+              clearTimeout(timer);
+              port.postMessage({
+                type: "INCOMPATIBLE",
+                reason: "TsProxy IWA (v9.0.0) requires extension protocol v99+",
+                action: "update_extension",
+                iwaVersion: "9.0.0",
+                iwaProtocolVersion: 99,
+                minExtensionProtocolVersion: 99,
+              });
+              resolve(msg);
+            }
+          });
+        });
+      }, EXT_ID);
+      assert.equal(helloReceived.type, "HELLO");
+      assert.equal(helloReceived.appVersion, EXPECTED_VERSION);
+      assert.equal(helloReceived.protocolVersion, 2);
+      assert.equal(helloReceived.minIwaProtocolVersion, 1);
+
+      await waitFor("protocol-incompatible banner visible in popup (12B)", async () => {
+        const banner = p1Popup.locator('[data-banner="protocol-incompatible"]');
+        if (!(await banner.isVisible())) return null;
+        const text = await banner.textContent();
+        return text?.includes("TsProxy Extension Update Required") && text?.includes("protocol v99+")
+          ? text
+          : null;
+      });
+      assert.equal(await getBadgeText(p1Popup), "UPD");
+      const state12B = await getExtState(p1Popup);
+      assert.equal(state12B.localAutoRestart, null);
+
+      // Disconnecting the incompatible port must NOT trigger auto-restart or clear the banner
+      await synthIwaPage.evaluate(() => {
+        globalThis.__e2eSyntheticAdminPort?.disconnect();
+        globalThis.__e2eSyntheticAdminPort = null;
+      });
+      await new Promise((r) => setTimeout(r, 2_800));
+      const state12BAfterDisc = await getExtState(p1Popup);
+      assert.equal(state12BAfterDisc.localAutoRestart, null);
+      assert.ok(state12BAfterDisc.localProtocolIncompatibility?.reason.includes("protocol v99+"));
+      assert.equal(await getBadgeText(p1Popup), "UPD");
+      log("PASS TEST 12B");
+
+      // 12C: Extension-side ANNOUNCE min-version floor enforcement
+      log("TEST 12C: Extension-side ANNOUNCE minExtensionProtocolVersion floor check");
+      await synthIwaPage.evaluate((extId) => {
+        const port = chrome.runtime.connect(extId, { name: "tsproxy-admin" });
+        globalThis.__e2eSyntheticAdminPort = port;
+        port.postMessage({
+          type: "ANNOUNCE",
+          protocolVersion: 77,
+          minExtensionProtocolVersion: 77,
+          status: {
+            instanceId: "synth-incompat",
+            label: "Future IWA",
+            appVersion: "9.0.0",
+            engineMode: "tailscale",
+            backendState: "Running",
+            controlUrl: "https://controlplane.tailscale.com",
+            magicDnsSuffix: "tail-e2e.ts.net",
+            searchDomains: [],
+            derpHosts: [],
+            socksPort: 41234,
+            controlPort: 61234,
+            selfNode: null,
+            peers: [],
+            acceptedSubnets: [],
+            activeExitNode: null,
+            prefs: {
+              controlUrl: "",
+              hostname: "chromeos-iwa",
+              exitNodeId: null,
+              allowLan: true,
+              acceptDns: true,
+              acceptRoutes: true,
+            },
+          },
+        });
+      }, EXT_ID);
+      await waitFor("protocol-incompatible banner updated from ANNOUNCE floor (12C)", async () => {
+        const text = await p1Popup.locator('[data-banner="protocol-incompatible"]').textContent();
+        return text?.includes("protocol v77+") ? text : null;
+      });
+      assert.equal(await getBadgeText(p1Popup), "UPD");
+      log("PASS TEST 12C");
+
+      // 12D: Soft version skew (compatible protocol, mismatched appVersion) -> amber UPD badge + skew banner
+      log("TEST 12D: Soft version skew banner + UPD badge");
+      await synthIwaPage.evaluate((extId) => {
+        globalThis.__e2eSyntheticAdminPort?.disconnect();
+        const port = chrome.runtime.connect(extId, { name: "tsproxy-admin" });
+        globalThis.__e2eSyntheticAdminPort = port;
+        port.postMessage({
+          type: "ANNOUNCE",
+          protocolVersion: 2,
+          minExtensionProtocolVersion: 1,
+          capabilities: ["sshRelay.portOverride", "sshRelay.syncedDefaultPort"],
+          status: {
+            instanceId: "synth-skew",
+            label: "Skew IWA",
+            appVersion: "0.0.1",
+            engineMode: "tailscale",
+            backendState: "Running",
+            controlUrl: "https://controlplane.tailscale.com",
+            magicDnsSuffix: "tail-e2e.ts.net",
+            searchDomains: [],
+            derpHosts: [],
+            socksPort: 41234,
+            controlPort: 61234,
+            selfNode: null,
+            peers: [],
+            acceptedSubnets: [],
+            activeExitNode: null,
+            prefs: {
+              controlUrl: "",
+              hostname: "chromeos-iwa",
+              exitNodeId: null,
+              allowLan: true,
+              acceptDns: true,
+              acceptRoutes: true,
+            },
+          },
+        });
+      }, EXT_ID);
+      await waitFor("version-skew banner visible in popup (12D)", async () => {
+        const banner = p1Popup.locator('[data-banner="version-skew"]');
+        if (!(await banner.isVisible())) return null;
+        const text = await banner.textContent();
+        return text?.includes("0.0.1") ? text : null;
+      });
+      assert.equal(
+        await p1Popup.locator('[data-banner="protocol-incompatible"]').isVisible(),
+        false
+      );
+      assert.equal(await getBadgeText(p1Popup), "UPD");
+      await synthIwaPage.evaluate(() => {
+        globalThis.__e2eSyntheticAdminPort?.disconnect();
+        globalThis.__e2eSyntheticAdminPort = null;
+      });
+      log("PASS TEST 12D");
+    } finally {
+      await synthIwaPage.close().catch(() => {});
+    }
+    log("PASS TEST 12");
+
+    log("ALL 12 E2E TESTS PASSED");
   } finally {
     if (profile2) await profile2.close();
     if (profile1) await profile1.close();

@@ -1937,4 +1937,46 @@ describe("Popup utilities and Preact components", () => {
       vi.useRealTimers();
     }
   });
+
+  it("App renders protocol incompatibility and soft version-skew banners", async () => {
+    const incompatSnap = makeSnapshot({
+      localProtocolIncompatibility: {
+        source: "iwa",
+        action: "update_extension",
+        reason: "TsProxy IWA (v2.0.0) requires a newer TsProxy extension (protocol v3+).",
+        iwaVersion: "2.0.0",
+        extensionVersion: "0.4.5",
+        iwaProtocolVersion: 3,
+        extensionProtocolVersion: 2,
+        minRequiredProtocolVersion: 3,
+      },
+    });
+    installChromeMock(incompatSnap);
+    render(<App />, container);
+    await flushEffects();
+
+    const incompatBanner = container.querySelector('[data-banner="protocol-incompatible"]');
+    expect(incompatBanner).not.toBeNull();
+    expect(incompatBanner?.textContent).toContain("TsProxy Extension Update Required");
+    expect(incompatBanner?.textContent).toContain("protocol v3+");
+    expect(container.querySelector('[data-banner="version-skew"]')).toBeNull();
+
+    // Soft version skew (compatible protocols) renders non-blocking warning banner
+    render(null, container);
+    await flushEffects();
+    const skewSnap = makeSnapshot({
+      localProtocolIncompatibility: null,
+      versionSkew: { extensionVersion: "0.4.5", iwaVersion: "0.4.4" },
+    });
+    installChromeMock(skewSnap);
+    render(<App />, container);
+    await flushEffects();
+
+    expect(container.querySelector('[data-banner="protocol-incompatible"]')).toBeNull();
+    const skewBanner = container.querySelector('[data-banner="version-skew"]');
+    expect(skewBanner).not.toBeNull();
+    expect(skewBanner?.textContent).toContain("Version Mismatch (Compatible)");
+    expect(skewBanner?.textContent).toContain("Extension v0.4.5");
+    expect(skewBanner?.textContent).toContain("IWA v0.4.4");
+  });
 });

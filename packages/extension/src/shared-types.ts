@@ -4,8 +4,14 @@ import {
   EngineRole,
   EngineStatus,
   FailSafeMode,
+  ProtocolIncompatibility,
   ProxyMode,
 } from "@tsproxy/shared";
+
+export interface VersionSkewInfo {
+  extensionVersion: string;
+  iwaVersion: string;
+}
 
 export interface ImportedEngineRecord {
   id: string;
@@ -88,6 +94,8 @@ export interface ExtensionStateSnapshot {
   combinedConflicts: CombinedConflict[];
   failClosedAlert: FailClosedAlert | null;
   localAutoRestart: LocalAutoRestartState | null;
+  localProtocolIncompatibility?: ProtocolIncompatibility | null;
+  versionSkew?: VersionSkewInfo | null;
   engines: ManagedEngineView[];
   lastError: string | null;
 }

@@ -8,6 +8,8 @@ import {
   IWA_ADMIN_CAPABILITIES,
   LocalNetworkPermissionState,
   MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
+  ProtocolIncompatibility,
+  evaluateAdminProtocolCompatibility,
   formatCountdown,
 } from "@tsproxy/shared";
 import {
@@ -53,6 +55,9 @@ interface StubElements {
   permTitle: HTMLElement;
   permBody: HTMLElement;
   permActionBtn: HTMLButtonElement;
+  compatCallout: HTMLElement;
+  compatCalloutTitle: HTMLElement;
+  compatCalloutBody: HTMLElement;
   sshCallout: HTMLElement;
   sshCalloutTitle: HTMLElement;
   sshCalloutBody: HTMLElement;
@@ -107,6 +112,16 @@ function buildPassiveDom(): StubElements {
   permActionBtn.textContent = "Grant Local Network Access";
   permActions.append(permActionBtn);
   permCallout.append(permTitle, permBody, permActions);
+
+  const compatCallout = document.createElement("section");
+  compatCallout.className = "ssh-callout";
+  compatCallout.dataset.callout = "protocol-incompatible";
+  compatCallout.hidden = true;
+  const compatCalloutTitle = document.createElement("div");
+  compatCalloutTitle.className = "ssh-callout-title";
+  const compatCalloutBody = document.createElement("div");
+  compatCalloutBody.className = "ssh-callout-body";
+  compatCallout.append(compatCalloutTitle, compatCalloutBody);
 
   const sshCallout = document.createElement("section");
   sshCallout.className = "ssh-callout";
@@ -210,7 +225,7 @@ function buildPassiveDom(): StubElements {
   copyFeedback.className = "feedback";
 
   sectionShare.append(shareLabel, shareRow, shareMeta, copyFeedback);
-  card.append(header, note, permCallout, sshCallout, sectionPresence, sectionShare);
+  card.append(header, note, compatCallout, permCallout, sshCallout, sectionPresence, sectionShare);
   root.appendChild(card);
 
   return {
@@ -219,6 +234,9 @@ function buildPassiveDom(): StubElements {
     permTitle,
     permBody,
     permActionBtn,
+    compatCallout,
+    compatCalloutTitle,
+    compatCalloutBody,
     sshCallout,
     sshCalloutTitle,
     sshCalloutBody,
@@ -290,7 +308,8 @@ if (typeof ResizeObserver !== "undefined") {
 let latestStatus: EngineStatus | null = null;
 let adminPort: chrome.runtime.Port | null = null;
 let mainExtConnected = false;
-let extensionIncompatibleMsg: string | null = null;
+let extensionIncompatibility: ProtocolIncompatibility | null = null;
+let helloDeadlineTimer: number | null = null;
 let reconnectTimer: number | null = null;
 let backoffMs = 300;
 let inviteTickTimer: number | null = null;
@@ -350,15 +369,19 @@ function renderInviteUi(): void {
 }
 
 function renderUi(): void {
-  if (extensionIncompatibleMsg) {
+  if (extensionIncompatibility) {
     ui.mainDot.className = "dot dot-err";
-    ui.mainLabel.textContent = "Extension update required";
-    ui.mainLabel.title = extensionIncompatibleMsg;
+    ui.mainLabel.textContent =
+      extensionIncompatibility.action === "update_iwa"
+        ? "IWA update required"
+        : "Extension update required";
+    ui.mainLabel.title = extensionIncompatibility.reason;
   } else {
     ui.mainDot.className = mainExtConnected ? "dot dot-ok" : "dot dot-warn";
     ui.mainLabel.textContent = mainExtConnected ? "Connected" : "Waiting for extension";
     ui.mainLabel.title = "";
   }
+  renderCompatCallout();
 
   if (!latestStatus) return;
 
@@ -427,6 +450,19 @@ function renderUi(): void {
   renderPermissionCallout();
   renderSshRelayCallout();
   maybeAutoPromptLocalNetwork();
+}
+
+function renderCompatCallout(): void {
+  if (!extensionIncompatibility) {
+    ui.compatCallout.hidden = true;
+    return;
+  }
+  ui.compatCallout.hidden = false;
+  ui.compatCalloutTitle.textContent =
+    extensionIncompatibility.action === "update_iwa"
+      ? "TsProxy IWA Update Required"
+      : "TsProxy Extension Update Required";
+  ui.compatCalloutBody.textContent = extensionIncompatibility.reason;
 }
 
 function renderSshRelayCallout(): void {
@@ -821,6 +857,26 @@ function scheduleAdminReconnect(): void {
   reconnectTimer = window.setTimeout(connectAdminPort, delay);
 }
 
+function clearHelloDeadlineTimer(): void {
+  if (helloDeadlineTimer !== null) {
+    clearTimeout(helloDeadlineTimer);
+    helloDeadlineTimer = null;
+  }
+}
+
+function applyExtensionIncompatibility(incompat: ProtocolIncompatibility): void {
+  extensionIncompatibility = incompat;
+  sendToAdminPort({
+    type: "INCOMPATIBLE",
+    reason: incompat.reason,
+    action: incompat.action,
+    iwaVersion: __TSPROXY_CONFIG__.appVersion,
+    iwaProtocolVersion: ADMIN_PROTOCOL_VERSION,
+    minExtensionProtocolVersion: MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
+  });
+  renderUi();
+}
+
 function connectAdminPort(): void {
   if (workerFailed) {
     return;
@@ -829,6 +885,7 @@ function connectAdminPort(): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  clearHelloDeadlineTimer();
   const rt = getChromeRuntime();
   if (!rt?.connect) {
     mainExtConnected = false;
@@ -840,6 +897,7 @@ function connectAdminPort(): void {
     const port = rt.connect(__TSPROXY_CONFIG__.extensionId, { name: "tsproxy-admin" });
     adminPort = port;
     mainExtConnected = true;
+    extensionIncompatibility = null;
     backoffMs = 300;
     renderUi();
 
@@ -853,23 +911,69 @@ function connectAdminPort(): void {
       });
     }
 
+    if (MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION > 1) {
+      helloDeadlineTimer = window.setTimeout(() => {
+        helloDeadlineTimer = null;
+        if (adminPort !== port || extensionIncompatibility !== null) return;
+        const incompat = evaluateAdminProtocolCompatibility({
+          iwaVersion: __TSPROXY_CONFIG__.appVersion,
+          iwaProtocolVersion: ADMIN_PROTOCOL_VERSION,
+          minExtensionProtocolVersion: MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
+          extensionProtocolVersion: 1,
+          minIwaProtocolVersion: 1,
+          evaluator: "iwa",
+        });
+        if (incompat) {
+          applyExtensionIncompatibility(incompat);
+        }
+      }, 2000);
+    }
+
     port.onMessage.addListener((raw: unknown) => {
+      if (adminPort !== port) return;
       const msg = raw as AdminPortOutbound;
       if (msg?.type === "HELLO") {
+        clearHelloDeadlineTimer();
         const extProto = typeof msg.protocolVersion === "number" ? msg.protocolVersion : 1;
         const minIwaProto =
           typeof msg.minIwaProtocolVersion === "number" ? msg.minIwaProtocolVersion : 1;
-        if (ADMIN_PROTOCOL_VERSION < minIwaProto) {
-          extensionIncompatibleMsg = `TsProxy extension v${msg.appVersion} requires a newer TsProxy IWA (protocol v${minIwaProto}+, running v${ADMIN_PROTOCOL_VERSION}).`;
-        } else if (extProto < MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION) {
-          extensionIncompatibleMsg = `TsProxy IWA requires a newer TsProxy extension (protocol v${MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION}+, connected v${extProto}).`;
-        } else {
-          extensionIncompatibleMsg = null;
+        const incompat = evaluateAdminProtocolCompatibility({
+          iwaVersion: __TSPROXY_CONFIG__.appVersion,
+          extensionVersion: msg.appVersion,
+          iwaProtocolVersion: ADMIN_PROTOCOL_VERSION,
+          minExtensionProtocolVersion: MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
+          extensionProtocolVersion: extProto,
+          minIwaProtocolVersion: minIwaProto,
+          evaluator: "iwa",
+        });
+        if (incompat) {
+          applyExtensionIncompatibility(incompat);
+          return;
         }
+        const wasIncompatible = extensionIncompatibility !== null;
+        extensionIncompatibility = null;
         renderUi();
+        if (wasIncompatible && latestStatus) {
+          sendToAdminPort({
+            type: "ANNOUNCE",
+            status: latestStatus,
+            protocolVersion: ADMIN_PROTOCOL_VERSION,
+            minExtensionProtocolVersion: MIN_SUPPORTED_EXTENSION_PROTOCOL_VERSION,
+            capabilities: [...IWA_ADMIN_CAPABILITIES],
+          });
+        }
         return;
       }
       if (msg?.type === "RPC_REQUEST") {
+        if (extensionIncompatibility) {
+          sendToAdminPort({
+            type: "RPC_RESPONSE",
+            reqId: msg.req.reqId,
+            ok: false,
+            error: extensionIncompatibility.reason,
+          });
+          return;
+        }
         if (msg.req.method === "engine.requestLocalNetworkPermission") {
           void triggerLocalNetworkPermissionPrompt(true);
           sendToAdminPort({
@@ -888,8 +992,9 @@ function connectAdminPort(): void {
       if (adminPort === port) {
         adminPort = null;
       }
+      clearHelloDeadlineTimer();
       mainExtConnected = false;
-      extensionIncompatibleMsg = null;
+      extensionIncompatibility = null;
       renderUi();
       scheduleAdminReconnect();
     });
@@ -975,6 +1080,9 @@ async function bootEngine(): Promise<void> {
     if (msg.type === "ANNOUNCE" || msg.type === "STATUS_UPDATE") {
       latestStatus = msg.status;
       renderUi();
+      if (extensionIncompatibility) {
+        return;
+      }
     }
     sendToAdminPort(msg);
   };

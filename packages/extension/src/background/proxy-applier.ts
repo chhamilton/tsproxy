@@ -1,12 +1,13 @@
 import {
   CombinedConflict,
   EngineStatus,
+  ProtocolIncompatibility,
   ProxyMode,
   analyzeCombinedRoutes,
   generatePacScript,
   isValidPort,
 } from "@tsproxy/shared";
-import { EnvironmentPreflight, FailClosedAlert } from "../shared-types.js";
+import { EnvironmentPreflight, FailClosedAlert, VersionSkewInfo } from "../shared-types.js";
 
 function proxySet(details: chrome.types.ChromeSettingSetDetails): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -48,6 +49,8 @@ export interface ProxyApplyInput {
   activeEngine: EngineStatus | null;
   allEngines: EngineStatus[];
   runningEngines: EngineStatus[];
+  localIncompatibility?: ProtocolIncompatibility | null;
+  versionSkew?: VersionSkewInfo | null;
   force?: boolean;
 }
 
@@ -97,11 +100,50 @@ export class ProxyApplier {
   }
 
   async apply(input: ProxyApplyInput): Promise<ProxyApplyResult> {
-    const { mode, failClosedAlert, preflight, activeEngine, allEngines, runningEngines } = input;
+    const {
+      mode,
+      failClosedAlert,
+      preflight,
+      activeEngine,
+      allEngines,
+      runningEngines,
+      localIncompatibility,
+      versionSkew,
+    } = input;
     const force = Boolean(input.force);
     let attemptedProxySet = false;
     const markAttempt = () => {
       attemptedProxySet = true;
+    };
+
+    const setModeIndicator = async (
+      iconKey: ActionIndicatorIcon,
+      text: string,
+      color: string,
+      title: string
+    ) => {
+      if (localIncompatibility) {
+        await this.updateActionIndicator(
+          "alert",
+          "UPD",
+          "#dc2626",
+          `TsProxy: Update Required — ${localIncompatibility.reason}`,
+          force
+        );
+        return;
+      }
+      if (versionSkew) {
+        const skewSuffix = ` — Version mismatch (Ext v${versionSkew.extensionVersion} / IWA v${versionSkew.iwaVersion})`;
+        await this.updateActionIndicator(
+          iconKey,
+          text || "UPD",
+          text ? color : "#d97706",
+          `${title}${skewSuffix}`,
+          force
+        );
+        return;
+      }
+      await this.updateActionIndicator(iconKey, text, color, title, force);
     };
 
     try {
@@ -126,13 +168,7 @@ export class ProxyApplier {
         if (preflight.proxyApiAvailable && preflight.hasProxyPermission) {
           await this.applyProxyIfChanged("default", force, () => proxyClear({ scope: "regular" }));
         }
-        await this.updateActionIndicator(
-          "default",
-          "",
-          "#64748b",
-          "TsProxy: Default (System)",
-          force
-        );
+        await setModeIndicator("default", "", "#64748b", "TsProxy: Default (System)");
       } else if (mode === "direct") {
         this.combinedConflicts = [];
         await this.applyProxyIfChanged(
@@ -141,13 +177,7 @@ export class ProxyApplier {
           () => proxySet({ value: { mode: "direct" }, scope: "regular" }),
           markAttempt
         );
-        await this.updateActionIndicator(
-          "direct",
-          "",
-          "#0ea5e9",
-          "TsProxy: Direct (No Proxy)",
-          force
-        );
+        await setModeIndicator("direct", "", "#0ea5e9", "TsProxy: Direct (No Proxy)");
       } else if (mode === "tailnet") {
         this.combinedConflicts = [];
         if (activeEngine && isValidPort(activeEngine.socksPort)) {
@@ -155,12 +185,11 @@ export class ProxyApplier {
           await this.applyPac(pac, force, markAttempt);
         }
         const isOffline = Boolean(activeEngine?.networkOffline);
-        await this.updateActionIndicator(
+        await setModeIndicator(
           "tailnet",
           isOffline ? "OFF" : "",
           isOffline ? "#d97706" : "#16a34a",
-          isOffline ? "TsProxy: Tailnet Only — Network Offline" : "TsProxy: Tailnet Only",
-          force
+          isOffline ? "TsProxy: Tailnet Only — Network Offline" : "TsProxy: Tailnet Only"
         );
       } else if (mode === "combined") {
         const analysis = analyzeCombinedRoutes(runningEngines);
@@ -175,12 +204,11 @@ export class ProxyApplier {
           analysis.conflicts.length > 0
             ? `TsProxy: Combined (${runningEngines.length} engines, ${analysis.conflicts.length} conflict(s))`
             : `TsProxy: Combined (${runningEngines.length} engines)`;
-        await this.updateActionIndicator(
+        await setModeIndicator(
           analysis.conflicts.length > 0 ? "combined-conflict" : "combined",
           isOffline ? "OFF" : "",
           isOffline ? "#d97706" : "#6366f1",
-          isOffline ? `${baseTitle} — Network Offline` : baseTitle,
-          force
+          isOffline ? `${baseTitle} — Network Offline` : baseTitle
         );
       } else if (mode === "exit_node") {
         this.combinedConflicts = [];
@@ -190,12 +218,11 @@ export class ProxyApplier {
         }
         const isOffline = Boolean(activeEngine?.networkOffline);
         const baseTitle = `TsProxy: Exit Node (${activeEngine?.activeExitNode?.label ?? "None"})`;
-        await this.updateActionIndicator(
+        await setModeIndicator(
           "exit_node",
           isOffline ? "OFF" : "",
           isOffline ? "#d97706" : "#c026d3",
-          isOffline ? `${baseTitle} — Network Offline` : baseTitle,
-          force
+          isOffline ? `${baseTitle} — Network Offline` : baseTitle
         );
       }
       return { attemptedProxySet, error: null };
